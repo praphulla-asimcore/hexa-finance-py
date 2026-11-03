@@ -24,6 +24,10 @@ from app.services.zoho import (
     fetch_reporting_tags, fetch_tag_options, create_tag_option, fetch_accounts,
 )
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
+from app.services.id_accounting import (
+    ID_ACCOUNT_IDS, ID_ACCOUNT_NAMES, ID_CLIENT_EXPENSE, ID_USD_CURRENCY_ID, id_accrual_journals, id_person_lines,
+    resolve_id_accounts,
+)
 from app.services.bank_files import (
     generate_and_store_bank_files_payroll, get_bank_file_generator,
     fetch_airtable_consultants, build_consultant_list, match_consultant,
@@ -646,6 +650,9 @@ def _document_exception_flags(db, case_id: str) -> list[dict]:
 _STAT_FIELDS: dict = {
     "MY": {"epf": "epfEmployer", "eis": "eisEmployer", "socso": "socsoEmployer", "hrdf": "hrdf", "mtd": "mtd"},
     "NP": {"ssf": "ssfContribution", "cit": "cit", "sst": "sst", "tds": "tds"},
+    # PTHIT: read as-is from the pay file (_parse_employee_id), in IDR.
+    "ID": {"pph21": "pph21", "bpjs_tk_employee": "bpjsTkEmployee", "bpjs_tk_employer": "bpjsTkEmployer",
+           "bpjs_kes_employee": "bpjsKesEmployee", "bpjs_kes_employer": "bpjsKesEmployer"},
     # APEX-ingested only (see ingest._STAT_ALIASES for the payload names).
     "PH": {"sss": "socsoEmployer", "philhealth": "healthEmployer", "pagibig": "epfEmployer", "wht": "mtd"},
     "SG": {"cpf": "epfEmployer", "sdl": "hrdf", "shg": "shg"},
@@ -734,6 +741,11 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
             if country == "MY":
                 neg_check_fields += [("EPF Employer", epf), ("EIS Employer", eis),
                                       ("SOCSO Employer", soc), ("HRDF", hrd), ("MTD", mtd)]
+            elif country == "ID":
+                neg_check_fields += [(lbl, float(emp.get(f, 0) or 0)) for lbl, f in (
+                    ("PPh 21", "pph21"), ("Employee BPJS TK", "bpjsTkEmployee"),
+                    ("Employee BPJS Kesehatan", "bpjsKesEmployee"), ("Employer BPJS TK", "bpjsTkEmployer"),
+                    ("Employer BPJS Kesehatan", "bpjsKesEmployer"))]
             elif country == "NP":
                 neg_check_fields += [
                     ("SSF Contribution", float(emp.get("ssfContribution", 0) or 0)),
@@ -755,12 +767,33 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
                     flags.append({"code": "CANNOT_ACCRUE", "employee": name,
                                   "entity": entity, "reason": problem})
 
+            # ── PTHIT: accrual-ready row, carried negatives, bank details ─────
+            if country == "ID":
+                _lines, carried, problem = id_person_lines(emp)
+                if problem:
+                    flags.append({"code": "CANNOT_ACCRUE", "employee": name,
+                                  "entity": entity, "reason": problem})
+                elif carried:
+                    flags.append({"code": "NET_CARRIED_FORWARD", "employee": name, "entity": entity,
+                                  "diff": carried,
+                                  "reason": "Net is negative — booked to Consultant Salary Advance, "
+                                            "to be deducted from next month's salary"})
+                if emp.get("bankProblem") and float(emp.get("netSalary") or 0) > 0:
+                    # No account → not paid; an account that reads oddly is
+                    # still listed for payment, with the reason beside it.
+                    flags.append({"code": "BANK_DETAILS_CHECK" if emp.get("bankAccountNumber") else "MISSING_BANK_ACCOUNT",
+                                  "employee": name, "entity": entity,
+                                  "employeeId": emp_id, "reason": emp["bankProblem"]})
+
             # ── Zero gross ────────────────────────────────────────────────────
             if g == 0:
                 flags.append({"code": "ZERO_GROSS", "employee": name, "entity": entity})
 
             # ── Net exceeds gross ─────────────────────────────────────────────
-            if n > g + 0.01:
+            # PTHIT pays non-taxable additions (e.g. a refunded penalty) on top
+            # of Gross Income; a negative row it zeroes is NET_CARRIED_FORWARD.
+            limit = g + (float(emp.get("nonTaxableAddition") or 0) if country == "ID" else 0)
+            if n > limit + 0.01 and not (country == "ID" and n == 0):
                 flags.append({"code": "NET_EXCEEDS_GROSS", "employee": name,
                                "entity": entity,
                                "diff": _round2(n - g)})
@@ -966,6 +999,8 @@ _STATUTORY_TYPE_COMPONENT = {
     "PAGIBIG": "epf", "PHILHEALTH": "health", "SSS": "socso_eis", "WHT": "mtd",
     "CPF": "epf", "SDL": "hrdf", "SHG": "shg",
     "SSB": "socso_eis", "PIT": "mtd",
+    # ID (PTHIT) — remitted by statutory._post_zoho_id, EE and ER accounts apart
+    "PPH21": "mtd", "BPJS_TK": "socso_eis", "BPJS_KES": "health",
 }
 
 # Statutory component → APEX scheme heads (2.6.x.10.y / Statutory Liabilities):
@@ -1340,6 +1375,222 @@ async def _auto_book_accruals_np(kase: dict, db, internal: bool) -> dict:
     }).eq("id", kase["id"]).execute()
     return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
             "failed": failed, "skipped": 0, "journal_date": journal_date}
+
+
+# ─── PTHIT (Indonesia) — client-wise accrual and payment ────────────────────
+# Rules and account IDs: app/services/id_accounting.py.
+
+async def _id_accounts(org_id: str, keys) -> tuple[dict, str | None]:
+    """PTHIT account IDs: pinned ones, else 'Salary CTC - <Client>' etc. by name."""
+    def pinned(k):
+        return (k.split(":", 1)[1] in ID_CLIENT_EXPENSE) if k.startswith("expense:") else bool(ID_ACCOUNT_IDS.get(k))
+    accounts = []
+    if not all(pinned(k) for k in keys):
+        try:
+            accounts = await fetch_accounts(org_id)
+        except Exception as e:
+            return {}, f"Could not read the PTHIT chart of accounts: {e}"
+    ids, problems = resolve_id_accounts(accounts, keys)
+    if problems:
+        return {}, ("PTHIT Zoho account(s) not found (nothing posted): " + "; ".join(problems)
+                    + ". Create the account in Zoho, or pin it in id_accounting.")
+    return ids, None
+
+
+def _id_account_label(key: str) -> str:
+    if key.startswith("expense:"):
+        ck = key.split(":", 1)[1]
+        return ID_CLIENT_EXPENSE.get(ck, (f"Salary CTC - {ck}",))[0]
+    return ID_ACCOUNT_NAMES.get(key, key)
+
+
+async def _id_customer_tag(org_id: str, labels) -> tuple[dict | None, dict, str | None]:
+    """Customer reporting tag + its options, creating options for new clients.
+    No Customer tag in the org → lines go untagged (as for HNPL)."""
+    try:
+        tags = await fetch_reporting_tags(org_id)
+        cust = next((t for t in tags if t["tag_name"].lower() == "customer"), None)
+        if not cust:
+            return None, {}, None
+        options = await fetch_tag_options(org_id, cust["tag_id"])
+        for label in labels:
+            if label and label.lower() not in options:
+                options[label.lower()] = await create_tag_option(org_id, cust["tag_id"], label)
+        return cust, options, None
+    except Exception as e:
+        return None, {}, f"Customer tag resolution failed (nothing posted): {e}"
+
+
+def _id_slug(text: str) -> str:
+    return _re.sub(r"[^A-Za-z0-9]", "", str(text or ""))[:16] or "X"
+
+
+async def _auto_book_accruals_id(kase: dict, db) -> dict:
+    """One balanced journal per client (Huawei ICs: one each) — see
+    id_accounting. Everything is checked before anything is posted."""
+    org_id = get_entity_org(kase.get("entity", "")).get("id")
+    if not org_id:
+        return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
+    try:
+        journal_date = _accrual_date(kase)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
+
+    people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
+    if not people:
+        return {"success": False, "error": "No employees in the case data."}
+    journals, problems = id_accrual_journals(people)
+    if problems:
+        return {"success": False, "error": "Accrual not posted — " + "; ".join(problems[:6])
+                + (f" (+{len(problems) - 6} more)" if len(problems) > 6 else "")}
+
+    ids, err = await _id_accounts(org_id, {k for j in journals for k, _dc, _a in j["lines"]})
+    if err:
+        return {"success": False, "error": err}
+
+    contacts = {}
+    ic_names = [(j["person"].get("name") or "").strip() for j in journals if j["person"]]
+    if ic_names:
+        try:
+            contacts = await fetch_contacts(org_id)
+            for n in ic_names:
+                if n.lower() not in contacts:
+                    contacts[n.lower()] = await create_contact(org_id, n, "vendor")
+        except Exception as e:
+            return {"success": False, "error": f"Contact resolution failed (nothing posted): {e}"}
+    cust_tag, tag_options, err = await _id_customer_tag(org_id, {j["client"] for j in journals})
+    if err:
+        return {"success": False, "error": err}
+
+    journal_ids, failed = [], []
+    for j in journals:
+        client, person = j["client"], j["person"]
+        who = (person.get("name") or "").strip() if person else ""
+        desc = (f"{entity_code}_CSI_{client}_IC_{who.replace(' ', '_')}_{mmm_yy}" if person
+                else f"{entity_code}_CSI_{client}_{mmm_yy}")
+        option = tag_options.get(client.lower()) if cust_tag else None
+        extra = {**({"customer_id": contacts.get(who.lower())} if person else {}),
+                 **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
+        try:
+            journal = await post_journal_entry(org_id, {
+                "journal_date":     journal_date,
+                "reference_number": f"ACCR-{kase['period']}-{entity_code}-{_id_slug(who or client)}-{str(kase['id'])[-8:]}",
+                "notes": (f"CSI Payroll Accrual – {kase.get('period')} – {client}"
+                          + (f" IC – {who}" if person else f" – {j['count']} consultant(s)")
+                          + f" – Ref: {kase['reference']}"),
+                "line_items": [{"account_id": ids[k], "debit_or_credit": dc, "amount": amt,
+                                "description": f"{desc} – {_id_account_label(k)}", **extra}
+                               for k, dc, amt in j["lines"]],
+            })
+            if journal.get("journal_id"):
+                journal_ids.append(journal["journal_id"])
+        except Exception as e:
+            failed.append({"client": client + (f" IC {who}" if person else ""), "error": str(e)})
+
+    if not journal_ids:
+        return {"success": False, "failed": failed,
+                "error": f"No accrual journals posted. First failure: {failed[0] if failed else 'none'}"}
+    db.from_("payroll_cases").update({
+        "zoho_org_id":      org_id,
+        "zoho_journal_ids": journal_ids,
+    }).eq("id", kase["id"]).execute()
+    return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
+            "failed": failed, "skipped": 0, "journal_date": journal_date,
+            "carriedToNextMonth": _round2(sum(j["carried"] for j in journals))}
+
+
+def _payment_excluded_ids(kase: dict) -> set:
+    """Employee IDs the bank file left out (sighting, document gate, ID
+    conflict, no bank account) — they are not paid, so not cleared either."""
+    check = kase.get("check_data") or {}
+    out: set = set()
+    for key, field in (("excludedNoFavourite", "employeeId"), ("excludedDocGate", "employeeId"),
+                       ("idConflicts", "csiEmployeeId"), ("excludedMissing", "employeeId"),
+                       ("excludedNoBank", "employeeId")):
+        for fl in (check.get(key) or []):
+            out.add(str(fl.get(field, "")))
+    return out
+
+
+async def _auto_book_payment_id(kase: dict, db) -> dict:
+    """PTHIT payment, client-wise like the accrual: DR Accrued Salaries and
+    Wages / CR Bank_Mandiri_IDR per client for IDR payees; USD payees (paid
+    from Bank_Mandiri_USD) in a USD journal at the file's MoF rate."""
+    org_id = get_entity_org(kase.get("entity", "")).get("id") or kase.get("zoho_org_id")
+    if not org_id:
+        return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
+    payment_date = kase.get("payment_date") or (kase.get("payment_approved_at") or _now())[:10]
+    mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
+    excluded = _payment_excluded_ids(kase)
+
+    groups: dict = {}   # (client, currency, fx) → [idr total, pay total, count]
+    for ent in (kase.get("parsed_data") or {}).get("entities", []):
+        for emp in ent.get("employees", []):
+            if str(emp.get("employeeId", "")) in excluded or _round2(emp.get("netSalary")) <= 0:
+                continue
+            ccy = (emp.get("payCurrency") or "IDR").upper()
+            key = ((emp.get("costCentre") or "").strip(), ccy, float(emp.get("fxRate") or 1) if ccy != "IDR" else 1.0)
+            g = groups.setdefault(key, [0.0, 0.0, 0])
+            g[0] += float(emp.get("netSalary") or 0)
+            g[1] += float(emp.get("payNet") or emp.get("netSalary") or 0)
+            g[2] += 1
+    if not groups:
+        return {"success": False, "error": "No payment rows found (no paid consultant with net salary > 0)"}
+    if any(ccy not in ("IDR", "USD") for _c, ccy, _fx in groups):
+        return {"success": False, "error": "PTHIT pays in IDR or USD only — check the pay currency."}
+
+    keys = {"accrued_salaries"} | {("bank_usd" if ccy == "USD" else "bank_idr") for _c, ccy, _fx in groups}
+    ids, err = await _id_accounts(org_id, keys)
+    if err:
+        return {"success": False, "error": err}
+    cust_tag, tag_options, err = await _id_customer_tag(org_id, {c for c, _ccy, _fx in groups})
+    if err:
+        return {"success": False, "error": err}
+
+    journal_ids, failed = [], []
+    for (client, ccy, fx), (idr_total, pay_total, count) in sorted(groups.items()):
+        amount = _round2(pay_total if ccy == "USD" else idr_total)
+        desc = f"{entity_code}_CSI_Payment_{client}_{mmm_yy}" + ("_USD" if ccy == "USD" else "")
+        option = tag_options.get(client.lower()) if cust_tag else None
+        extra = {"description": desc,
+                 **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
+        payload = {
+            "journal_date":     payment_date,
+            "reference_number": f"PMT-{kase['period']}-{entity_code}-{_id_slug(client)}{'-USD' if ccy == 'USD' else ''}-{str(kase['id'])[-8:]}",
+            "notes": f"CSI Salary Payment – {kase.get('period')} – {client} – {count} consultant(s) – {ccy} – Ref: {kase['reference']}",
+            "line_items": [
+                {"account_id": ids["accrued_salaries"], "debit_or_credit": "debit", "amount": amount, **extra},
+                {"account_id": ids["bank_usd" if ccy == "USD" else "bank_idr"], "debit_or_credit": "credit",
+                 "amount": amount, **extra},
+            ],
+        }
+        if ccy == "USD":
+            payload.update({"currency_id": ID_USD_CURRENCY_ID, "exchange_rate": fx})
+        try:
+            journal = await post_journal_entry(org_id, payload)
+            if journal.get("journal_id"):
+                journal_ids.append(journal["journal_id"])
+        except Exception as e:
+            failed.append({"client": f"{client} ({ccy})", "error": str(e)})
+
+    if not journal_ids:
+        return {"success": False, "error": f"All {len(failed)} payment journals failed. First: {failed[0]}"}
+    existing = kase.get("zoho_journal_ids") or []
+    db.from_("payroll_cases").update({
+        "zoho_org_id":      org_id,
+        "zoho_journal_ids": existing + journal_ids,
+        "zoho_posted_at":   _now(),
+        "status":           "zoho_posted",
+    }).eq("id", kase["id"]).execute()
+    _record_journal_post(
+        db, kase, org_id=org_id, journal_id=journal_ids[0], journal_date=payment_date,
+        posted_count=sum(c for _i, _p, c in groups.values()),
+        posted_by_name=kase.get("payment_approved_by") or "",
+    )
+    await fire_aria_webhook(db, kase["id"])
+    return {"success": not failed, "posted": len(journal_ids), "failed": len(failed),
+            "journal_ids": journal_ids, "results": failed}
 
 
 # ─── Payroll (internal employee) account IDs (HSSB org 762447369) ────────────
@@ -1758,6 +2009,8 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
     """
     if get_entity_country(kase.get("entity", "")) == "NP":
         return await _auto_book_accruals_np(kase, db, internal=False)
+    if get_entity_country(kase.get("entity", "")) == "ID":
+        return await _auto_book_accruals_id(kase, db)
     org_cfg = get_entity_org(kase.get("entity", ""))
     org_id  = org_cfg.get("id")
     if not org_id:
@@ -1968,6 +2221,11 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
     if get_entity_country(kase.get("entity", "")) == "NP":
         # HNPL invoices in the same month — no revenue accrual (finance, 2026-10-27).
         return {"success": True, "not_applicable": True}
+    if get_entity_country(kase.get("entity", "")) == "ID":
+        # Finance accrues Huawei / Applications / Wipro / Ericsson revenue, but
+        # the PTHIT pay file has no billing figures to accrue from.
+        return {"success": True, "not_applicable": True,
+                "note": "PTHIT pay file has no billing amounts — revenue accrual not posted."}
 
     org_id = get_entity_org(kase.get("entity", "")).get("id")
     if not org_id:
@@ -2057,6 +2315,8 @@ async def _auto_book_payment(kase: dict, db) -> dict:
     Posts ONE Zoho expense per consultant: DR Consultant Salary Payable / CR bank
     (Net Salary). Statutory liabilities are cleared by statutory.py.
     """
+    if get_entity_country(kase.get("entity", "")) == "ID":
+        return await _auto_book_payment_id(kase, db)
     org_cfg = get_entity_org(kase.get("entity", ""))
     org_id  = org_cfg.get("id") or kase.get("zoho_org_id")
     if not org_id:

@@ -1,4 +1,5 @@
 import io
+import calendar
 import os
 import re
 import base64
@@ -1165,11 +1166,54 @@ async def generate_and_store_bank_files(kase: dict, db, triggered_by: str) -> di
 
 
 async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) -> dict:
-    raise NotImplementedError(
-        "Indonesia (PTHIT) bank payment file generation is not yet "
-        "configured — no bank/format template has been entered for this "
-        "entity (Maybank's RCGEN2 format only applies to Malaysia)."
-    )
+    """PTHIT: no Bank Mandiri bulk-upload template on file yet, so every payee
+    goes on a payment list — "IDR Payments" (from Bank_Mandiri_IDR) and "USD
+    Payments" (from Bank_Mandiri_USD, in USD as the pay file states). Bank
+    details are the pay file's own "Bank Transfer" column; a row whose
+    account couldn't be read cleanly is listed with the reason, never fixed
+    up. Same per-row controls and cross-check as the other countries."""
+    sel = _payees_with_exclusions(kase, db, triggered_by, use_consultant_db=False)
+    if sel["excludedDocGate"] and not sel["payees"]:
+        raise ValueError("No consultants cleared document gates — bank file cannot be generated")
+    pay_date = kase.get("payment_date") or datetime.now(timezone.utc).date().isoformat()
+    yr, mo, dy = pay_date.split("-")
+    period = str(kase.get("period") or "")
+    wage_month = (f"{calendar.month_abbr[int(period[4:6])]}'{period[2:4]}"
+                  if period[:6].isdigit() and 1 <= int(period[4:6]) <= 12 else f"{mo}/{yr}")
+    by_ccy: dict = {"IDR": [], "USD": []}
+    manual = []
+    for p in sel["payees"]:
+        ccy = p.get("payCurrency") or "IDR"
+        if ccy not in by_ccy:
+            raise ValueError(f"{p['name']}: pay currency {ccy} — PTHIT pays in IDR or USD only")
+        reason = p.get("bankProblem") or ("Manual bank payment (USD)" if ccy == "USD" else "Manual bank payment")
+        if ccy == "USD":
+            reason += f" — USD {p['payAmount']:,.2f}"
+        row = {**p, "reason": reason}
+        by_ccy[ccy].append(row)
+        manual.append(row)
+    head = ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount", "Account Holder", "Note"]
+    sheets = []
+    for ccy, src in (("IDR", "Bank_Mandiri_IDR"), ("USD", "Bank_Mandiri_USD")):
+        rows = by_ccy[ccy]
+        if not rows and ccy == "USD":
+            continue
+        sheets.append((f"{ccy} Payments",
+                       [[f"Payment list — {kase.get('entity', '')} — {kase.get('reference', '')}"],
+                        ["Payment date", pay_date], ["Currency", ccy], ["Pay from", src],
+                        ["Total", round(sum(r["payAmount"] for r in rows), 2)]],
+                       head,
+                       [[n, r["name"], r["employeeId"], r["costCentre"], r["bankName"], r["accountNumber"],
+                         round(r["payAmount"], 2), r["payeeName"], r.get("bankProblem") or f"Salary {wage_month}"]
+                        for n, r in enumerate(rows, 1)]))
+    xlsx = _payment_workbook(sheets)
+    # Reconcile in pay currency: each sheet's account + amount against the payees.
+    expected = [{"accountNumber": r["accountNumber"], "amount": r["payAmount"]} for r in manual]
+    crosscheck = _reconcile_payment_file(xlsx, expected, [(t, 6, 7) for t, *_ in sheets])
+    return await _store_payment_file(
+        kase, db, triggered_by, bank_format="MANUAL_ID",
+        xlsx_name=f"PTHIT_Payment_List_{kase['reference']}_{dy}{mo}{yr}.xlsx", xlsx_bytes=xlsx,
+        sel=sel, manual=manual, crosscheck=crosscheck, bank_txt=None)
 
 
 # ─── Nepal (HNPL) — bulk salary upload (Cash at Bank - SCB) ──────────────────
@@ -1449,15 +1493,17 @@ def build_ph_rcms_txt(rows: list, crediting_date: str) -> tuple[str, str]:
     return f"RC{mo}{dy}{yr}.txt", "\n".join(lines)
 
 
-def _payees_with_exclusions(kase: dict, db, triggered_by: str) -> dict:
+def _payees_with_exclusions(kase: dict, db, triggered_by: str, use_consultant_db: bool = True) -> dict:
     """The CSI rows to pay, after the same per-row controls the Malaysian
     generator applies (missing sighting, document gate, inconsistent Employee
     ID) — minus the Maybank-MY Favourite Beneficiary Code, which only exists
     in Maybank MY CMS. Bank details: the corroborated consultant record
-    (match_consultant), else the bank fields HexaFlow sent on this run."""
+    (match_consultant), else the bank fields HexaFlow sent on this run.
+    use_consultant_db=False (PTHIT): the pay file's own bank details only —
+    the consultant database holds no Indonesian consultants to match."""
     entities = (kase.get("parsed_data") or {}).get("entities", [])
     check = kase.get("check_data") or {}
-    consultants = build_consultant_list(db, [])
+    consultants = build_consultant_list(db, []) if use_consultant_db else []
     try:
         sighting_rows = db.from_("consultant_sighting").select("employee_id,status").eq(
             "case_id", kase["id"]).execute().data or []
@@ -1511,6 +1557,9 @@ def _payees_with_exclusions(kase: dict, db, triggered_by: str) -> dict:
                 "amount": float(emp.get("netSalary") or 0),
                 "accountNumber": account, "bankName": bank_name,
                 "bankSource": "consultant_db" if matched and matched.get("accountNo") else "csi",
+                "payCurrency": (emp.get("payCurrency") or "").upper(),
+                "payAmount": float(emp.get("payNet") or emp.get("netSalary") or 0),
+                "bankProblem": emp.get("bankProblem") or "",
             }
             if payee["amount"] <= 0:
                 continue

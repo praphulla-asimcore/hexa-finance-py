@@ -1,4 +1,5 @@
 import io
+import re
 from datetime import datetime, date
 from openpyxl import load_workbook
 import xlrd
@@ -135,13 +136,249 @@ def _parse_employee_my(row, col_map) -> dict | None:
     }
 
 
-def _parse_employee_id(row, col_map) -> dict | None:
-    raise NotImplementedError(
-        "Indonesia (PTHIT) CSI parsing is not yet configured — no column "
-        "schema has been defined for this entity's payroll file format yet. "
-        "A sample CSI file is needed to map its columns before this entity "
-        "can be uploaded."
-    )
+# ─── Indonesia (PTHIT) ────────────────────────────────────────────────────────
+# "PTHIT CSI Template.xlsx" (Salary Advise, 2026-11): one sheet per pay
+# currency ("Sep 2026 (IDR)", "Sep 2026 (USD)"), a two-row header (group names
+# on the first row, e.g. "Employee Contribution", their parts on the second,
+# e.g. "BPJS TK (JHT) 2%"), one row per person grouped by the Project column.
+# Every figure is a formula, so the file must have been saved by Excel (cached
+# values). Sheets without a "Net Transfer" header — TER (tax table), Former
+# Employee (back-up for rows already on the IDR sheet) — are not pay sheets.
+# The USD sheet shows its people twice: in USD, then converted at the MoF rate,
+# each block closed by a "Total Amount" row; only the USD block is read, and
+# converted here at that same rate, so every amount in the case is IDR.
+
+def _id_norm(val) -> str:
+    return " ".join(str(val or "").replace("\n", " ").split()).lower()
+
+
+def _id_find_header(rows) -> int | None:
+    for i, row in enumerate(rows):
+        names = {_id_norm(c) for c in row or ()}
+        if "name" in names and "gross income" in names and any(
+                n.startswith(("net transfer", "nett transfer")) for n in names):
+            return i
+    return None
+
+
+def _id_columns(head, sub) -> tuple[dict, list]:
+    """field → column index, from the two header rows. Group parts are found
+    by keyword inside their group, so a changed rate in a sub-header
+    ("BPJS (JHT+JKK+JKM) 4,24%") doesn't break the mapping."""
+    main: dict = {}
+    for i, c in enumerate(head):
+        n = _id_norm(c)
+        if n and n not in main:
+            main[n] = i
+    subs = {i: _id_norm(c) for i, c in enumerate(sub or ()) if _id_norm(c)}
+
+    def first(*prefixes):
+        return next((i for n, i in sorted(main.items(), key=lambda kv: kv[1])
+                     if n.startswith(prefixes)), None)
+
+    cols = {
+        "project": first("project"), "nationality": first("nationality"),
+        "status": first("status"), "name": main.get("name"),
+        "joinDate": first("join date"), "endDate": first("end date"), "resignDate": first("resign date"),
+        "idNumber": first("ktp"), "npwp": first("npwp"), "maritalStatus": first("marital status"),
+        "basicSalary": first("basic salary"), "allowance": first("allowance"),
+        "monthlyGross": first("gross salary"), "taxableDeduction": first("(taxable) deduction"),
+        "grossIncome": main.get("gross income"), "pph21": first("pph 21", "pph21"),
+        "nonTaxableAddition": first("non-taxable addition"), "nonTaxableDeduction": first("non-taxable deduction"),
+        "advanceDeduction": first("advance deduction"),
+        "thrPaid": next((i for n, i in main.items() if n.startswith("thr") and "already paid" in n), None),
+        "net": first("net transfer", "nett transfer"),
+        "remarks": first("remarks"), "bankTransfer": first("bank transfer"),
+    }
+    missing = [f for f in ("project", "name", "grossIncome", "pph21", "net") if cols[f] is None]
+
+    def span(start_key, end_key):
+        a, b = main.get(start_key), main.get(end_key)
+        return [] if a is None or b is None else [i for i in range(a, b) if i in subs]
+
+    # Taxable additions: every part between "(Taxable) Addition" and "(Taxable) Deduction".
+    add = span("(taxable) addition", "(taxable) deduction")
+    if not add and main.get("(taxable) addition") is not None:
+        add = [main["(taxable) addition"]]
+    additions = {}
+    for key, words in (("incentive", ("incentive", "galloping")), ("overtime", ("overtime",)),
+                       ("bta", ("bta", "perdiem")), ("leaveEncashment", ("leave encashment",)),
+                       ("bonus", ("bonus",)), ("grossUp", ("borne by com", "gross up"))):
+        additions[key] = next((i for i in add if any(w in subs[i] for w in words)), None)
+    additions["thr"] = next((i for i in add if subs[i] == "thr"), None)
+    cols.update(additions)
+    cols["otherAdditions"] = [i for i in add if i not in additions.values()]
+
+    for side, (a, b) in (("Employee", ("employee contribution", "company contribution")),
+                         ("Employer", ("company contribution", "non-taxable addition"))):
+        part = span(a, b)
+        cols[f"jht{side}"] = next((i for i in part if "jht" in subs[i]), None)
+        cols[f"jp{side}"] = next((i for i in part if "(jp)" in subs[i]), None)
+        cols[f"kes{side}"] = next((i for i in part if "kesehatan" in subs[i]), None)
+        if not part:
+            missing.append(f"{a.title()} (BPJS parts)")
+    return cols, missing
+
+
+_ID_BANK_RE = re.compile(
+    r"^\s*(?P<bank>.*?)[\s.:]*(?P<acct>\d[\d\- ]*\d[A-Za-z]*)\s*(?:\((?P<ccy>[A-Za-z]{3})\))?\s*"
+    r"(?:a/n|an)\s+(?P<holder>.+?)\s*$", re.I)
+
+
+def parse_id_bank_transfer(text: str) -> dict:
+    """'Bank Mandiri : 124-00-0992973-9 (USD) a/n Bikash Kumar Agarwal' →
+    bank / account (digits only) / currency / holder. ``problem`` is set when
+    the cell can't be read safely — nothing is guessed on a payment field."""
+    raw = " ".join(str(text or "").split())
+    m = _ID_BANK_RE.match(raw)
+    if not m:
+        return {"bankName": "", "bankAccountNumber": "", "bankAccountName": "", "bankCurrency": "",
+                "bankProblem": (f"Bank Transfer '{raw}' has no bank account number" if raw
+                                else "Bank Transfer is blank")}
+    acct_raw = m["acct"]
+    holder = re.sub(r"\s*\(.*?\)\s*$", "", m["holder"]).strip()   # "(change per feb 24)"
+    bank = re.sub(r"\s+", " ", m["bank"]).strip(" .:")
+    out = {"bankName": bank, "bankAccountNumber": re.sub(r"\D", "", acct_raw),
+           "bankAccountName": holder, "bankCurrency": (m["ccy"] or "").upper(), "bankProblem": ""}
+    if re.search(r"[A-Za-z]", acct_raw):
+        out["bankProblem"] = f"Account number '{acct_raw}' contains letters — confirm the account"
+    elif not bank:
+        out["bankProblem"] = "Bank name missing in Bank Transfer"
+    return out
+
+
+def _id_fx_rate(rows) -> float | None:
+    """The MoF exchange rate, written in the cell below its 'MoF Ex. Rate' label."""
+    for r, row in enumerate(rows):
+        for c, val in enumerate(row or ()):
+            if _id_norm(val).startswith("mof ex"):
+                below = rows[r + 1] if r + 1 < len(rows) else ()
+                rate = _to_num(below[c]) if c < len(below) else 0
+                return rate or None
+    return None
+
+
+def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "IDR") -> dict | None:
+    """One PTHIT pay row → employee dict, every amount in IDR. None for a row
+    with no name or no figures at all (e.g. a resigned person left at zero)."""
+    def cell(key):
+        i = cols.get(key)
+        return row[i] if i is not None and i < len(row) else None
+
+    def num(key):
+        return _to_num(cell(key))
+
+    def txt(key):
+        v = cell(key)
+        return "" if v is None else " ".join(str(v).split())
+
+    name = txt("name")
+    if not name or name.lower().startswith("total"):
+        return None
+    raw = {k: num(k) for k in (
+        "basicSalary", "allowance", "monthlyGross", "incentive", "overtime", "bta", "leaveEncashment",
+        "thr", "bonus", "grossUp", "taxableDeduction", "grossIncome", "pph21",
+        "jhtEmployee", "jpEmployee", "kesEmployee", "jhtEmployer", "jpEmployer", "kesEmployer",
+        "nonTaxableAddition", "nonTaxableDeduction", "advanceDeduction", "thrPaid", "net")}
+    raw["otherAdditions"] = sum(_to_num(row[i]) for i in cols.get("otherAdditions", []) if i < len(row))
+    if not any(raw.values()):
+        return None
+    idr = {k: round(v * fx, 2) for k, v in raw.items()}
+    # USD: the bank pays the net to the cent, so book exactly that, converted —
+    # the payment journal (same USD amount, same rate) then clears it to zero.
+    idr["net"] = round(round(raw["net"], 2) * fx, 2)
+
+    bpjs_tk_ee = round(idr["jhtEmployee"] + idr["jpEmployee"], 2)
+    bpjs_tk_er = round(idr["jhtEmployer"] + idr["jpEmployer"], 2)
+    employer = round(bpjs_tk_er + idr["kesEmployer"], 2)
+    status = txt("status")
+    nationality = txt("nationality")
+    id_number = txt("idNumber")
+    npwp = txt("npwp")
+    bank = parse_id_bank_transfer(txt("bankTransfer"))
+    return {
+        "employeeId":    id_number or (npwp if any(ch.isdigit() for ch in npwp) else "") or name,
+        "name":          name,
+        "costCentre":    txt("project"),
+        "nationality":   nationality,
+        "category":      "Foreign" if nationality.lower().startswith("foreign") else "Local",
+        "status":        status,
+        # Huawei's independent contractors are booked one by one (finance's
+        # PTHIT entries). The file has no marker for them yet, so "IC" in the
+        # Status column is what identifies one.
+        "isIC":          bool(re.search(r"\bIC\b|independent contractor", status, re.I)),
+        "idNumber":      id_number, "npwp": npwp, "maritalStatus": txt("maritalStatus"),
+        "joinDate": cell("joinDate"), "endDate": cell("endDate"), "resignDate": cell("resignDate"),
+        "remarks":       txt("remarks"),
+        "basicSalary":   idr["basicSalary"], "allowance": idr["allowance"],
+        "monthlyGross":  idr["monthlyGross"],
+        "incentive": idr["incentive"], "overtime": idr["overtime"], "bta": idr["bta"],
+        "leaveEncashment": idr["leaveEncashment"], "thr": idr["thr"], "bonus": idr["bonus"],
+        "grossUp": idr["grossUp"], "otherAdditions": idr["otherAdditions"],
+        "taxableDeduction": idr["taxableDeduction"],
+        "grossSalary":   idr["grossIncome"],          # Gross Income (taxable)
+        "pph21":         idr["pph21"],
+        "bpjsTkEmployee":  bpjs_tk_ee, "bpjsKesEmployee": idr["kesEmployee"],
+        "bpjsTkEmployer":  bpjs_tk_er, "bpjsKesEmployer": idr["kesEmployer"],
+        "nonTaxableAddition": idr["nonTaxableAddition"], "nonTaxableDeduction": idr["nonTaxableDeduction"],
+        "advanceDeduction":   idr["advanceDeduction"], "thrPaid": idr["thrPaid"],
+        "netSalary":     idr["net"],
+        "payCurrency":   pay_currency, "payNet": round(raw["net"], 2), "fxRate": fx,
+        **bank,
+        # Cost to PTHIT: gross income + non-taxable additions + employer BPJS.
+        "ctcHexa":       round(idr["grossIncome"] + idr["nonTaxableAddition"] + employer, 2),
+        "ctcHexaFile":   round(idr["grossIncome"] + idr["nonTaxableAddition"] + employer, 2),
+        # Shared statutory buckets, so the statutory schedules and the check
+        # summary read PTHIT like the other countries: BPJS TK in socso*,
+        # BPJS Kesehatan in health*, PPh21 in mtd.
+        "socsoEmployee": bpjs_tk_ee, "socsoEmployer": bpjs_tk_er,
+        "healthEmployee": idr["kesEmployee"], "healthEmployer": idr["kesEmployer"],
+        "mtd":           idr["pph21"],
+        # The file carries no billing — no CTC Client / Total Billing / Mgmt Fee.
+        "ctcClient": 0, "totalBilling": 0, "mgmtFee": 0,
+        "favouriteBeneficiaryCode": "", "clientType": "",
+        "claim": 0, "caDedn": 0,
+        "epfEmployee": 0, "epfEmployer": 0, "eisEmployee": 0, "eisEmployer": 0, "hrdf": 0,
+    }
+
+
+def _process_sheets_id(sheets: list[tuple[str, list]]) -> list[dict]:
+    """PTHIT pay sheets → one entity per Project (a project on both the IDR
+    and USD sheets becomes one entity; its people keep their pay currency)."""
+    groups: dict = {}
+    order: list = []
+    for sheet_name, rows in sheets:
+        h = _id_find_header(rows or [])
+        if h is None:
+            continue
+        cols, missing = _id_columns(rows[h], rows[h + 1] if h + 1 < len(rows) else ())
+        usd = "(usd)" in sheet_name.lower()
+        fx = 1.0
+        if usd:
+            fx = _id_fx_rate(rows[:h + 2]) or 0
+            if not fx:
+                raise ValueError(f"Sheet '{sheet_name}': no MoF exchange rate found (the 'MoF Ex. Rate' cell)")
+        for row in rows[h + 2:]:
+            if not row:
+                continue
+            if any(_id_norm(c).startswith("total amount") for c in row):
+                break   # USD sheet: the IDR-converted copy of the same people follows
+            emp = _parse_employee_id(row, cols, fx, "USD" if usd else "IDR")
+            if emp is None:
+                continue
+            key = (emp["costCentre"] or sheet_name.strip())
+            if key.lower() not in groups:
+                groups[key.lower()] = {"sheetName": key, "employees": [], "missingColumns": []}
+                order.append(key.lower())
+            g = groups[key.lower()]
+            g["employees"].append(emp)
+            g["missingColumns"] = sorted(set(g["missingColumns"]) | set(missing))
+    out = []
+    for k in order:
+        g = groups[k]
+        g["totalCTC"] = round(sum(e["ctcHexa"] for e in g["employees"]), 2)
+        out.append(g)
+    return out
 
 
 def _np_sides(row, col_map, name) -> tuple[float, float]:
@@ -285,11 +522,14 @@ def _get_csi_parser(country: str):
 REQUIRED_COLUMNS: dict = {
     "MY": ["Employee ID", "CTC Hexa", "Gross Salary", "Net Salary"],
     "NP": ["Employee", "Gross Income", "Net Salary"],   # EIN: CSI files only
+    # ID: checked by _id_columns (two-row header), not by literal name.
 }
 
 
 def _process_sheets(sheets: list[tuple[str, list]], country: str = "MY") -> list[dict]:
     """Build entities list from (sheet_name, rows) pairs."""
+    if (country or "").upper() == "ID":
+        return _process_sheets_id(sheets)   # two-row header, per-currency sheets
     parse_employee = _get_csi_parser(country)
     entities = []
     for sheet_name, rows in sheets:

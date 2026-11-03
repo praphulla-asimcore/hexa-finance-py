@@ -349,6 +349,10 @@ SCHEDULES: dict = {
     "SHG":        ("SHG Funds / FWL Schedule",              "shg",            None,             "SGD"),
     "SSB":        ("Social Security Board Contribution Schedule", "socsoEmployee", "socsoEmployer", "MMK"),
     "PIT":        ("Personal Income Tax Withheld",          "mtd",            None,             "MMK"),
+    # Indonesia (PTHIT) — from the pay file (parser._parse_employee_id)
+    "PPH21":      ("PPh 21 Withheld",                       "mtd",            None,             "IDR"),
+    "BPJS_TK":    ("BPJS Ketenagakerjaan Contribution Schedule", "socsoEmployee", "socsoEmployer", "IDR"),
+    "BPJS_KES":   ("BPJS Kesehatan Contribution Schedule",  "healthEmployee", "healthEmployer", "IDR"),
 }
 
 
@@ -410,7 +414,7 @@ STATUTORY_FILE_GENERATORS: dict = {
         "HRDF":      generate_hrdf_file,
         "MTD":       generate_mtd_file,
     },
-    "ID": {},  # BPJS Kesehatan, BPJS Ketenagakerjaan, PPh21 -- not yet implemented
+    "ID": {t: _schedule_generator(t) for t in ("PPH21", "BPJS_TK", "BPJS_KES")},
     "NP": {},  # SSF or PF+Gratuity, TDS -- not yet implemented
     "PH": {t: _schedule_generator(t) for t in ("PAGIBIG", "PHILHEALTH", "SSS", "WHT")},
     "SG": {t: _schedule_generator(t) for t in ("CPF", "SDL", "SHG")},

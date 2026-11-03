@@ -1,0 +1,379 @@
+"""PTHIT (Indonesia): pay-file parsing (two-row header, IDR + USD sheets), the
+client-wise accrual per "APEX Required Accounting Entries_PTHIT", the payment
+list, the payment journals and the statutory schedules. Synthetic people and
+numbers only — no DB or Zoho."""
+import asyncio
+import base64
+import io
+
+import openpyxl
+import pytest
+
+from app.routers import payroll_cases as pc
+from app.routers import statutory as st
+from app.services import bank_files as bf
+from app.services import id_accounting as ida
+from app.services import statutory_files as sf
+from app.services.parser import parse_excel_buffer, parse_id_bank_transfer
+
+# ── A file laid out like "PTHIT CSI Template.xlsx" ────────────────────────────
+HEAD = (["Project", "Nationality", "Status", "Name", "Join Date", "End Date", "Resign Date",
+         "KTP/\nPassport Number", "NPWP", "Marital Status", "Basic Salary", "Allowance", "Gross Salary",
+         "(Taxable)\nAddition", None, None, None, None, None, None, "(Taxable) Deduction", "Gross Income",
+         "PPH 21", "Employee Contribution", None, None, "Company Contribution", None, None,
+         "Non-Taxable\nAddition", "Non-Taxable\nDeduction", "Advance Deduction", "THR (Already paid)",
+         "Net Transfer \n(IDR)", "Remarks", "Bank Transfer", None, "Taxable ER BPJS TK", "Category",
+         "Gross Taxable Income", "Efective Tariff Rate %", "PPH 21"])
+SUB = ([None] * 13 + ["Galloping / Incentive", "Overtime", "BTA / Perdiem", "Leave Encashment / Accomodation",
+                      "THR", "Bonus", "EE BPJS Contr. & PPh21 borne by Com.(Gross up)",
+                      "Unpaid Leave / Absent / Owe Hour", None, None,
+                      "BPJS TK                        (JHT) 2%", "BPJS TK                       (JP) 1%",
+                      "BPJS Kesehatan 1%", "BPJS (JHT+JKK+JKM)  4,24%", "BPJS (JP) 2%", "BPJS Kesehatan 4%"])
+
+
+def _row(project, name, ktp, *, basic, allow=0, add=None, unpaid=0, pph=0, ee=(0, 0, 0), er=(0, 0, 0),
+         nta=0, ntd=0, adv=0, thr_paid=0, net=None, status=None, nat="Local", bank="Bank Mandiri 1230004567890 a/n X"):
+    add = add or {}
+    gross_m = basic + allow
+    adds = [add.get(k, 0) for k in ("incentive", "overtime", "bta", "leave", "thr", "bonus", "grossup")]
+    gi = gross_m + sum(adds) - unpaid
+    if net is None:
+        net = gi - pph - sum(ee) + nta - ntd - adv - thr_paid
+    return ([project, nat, status, name, None, None, None, ktp, ktp, "TK/0", basic, allow, gross_m]
+            + adds + [unpaid, gi, pph, *ee, *er, nta, ntd, adv, thr_paid, net, "Monthly Tax will be borne by employee",
+                      bank, None, 0, "A", gi, 0.05, pph])
+
+
+IDR_ROWS = [
+    _row("HUAWEI", "Budi Santoso", "3171000000000001", basic=10_000_000, allow=1_000_000,
+         add={"overtime": 500_000}, pph=300_000, ee=(220_000, 110_000, 110_000), er=(466_400, 220_000, 440_000),
+         ntd=120_000, bank="Bank Mandiri : 131-00-0222963-3 a/n Budi Santoso"),
+    _row("HUAWEI", "Wang Wei", "EA0000001", nat="Foreign", basic=50_000_000, allow=1_000_000, pph=6_000_000,
+         ee=(1_020_000, 0, 120_000), er=(2_162_400, 0, 480_000), adv=4_500_000,
+         bank="Bank BCA 4670286512 a/n Wang Wei"),
+    # Unpaid leave larger than pay: the file leaves Net at 0, recovered next month.
+    _row("HUAWEI", "Govind Example", "Z0000002", nat="Foreign", basic=20_000_000, allow=1_000_000,
+         unpaid=20_800_000, ee=(420_000, 0, 120_000), er=(890_400, 0, 480_000), net=0,
+         bank="Bank Mandiri 070-00-1190960-8 a/n Govind Example"),
+    _row("HUAWEI", "Ika Contractor", "3171000000000003", basic=15_000_000, pph=750_000, ee=(0, 0, 150_000),
+         er=(0, 0, 600_000), status="IC", bank="BANK BNI 1234567890 a/n Ika Contractor"),
+    _row("xFusion", "Riza Example", "3328000000000004", basic=48_000_000, allow=1_000_000, pph=8_456_582,
+         ee=(980_000, 110_863, 120_000), er=(2_077_600, 221_726, 480_000),
+         bank="Bank Mandiri. 1240010206010 a/n Riza Example (change per feb 24)"),
+    _row("Multiplier", "No Bank Person", "P0000005", nat="Foreign", basic=60_000_000, pph=12_160_800,
+         ee=(1_200_000, 0, 120_000), er=(2_544_000, 0, 480_000), bank="No Bank Person"),
+    _row("Novartis", "Zero Row", "3174000000000006", basic=0, status="Resigned – Date not previously informed."),
+]
+FX = 17863
+USD_PEOPLE = [("SUBEX", "Bikash Example", "Z4210843", 3000, 578, (60, 0, 120000 / FX), (127.2, 0, 480000 / FX), 0),
+              ("SUBEX", "Reshma Example", "R2897430", 4241.17, 944, (84.8234, 0, 120000 / FX),
+               (179.825608, 0, 480000 / FX), 666.67)]
+
+
+def _usd_rows():
+    rows = [["All Project"], ["Salary Advise September"] + [None] * 36 + ["BPJS Limit EE", 120000 / FX],
+            [None] * 37 + ["BPJS Limit ER", 480000 / FX, None, None, None, "MoF Ex. Rate"]]
+    head = list(HEAD[:36]) + [None] * 6 + [FX]
+    sub = list(SUB) + [None] * (37 - len(SUB)) + ["Taxable ER BPJS TK", "Category", "Gross Taxable Income",
+                                                     "Efective Tariff Rate %", "PPH 21", "PPH21 \nIn USD"]
+    rows += [head, sub]
+    for proj, name, pp, basic, pph, ee, er, adv in USD_PEOPLE:
+        rows.append(_row(proj, name, pp, nat="Foreign", basic=basic, pph=pph, ee=ee, er=er, adv=adv,
+                         bank=f"Bank Mandiri : 124-00-099297{len(name)}-9 (USD) a/n {name}"))
+    rows.append([None] * 8 + ["Total Amount", None, 7241.17])
+    rows.append([])
+    for proj, name, pp, basic, pph, ee, er, adv in USD_PEOPLE:   # the same people again, in IDR
+        rows.append(_row(proj, name, pp, nat="Foreign", basic=basic * FX, pph=pph * FX))
+    rows.append([None] * 8 + ["Total Amount"])
+    return rows
+
+
+def _xlsx():
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    ws = wb.create_sheet("Sep 2026 (IDR)")
+    for r in [["All Project", *[None] * 40, "Credit", -1], ["Salary Advise September 2026"], [None] * 10 + [1, 2, 3],
+              HEAD, SUB, *IDR_ROWS]:
+        ws.append(r)
+    ws = wb.create_sheet("Sep 2026 (USD)")
+    for r in _usd_rows():
+        ws.append(r)
+    ws = wb.create_sheet("TER")
+    ws.append([None, None, "MINA", "MAXA", "TERA"])
+    ws = wb.create_sheet("Former Employee")   # back-up for rows already on the IDR sheet
+    ws.append(["Article 17  Rate(progressive)"])
+    ws.append(["Project", "Nationality", "Status", "Name", "Join Date", "End Date", "Resign Date", "KTP",
+               "NPWP", "Marital Status", "Gross Income", "Rate", "PPH 21", "THP", "Remarks"])
+    ws.append(["HUAWEI", "Local", "Former Employee", "Budi Santoso", None, None, None, "x", "x", "TK/0", 100, 0.05, 5, 95])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@pytest.fixture(scope="module")
+def entities():
+    return parse_excel_buffer(_xlsx(), "ID")
+
+
+def _people(entities):
+    return {e["name"]: e for ent in entities for e in ent["employees"]}
+
+
+# ── Parsing ───────────────────────────────────────────────────────────────────
+def test_groups_by_project_and_skips_backup_sheets_and_zero_rows(entities):
+    assert [e["sheetName"] for e in entities] == ["HUAWEI", "xFusion", "Multiplier", "SUBEX"]
+    people = _people(entities)
+    assert "Zero Row" not in people
+    assert len(people) == 8   # 6 IDR + 2 USD — the IDR copy of the USD block is not read
+    assert all(not e["missingColumns"] for e in entities)
+
+
+def test_two_row_header_maps_bpjs_parts(entities):
+    b = _people(entities)["Budi Santoso"]
+    assert b["grossSalary"] == 11_500_000 and b["overtime"] == 500_000
+    assert (b["bpjsTkEmployee"], b["bpjsKesEmployee"]) == (330_000, 110_000)
+    assert (b["bpjsTkEmployer"], b["bpjsKesEmployer"]) == (686_400, 440_000)
+    assert b["pph21"] == 300_000 and b["nonTaxableDeduction"] == 120_000
+    assert b["employeeId"] == "3171000000000001" and b["category"] == "Local"
+    assert b["ctcHexa"] == 11_500_000 + 686_400 + 440_000
+    # shared statutory buckets for schedules / check summary
+    assert (b["socsoEmployee"], b["healthEmployer"], b["mtd"]) == (330_000, 440_000, 300_000)
+
+
+def test_usd_sheet_converted_at_mof_rate(entities):
+    p = _people(entities)["Bikash Example"]
+    assert p["payCurrency"] == "USD" and p["fxRate"] == FX
+    assert p["grossSalary"] == 3000 * FX and p["pph21"] == 578 * FX
+    assert p["bpjsKesEmployee"] == 120_000 and p["bpjsKesEmployer"] == 480_000
+    assert p["payNet"] == round(3000 - 578 - 60 - 120000 / FX, 2)
+    assert p["netSalary"] == round(p["payNet"] * FX, 2)   # what the USD payment clears
+
+
+def test_usd_sheet_without_rate_is_refused():
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Oct 2026 (USD)"
+    for r in [["All Project"], [], [], HEAD, SUB, _row("SUBEX", "A", "Z1", basic=1000, net=1000)]:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    with pytest.raises(ValueError, match="MoF exchange rate"):
+        parse_excel_buffer(buf.getvalue(), "ID")
+
+
+@pytest.mark.parametrize("text,bank,acct,holder,ccy", [
+    ("Bank Mandiri : 131-00-0222963-3 a/n Riza Kurnia Rakhman", "Bank Mandiri", "1310002229633", "Riza Kurnia Rakhman", ""),
+    ("Bank Mandiri. 700011115727 a/n Wu Dan (change per feb 24)", "Bank Mandiri", "700011115727", "Wu Dan", ""),
+    ("Bank Mandiri : 124-00-0992973-9 (USD) a/n Bikash Kumar Agarwal", "Bank Mandiri", "1240009929739", "Bikash Kumar Agarwal", "USD"),
+    ("Bank HSBC : 050-254820-736 an Tala Marie Arungayan Taningco", "Bank HSBC", "050254820736", "Tala Marie Arungayan Taningco", ""),
+    ("Mandiri Bank: 1290013395559 a/n Eka", "Mandiri Bank", "1290013395559", "Eka", ""),
+    ("Bank Mandiri999-99-9999999-9 a/n A B", "Bank Mandiri", "9999999999999", "A B", ""),
+    ("BANK SYARIAH INDONESIA 7123456789 a/n C", "BANK SYARIAH INDONESIA", "7123456789", "C", ""),
+])
+def test_bank_transfer_cell(text, bank, acct, holder, ccy):
+    b = parse_id_bank_transfer(text)
+    assert (b["bankName"], b["bankAccountNumber"], b["bankAccountName"], b["bankCurrency"], b["bankProblem"]) == \
+        (bank, acct, holder, ccy, "")
+
+
+def test_bank_transfer_cell_problems_are_reported_not_guessed():
+    assert parse_id_bank_transfer("Yuanlin Deng")["bankProblem"].endswith("no bank account number")
+    odd = parse_id_bank_transfer("BANK BNI 1341875376S  a/n Salsabila")
+    assert "contains letters" in odd["bankProblem"]
+
+
+# ── Accrual (finance's PTHIT entries) ─────────────────────────────────────────
+def _by_name(lines):
+    out = {}
+    for k, dc, a in lines:
+        name = (ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] if k.startswith("expense:") else ida.ID_ACCOUNT_NAMES[k])
+        out[name] = (dc, a)
+    return out
+
+
+def test_person_lines_follow_finance_entries(entities):
+    lines, carried, problem = ida.id_person_lines(_people(entities)["Budi Santoso"])
+    assert problem is None and carried == 0
+    assert sum(a for _k, a, _l in lines) == 0
+    got = {k: a for k, a, _l in lines}
+    assert got == {"expense:huawei": 12_626_400, "pph21": -300_000, "ee_bpjs_tk": -330_000, "ee_bpjs": -110_000,
+                   "er_bpjs_tk": -686_400, "er_bpjs": -440_000, "kitas_advance": -120_000,
+                   "accrued_salaries": -10_640_000}
+
+
+def test_negative_net_left_at_zero_is_carried_to_salary_advance(entities):
+    lines, carried, problem = ida.id_person_lines(_people(entities)["Govind Example"])
+    assert problem is None and carried == 340_000
+    assert ("salary_advance", 340_000, "Negative net, recovered next month") in lines
+    assert not any(k == "accrued_salaries" for k, _a, _l in lines)
+
+
+def test_thr_already_paid_and_unbalanced_rows_are_refused():
+    emp = {"name": "T", "costCentre": "HUAWEI", "grossSalary": 100, "netSalary": 100, "thrPaid": 50}
+    assert "THR (Already paid)" in ida.id_person_lines(emp)[2]
+    emp = {"name": "U", "costCentre": "HUAWEI", "grossSalary": 100, "netSalary": 90}
+    assert "differs" in ida.id_person_lines(emp)[2]
+
+
+def test_one_journal_per_client_and_one_per_huawei_ic(entities):
+    people = list(_people(entities).values())
+    journals, problems = ida.id_accrual_journals(people)
+    assert problems == []
+    kinds = sorted((j["client"], bool(j["person"])) for j in journals)
+    assert kinds == [("HUAWEI", False), ("HUAWEI", True), ("Multiplier", False), ("SUBEX", False), ("xFusion", False)]
+    for j in journals:
+        assert round(sum(a for _k, dc, a in j["lines"] if dc == "debit"), 2) == \
+               round(sum(a for _k, dc, a in j["lines"] if dc == "credit"), 2)
+    huawei = next(j for j in journals if j["client"] == "HUAWEI" and not j["person"])
+    assert huawei["count"] == 3 and huawei["carried"] == 340_000
+    lines = _by_name(huawei["lines"])
+    # carried 340,000 debit nets against Wang Wei's 4,500,000 advance deduction
+    assert lines["Consultant Salary Advance"] == ("credit", 4_160_000)
+    ic = next(j for j in journals if j["person"])
+    assert _by_name(ic["lines"])["Salary CTC - Huawei IC"] == ("debit", 15_600_000)
+    subex = next(j for j in journals if j["client"] == "SUBEX")
+    assert "Salary CTC - HSPL" in _by_name(subex["lines"])
+
+
+def test_unknown_client_is_resolved_by_name_or_refused():
+    ids, problems = ida.resolve_id_accounts([{"id": "W1", "name": "Salary CTC - Wipro"}],
+                                            ["expense:wipro", "expense:acme", "pph21"])
+    assert ids == {"expense:wipro": "W1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
+    assert problems == ["no Zoho account named 'Salary CTC - acme'"]
+
+
+# ── Router: checks, accrual, revenue, payment ─────────────────────────────────
+class _DB:
+    def __init__(self):
+        self.updates = []
+    def from_(self, _t):
+        return self
+    def select(self, *_a, **_k):
+        return self
+    def update(self, payload):
+        self.updates.append(payload)
+        return self
+    def insert(self, _p):
+        return self
+    def eq(self, *_a):
+        return self
+    def limit(self, *_a):
+        return self
+    def execute(self):
+        return type("R", (), {"data": []})()
+
+
+def _zoho(monkeypatch, posted):
+    async def no_chart(_org):
+        raise AssertionError("every PTHIT account is pinned")
+    async def contacts(_org):
+        return {}
+    async def create_contact(_org, name, _kind):
+        return "C-" + name
+    async def tags(_org):
+        return [{"tag_name": "Customer", "tag_id": "T1"}]
+    async def options(_org, _tag):
+        return {"huawei": "O-H"}
+    async def create_option(_org, _tag, label):
+        return "O-" + label
+    async def post(_org, payload):
+        posted.append(payload)
+        return {"journal_id": f"J{len(posted)}"}
+    async def webhook(*_a):
+        return None
+    for name, fn in dict(fetch_accounts=no_chart, fetch_contacts=contacts, create_contact=create_contact,
+                         fetch_reporting_tags=tags, fetch_tag_options=options, create_tag_option=create_option,
+                         post_journal_entry=post, fire_aria_webhook=webhook).items():
+        monkeypatch.setattr(pc, name, fn)
+
+
+def _case(entities, **extra):
+    return {"id": "case-0000abcd", "type": "CSI", "entity": "PTHIT", "period": "202609-EOM",
+            "reference": "CSI-PTHIT-202609-EOM-001", "parsed_data": {"entities": entities}, **extra}
+
+
+def test_check_flags_real_pthit_issues(entities):
+    chk = pc._build_check_data(entities, None, currency="IDR", country="ID")
+    codes = sorted((f["code"], f.get("employee")) for f in chk["flags"])
+    assert codes == [("MISSING_BANK_ACCOUNT", "No Bank Person"), ("NET_CARRIED_FORWARD", "Govind Example"),
+                     ("ZERO_NET", "Govind Example")]
+    assert set(chk["statutory"]) == {"pph21", "bpjs_tk_employee", "bpjs_tk_employer",
+                                     "bpjs_kes_employee", "bpjs_kes_employer"}
+
+
+def test_accrual_posts_client_journals_tagged_by_client(monkeypatch, entities):
+    posted = []
+    _zoho(monkeypatch, posted)
+    db = _DB()
+    res = asyncio.run(pc._auto_book_accruals(_case(entities), db))
+    assert res["success"] and res["posted"] == 5, res
+    assert res["carriedToNextMonth"] == 340_000
+    for p in posted:
+        assert p["journal_date"] == "2026-09-30"
+        dr = sum(l["amount"] for l in p["line_items"] if l["debit_or_credit"] == "debit")
+        cr = sum(l["amount"] for l in p["line_items"] if l["debit_or_credit"] == "credit")
+        assert round(dr, 2) == round(cr, 2)
+    ic = next(p for p in posted if "_IC_" in p["line_items"][0]["description"])
+    assert ic["line_items"][0]["customer_id"] == "C-Ika Contractor"
+    assert ic["line_items"][0]["account_id"] == "3002805000009029006"
+    assert ic["line_items"][0]["tags"] == [{"tag_id": "T1", "tag_option_id": "O-H"}]
+    assert db.updates[-1]["zoho_journal_ids"] == [f"J{i}" for i in range(1, 6)]
+
+
+def test_no_revenue_accrual_without_billing(entities):
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(entities), None))
+    assert res["not_applicable"] and "billing" in res["note"]
+
+
+def test_payment_list_and_payment_journals(monkeypatch, entities):
+    db = _DB()
+    kase = _case(entities, payment_date="2026-10-01")
+    asyncio.run(bf.get_bank_file_generator("ID")(kase, db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    assert cd["bankFormat"] == "MANUAL_ID" and cd["crosscheck"]["ok"], cd["crosscheck"]
+    assert [e["name"] for e in cd["excludedNoBank"]] == ["No Bank Person"]
+    assert cd["paymentApproval"]["payableCount"] == 6   # Govind's net is 0
+    wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(db.updates[-1]["bank_file_data"])))
+    assert wb.sheetnames == ["IDR Payments", "USD Payments"]
+    usd = [[c.value for c in r] for r in wb["USD Payments"].iter_rows(min_row=8)]
+    assert usd[0][1] == "Bikash Example" and usd[0][6] == round(3000 - 578 - 60 - 120000 / FX, 2)
+    assert usd[0][8] == "Salary Sep'26"
+
+    posted = []
+    _zoho(monkeypatch, posted)
+    res = asyncio.run(pc._auto_book_payment({**kase, "check_data": cd}, db))
+    assert res["success"], res
+    by_ref = {p["reference_number"].split("-")[4]: p for p in posted}
+    assert set(by_ref) == {"HUAWEI", "SUBEX", "xFusion"}   # Multiplier's only payee has no bank
+    huawei = by_ref["HUAWEI"]["line_items"]
+    assert huawei[0]["account_id"] == ida.ID_ACCOUNT_IDS["accrued_salaries"]
+    assert huawei[1]["account_id"] == ida.ID_ACCOUNT_IDS["bank_idr"]
+    usd_journal = next(p for p in posted if p.get("currency_id"))
+    assert usd_journal["exchange_rate"] == FX and usd_journal["currency_id"] == ida.ID_USD_CURRENCY_ID
+    assert usd_journal["line_items"][1]["account_id"] == ida.ID_ACCOUNT_IDS["bank_usd"]
+    assert db.updates[-1]["status"] == "zoho_posted"
+
+
+# ── Statutory schedules and remittance ───────────────────────────────────────
+def test_schedules_registered_and_totalled(entities):
+    gens = sf.get_statutory_file_generators("ID")
+    assert set(gens) == {"PPH21", "BPJS_TK", "BPJS_KES"}
+    emps = list(_people(entities).values())
+    res = gens["BPJS_KES"]({"employee_data": emps, "wage_month": "202609", "entity": "PTHIT"})
+    assert res["total_ee_amount"] == round(sum(e["bpjsKesEmployee"] for e in emps), 2)
+    assert res["total_er_amount"] == round(sum(e["bpjsKesEmployer"] for e in emps), 2)
+
+
+def test_remittance_clears_employee_and_employer_accounts(monkeypatch):
+    posted = {}
+    async def post(_org, payload):
+        posted.update(payload)
+        return {"journal_id": "J1"}
+    monkeypatch.setattr("app.services.zoho.post_journal_entry", post)
+    sub = {"entity": "PTHIT", "statutory_type": "BPJS_TK", "wage_month": "202609",
+           "total_ee_amount": 330_000, "total_er_amount": 686_400, "total_amount": 1_016_400}
+    assert asyncio.run(st._post_zoho(sub, "REF", "2026-10-10")) == "J1"
+    lines = [(l["account_id"], l["debit_or_credit"], l["amount"]) for l in posted["line_items"]]
+    assert lines == [(ida.ID_ACCOUNT_IDS["ee_bpjs_tk"], "debit", 330_000),
+                     (ida.ID_ACCOUNT_IDS["er_bpjs_tk"], "debit", 686_400),
+                     (ida.ID_ACCOUNT_IDS["bank_idr"], "credit", 1_016_400)]

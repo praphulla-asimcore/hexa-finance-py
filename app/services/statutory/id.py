@@ -1,14 +1,12 @@
-"""Indonesia statutory module — not yet implemented.
+"""Indonesia statutory module — pass-through.
 
-Will need BPJS Kesehatan (health, employer/employee split, wage-ceiling
-capped), BPJS Ketenagakerjaan (JKK/JKM/JHT/JP), and PPh 21 income-tax
-withholding (progressive brackets, PTKP non-taxable threshold), against
-current BPJS/DJP regulations — none of which are configured yet.
+PTHIT's pay file already carries PPh 21 (TER method, or Article 17 annualised
+for leavers) and every BPJS part (TK JHT/JP, Kesehatan; employee and
+employer, with the wage ceilings applied), computed by finance in the file
+itself. app.services.parser._parse_employee_id reads those figures as they
+are; nothing is recomputed here, the same as Nepal (statutory/np.py).
 """
 
 
 def enrich(entities, airtable_list=None) -> None:
-    raise NotImplementedError(
-        "Indonesia (PTHIT) statutory calculation is not yet configured — "
-        "BPJS/PPh21 rates and rules have not been entered."
-    )
+    return None

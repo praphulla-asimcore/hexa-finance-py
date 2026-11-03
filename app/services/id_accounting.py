@@ -1,0 +1,236 @@
+"""PTHIT (PT Hexamatics Info Tech, Indonesia) journals, per "APEX Required
+Accounting Entries_PTHIT.xlsx" (finance, 2026-11).
+
+Cost accrual: ONE journal per client ("client wise"), except Huawei's
+independent contractors, who get one journal each on Salary CTC - Huawei IC.
+Each person contributes, in IDR:
+
+    DR Salary CTC - <client>          Gross Income + Non-Taxable Addition
+                                      + employer BPJS (TK and Kesehatan)
+    CR Income Tax Payable - PPH21     PPh 21
+    CR Employee Contribution- BPJS TK BPJS TK JHT 2% + JP 1%
+    CR Employee Contribution- BPJS    BPJS Kesehatan 1%
+    CR Employer Contribution- BPJS TK BPJS JHT+JKK+JKM + JP 2%
+    CR Employer Contribution- BPJS    BPJS Kesehatan 4%
+    CR Consultant Salary Advance      Advance Deduction
+    CR KITAS(DP) Advance              Non-Taxable Deduction   (see NOTE)
+    CR Accrued Salaries and Wages     Net Transfer
+    DR Consultant Salary Advance      a negative net the file leaves at 0
+                                      ("deducted from next month's salary"):
+                                      the person owes it, and next month's
+                                      Advance Deduction clears it
+
+and the client's lines are netted per account, so a person with a negative
+Gross Income (a recovery) just lowers the client's Salary CTC debit.
+"THR (Already paid)" has no account in finance's entries — a row with one is
+refused rather than guessed.
+
+NOTE (confirm with finance): finance's sheet lists two deduction credits,
+Consultant Salary Advance and KITAS(DP) Advance; the file has two deduction
+columns, Advance Deduction and Non-Taxable Deduction. They are paired in that
+order. Not automated: the Huawei "Accrued Salaries and Wages (Accrued in
+previous month)" lines — the file doesn't say which amounts were accrued the
+month before.
+
+Revenue: finance accrues Huawei / Applications / Wipro / Ericsson (DR Accrued
+Sales | SOFP, CR Revenue - <client>), but the PTHIT file carries no billing
+figures, so there is nothing to accrue from it.
+
+Payment: per client and pay currency — DR Accrued Salaries and Wages,
+CR Bank_Mandiri_IDR (IDR payees) or Bank_Mandiri_USD (USD payees, in USD at
+the file's MoF rate, which is the rate the accrual used).
+
+Statutory remittance: DR the employee and employer liability accounts of the
+scheme, CR Bank_Mandiri_IDR.
+"""
+import re
+
+ID_ORG_ID = "768662733"
+ID_USD_CURRENCY_ID = "3002805000000000097"   # USD in PTHIT's Zoho
+
+# key → Zoho account_id (PTHIT org 768662733), read from the live chart 2026-11-03.
+ID_ACCOUNT_IDS: dict = {
+    "pph21":            "3002805000000256343",  # Income Tax Payable - PPH21
+    "ee_bpjs_tk":       "3002805000002222025",  # Employee Contribution- BPJS TK
+    "ee_bpjs":          "3002805000002222019",  # Employee Contribution- BPJS
+    "er_bpjs_tk":       "3002805000002222013",  # Employer Contribution- BPJS TK
+    "er_bpjs":          "3002805000002222007",  # Employer Contribution- BPJS
+    "salary_advance":   "3002805000002290873",  # Consultant Salary Advance
+    "kitas_advance":    "3002805000006451331",  # KITAS(DP) Advance (under Consultant Salary Advance)
+    "accrued_salaries": "3002805000002222001",  # Accrued Salaries and Wages
+    "bank_idr":         "3002805000000196003",  # ACC-1000A Bank_Mandiri_IDR
+    "bank_usd":         "3002805000000196009",  # ACC-1000B Bank_Mandiri_USD (USD)
+}
+
+ID_ACCOUNT_NAMES: dict = {
+    "pph21": "Income Tax Payable - PPH21",
+    "ee_bpjs_tk": "Employee Contribution- BPJS TK", "ee_bpjs": "Employee Contribution- BPJS",
+    "er_bpjs_tk": "Employer Contribution- BPJS TK", "er_bpjs": "Employer Contribution- BPJS",
+    "salary_advance": "Consultant Salary Advance", "kitas_advance": "KITAS(DP) Advance",
+    "accrued_salaries": "Accrued Salaries and Wages",
+    "bank_idr": "Bank_Mandiri_IDR", "bank_usd": "Bank_Mandiri_USD",
+}
+
+# Project (as written in the file) → its "Salary CTC - <x>" expense account
+# (all under Consultant Salaries). Subex consultants are HSPL's: Zoho's
+# "Salary CTC - HSPL" was renamed from "Salary CTC - Subex" on 2026-10-06.
+# "Applications" is finance's name for the Amdocs client.
+ID_CLIENT_EXPENSE: dict = {
+    "huawei":       ("Salary CTC - Huawei",       "3002805000009029002"),
+    "huawei ic":    ("Salary CTC - Huawei IC",    "3002805000009029006"),
+    "xfusion":      ("Salary CTC - xFusion",      "3002805000009029010"),
+    "ericsson":     ("Salary CTC - Ericsson",     "3002805000009029014"),
+    "novartis":     ("Salary CTC - Novartis",     "3002805000009029018"),
+    "qualitykiosk": ("Salary CTC - QualityKiosk", "3002805000009029022"),
+    "multiplier":   ("Salary CTC - Multiplier",   "3002805000009029026"),
+    "amdocs":       ("Salary CTC - Amdocs",       "3002805000009029030"),
+    "applications": ("Salary CTC - Amdocs",       "3002805000009029030"),
+    "link net":     ("Salary CTC - Link Net",     "3002805000009029034"),
+    "subex":        ("Salary CTC - HSPL",         "3002805000009029038"),
+    "hspl":         ("Salary CTC - HSPL",         "3002805000009029038"),
+}
+
+# Statutory schedule → (employee-side key, employer-side key)
+ID_REMITTANCE: dict = {
+    "PPH21":    ("pph21", None),
+    "BPJS_TK":  ("ee_bpjs_tk", "er_bpjs_tk"),
+    "BPJS_KES": ("ee_bpjs", "er_bpjs"),
+}
+
+
+def _r2(x) -> float:
+    return round(float(x or 0) + 0.0, 2)
+
+
+def _norm(name: str) -> str:
+    s = (name or "").lower().replace("&", " and ")
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def client_key(client: str) -> str:
+    k = _norm(client)
+    return {"quality kiosk": "qualitykiosk", "linknet": "link net", "x fusion": "xfusion"}.get(k, k)
+
+
+def expense_key(emp: dict) -> str:
+    """'expense:<client>' — Huawei ICs book to Salary CTC - Huawei IC."""
+    ck = client_key(emp.get("costCentre") or "")
+    if emp.get("isIC") and ck == "huawei":
+        ck = "huawei ic"
+    return f"expense:{ck}"
+
+
+def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
+    """{key: account_id} for fixed keys and 'expense:<client>' keys. A client
+    not in ID_CLIENT_EXPENSE is looked up as 'Salary CTC - <Client>' in the
+    live chart (accounts = zoho.fetch_accounts rows). Every key with no unique
+    match is a problem, so nothing is posted on a guess."""
+    ids, problems = {}, []
+    for key in sorted(set(keys)):
+        if key.startswith("expense:"):
+            ck = key.split(":", 1)[1]
+            if ck in ID_CLIENT_EXPENSE:
+                ids[key] = ID_CLIENT_EXPENSE[ck][1]
+                continue
+            want = f"Salary CTC - {ck}"
+        elif ID_ACCOUNT_IDS.get(key):
+            ids[key] = ID_ACCOUNT_IDS[key]
+            continue
+        else:
+            want = ID_ACCOUNT_NAMES[key]
+        hits = [a for a in accounts if _norm(a.get("name", "")) == _norm(want)]
+        if len(hits) == 1:
+            ids[key] = hits[0]["id"]
+        else:
+            problems.append(f"{'more than one' if hits else 'no'} Zoho account named '{want}'")
+    return ids, problems
+
+
+def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
+    """Signed lines for one person: [(account key, amount, label)], debit > 0,
+    credit < 0. Returns (lines, carried_to_next_month, problem)."""
+    name = emp.get("name") or emp.get("employeeId") or "?"
+    g = lambda k: _r2(emp.get(k))
+    if g("thrPaid"):
+        return [], 0.0, (f"{name}: THR (Already paid) {g('thrPaid'):,.2f} — no account for it "
+                         "in the PTHIT accounting entries")
+    credits = [("pph21", g("pph21"), "PPh 21"),
+               ("ee_bpjs_tk", g("bpjsTkEmployee"), "Employee BPJS TK"),
+               ("ee_bpjs", g("bpjsKesEmployee"), "Employee BPJS Kesehatan"),
+               ("er_bpjs_tk", g("bpjsTkEmployer"), "Employer BPJS TK"),
+               ("er_bpjs", g("bpjsKesEmployer"), "Employer BPJS Kesehatan"),
+               ("salary_advance", g("advanceDeduction"), "Advance Deduction"),
+               ("kitas_advance", g("nonTaxableDeduction"), "Non-Taxable Deduction")]
+    if any(a < 0 for _k, a, _l in credits) or g("nonTaxableAddition") < 0:
+        return [], 0.0, f"{name}: negative tax, BPJS or deduction in the pay row — check the file"
+    cost = _r2(g("grossSalary") + g("nonTaxableAddition") + g("bpjsTkEmployer") + g("bpjsKesEmployer"))
+    net = g("netSalary")
+    worked = _r2(g("grossSalary") - g("pph21") - g("bpjsTkEmployee") - g("bpjsKesEmployee")
+                 + g("nonTaxableAddition") - g("nonTaxableDeduction") - g("advanceDeduction") - g("thrPaid"))
+    carried = 0.0
+    if net < 0:                        # negative net left in the file
+        carried, net = -net, 0.0
+    elif net == 0 and worked < 0:      # negative net set to 0 in the file
+        carried = -worked
+    diff = _r2(worked + carried - net)
+    # USD rows: net is the cent-rounded USD amount converted, so up to half a
+    # US cent at the MoF rate of rounding sits between it and the parts.
+    tolerance = max(0.05, 0.006 * float(emp.get("fxRate") or 1))
+    if abs(diff) > tolerance:
+        return [], 0.0, f"{name}: Net Transfer differs from the row's own figures by {diff:,.2f}"
+    cost = _r2(cost - diff)            # sub-rupiah rounding between the file's figures
+    ek = expense_key(emp)
+    lines = [(ek, cost, "Salary CTC")] + [(k, -a, l) for k, a, l in credits if a]
+    if carried:
+        lines.append(("salary_advance", _r2(carried), "Negative net, recovered next month"))
+    if net:
+        lines.append(("accrued_salaries", -net, "Net Transfer"))
+    return lines, _r2(carried), None
+
+
+def net_lines(signed: list) -> list:
+    """Sum signed lines per account → [(key, 'debit'|'credit', amount)], with
+    the expense line absorbing any rounding so the journal balances."""
+    tot: dict = {}
+    for k, a, _l in signed:
+        tot[k] = tot.get(k, 0.0) + a
+    tot = {k: _r2(v) for k, v in tot.items() if _r2(v)}
+    diff = _r2(sum(tot.values()))
+    if diff:
+        ek = next((k for k in tot if k.startswith("expense:")), None)
+        if ek is None or abs(diff) > 1:
+            raise ValueError(f"journal does not balance ({diff:,.2f})")
+        tot[ek] = _r2(tot[ek] - diff)
+    order = sorted(tot, key=lambda k: (not k.startswith("expense:"), tot[k] < 0, k))
+    return [(k, "debit" if tot[k] > 0 else "credit", abs(tot[k])) for k in order if tot[k]]
+
+
+def id_accrual_journals(people: list) -> tuple[list, list]:
+    """people → ([{"client", "person" (IC only), "lines": [(key, dc, amt)],
+    "carried"}], problems). One journal per client; Huawei ICs one each."""
+    groups: dict = {}
+    problems = []
+    for emp in people:
+        lines, carried, problem = id_person_lines(emp)
+        if problem:
+            problems.append(problem)
+            continue
+        client = (emp.get("costCentre") or "").strip()
+        if not client:
+            problems.append(f"{emp.get('name') or '?'}: no Project (client) on the row")
+            continue
+        ic = expense_key(emp) == "expense:huawei ic"
+        gk = ("ic", emp.get("employeeId") or emp.get("name")) if ic else ("client", client_key(client))
+        g = groups.setdefault(gk, {"client": client, "person": emp if ic else None,
+                                   "signed": [], "carried": 0.0, "count": 0})
+        g["signed"] += lines
+        g["carried"] = _r2(g["carried"] + carried)
+        g["count"] += 1
+    journals = []
+    for g in groups.values():
+        try:
+            journals.append({"client": g["client"], "person": g["person"], "count": g["count"],
+                             "carried": g["carried"], "lines": net_lines(g["signed"])})
+        except ValueError as e:
+            problems.append(f"{g['client']}: {e}")
+    return journals, problems

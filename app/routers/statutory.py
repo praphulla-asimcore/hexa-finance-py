@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app.config import TEMPLATES_DIR, ORGS, STATUTORY_NOS, get_entity_currency, get_entity_org
+from app.config import TEMPLATES_DIR, ORGS, STATUTORY_NOS, get_entity_country, get_entity_currency, get_entity_org
 from app.deps import get_current_user
 from app.services.db import get_db
 from app.services.currency import currency_prefix
@@ -29,6 +29,10 @@ TYPE_LABELS = {
     # Myanmar (HMCL)
     "SSB":        "SSB",
     "PIT":        "PIT",
+    # Indonesia (PTHIT)
+    "PPH21":      "PPh 21",
+    "BPJS_TK":    "BPJS Ketenagakerjaan",
+    "BPJS_KES":   "BPJS Kesehatan",
 }
 TYPE_ORDER = ["EPF", "SOCSO_EIS", "HRDF", "MTD", "PAGIBIG", "PHILHEALTH", "SSS", "WHT",
               "CPF", "SDL", "SHG", "SSB", "PIT"]
@@ -196,6 +200,9 @@ async def _post_zoho(sub: dict, payment_ref: str, payment_date: str) -> str | No
     if not org_id:
         raise ValueError(f"No Zoho org for entity {sub['entity']}")
 
+    if get_entity_country(sub["entity"]) == "ID":
+        return await _post_zoho_id(sub, org_id, payment_ref, payment_date)
+
     accts = _CSI_ACCOUNTS.get(org_id)
     if not accts:
         raise ValueError(f"Add {org_id} to _CSI_ACCOUNTS first.")
@@ -226,5 +233,36 @@ async def _post_zoho(sub: dict, payment_ref: str, payment_date: str) -> str | No
             {"account_id": payable_id, "debit_or_credit": "debit",  "amount": amount, "description": desc},
             {"account_id": bank_id,    "debit_or_credit": "credit", "amount": amount, "description": desc},
         ],
+    })
+    return journal.get("journal_id")
+
+
+async def _post_zoho_id(sub: dict, org_id: str, payment_ref: str, payment_date: str) -> str | None:
+    """PTHIT remittance: PTHIT keeps employee and employer BPJS in separate
+    liability accounts, so DR each side's account for its own total, CR
+    Bank_Mandiri_IDR (see id_accounting.ID_REMITTANCE)."""
+    from app.services.zoho import post_journal_entry
+    from app.services.id_accounting import ID_ACCOUNT_IDS, ID_REMITTANCE
+
+    statutory_type = sub.get("statutory_type", "")
+    if statutory_type not in ID_REMITTANCE:
+        raise ValueError(f"Unknown PTHIT statutory type: {statutory_type}")
+    ee_key, er_key = ID_REMITTANCE[statutory_type]
+    ee = round(float(sub.get("total_ee_amount") or 0), 2)
+    er = round(float(sub.get("total_er_amount") or 0), 2) if er_key else 0.0
+    if ee + er <= 0:
+        raise ValueError("Zero amount — nothing to post.")
+    lbl = TYPE_LABELS.get(statutory_type, statutory_type)
+    entity, wm = sub["entity"], sub.get("wage_month", "")
+    desc = f"{entity}_Statutory_{lbl.replace(' ', '_')}_{wm}"
+    lines = [{"account_id": ID_ACCOUNT_IDS[k], "debit_or_credit": "debit", "amount": a, "description": desc}
+             for k, a in ((ee_key, ee), (er_key, er)) if k and a > 0]
+    lines.append({"account_id": ID_ACCOUNT_IDS["bank_idr"], "debit_or_credit": "credit",
+                  "amount": round(ee + er, 2), "description": desc})
+    journal = await post_journal_entry(org_id, {
+        "journal_date":     payment_date,
+        "reference_number": f"STAT-{statutory_type}-{entity}-{wm}",
+        "notes":            f"{lbl} Remittance – {wm} – {entity} – Ref: {payment_ref}",
+        "line_items":       lines,
     })
     return journal.get("journal_id")
