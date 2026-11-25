@@ -23,7 +23,7 @@ Each item below is built one way today. Changing it is a small code change once 
 | # | Question | What the system does today |
 |---|----------|----------------------------|
 | B1 | **Online limit:** is there a per-transfer cap on Online? In Sep, 11 other-bank payees are over Rp 50M (largest Rp 243.5M). Should large amounts go BI FAST (up to Rp 250M), SKN or RTGS instead? | Every other-bank payee goes **Online**, as on finance's sample. |
-| B2 | **Bank codes:** the uploaded file has no "List of Bank Codes" sheet. Only CENAIDJA (BCA) is on the sample. | BNI BNINIDJA, BRI BRINIDJA, CIMB Niaga BNIAIDJA, BSI BSMDIDJA, HSBC HSBCIDJA (the banks' published SWIFT codes). Any other bank goes on the manual list. |
+| B2 | ~~**Bank codes**~~ — answered 25 Nov: Mandiri's "List of Bank Codes" sheet (in "PTHIT_Bank Details.xlsx", updated 4 Oct 2024) is now in `app/services/id_bank_codes.py`. | Exact name match against that list (138 banks) plus a few short forms. "Bank Mandiri Taspen" (SIHBIDJ1) is not treated as Mandiri, and shariah units get their own codes. A bank name that doesn't match exactly, or matches more than one code, goes on the manual list. |
 | B3 | **USD debit account:** the full Bank_Mandiri_USD account number (Zoho shows only xxxx3658). | USD payees (5 in Sep) stay on the manual list. Once the number is set (`MANDIRI_USD_DEBIT_ACCOUNT`), a second USD file can be added. |
 | B4 | **Mandiri accounts not 13 digits:** 29 in Sep. 25 of them are 12 digits starting "700", most likely a lost leading 0 ("0700…"). | Not fixed up. They go on the manual list until the account is corrected in the pay file. |
 

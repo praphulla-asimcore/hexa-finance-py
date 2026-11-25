@@ -413,14 +413,14 @@ def test_mandiri_file_refuses_what_it_cannot_send(entities):
             if e["name"] == "Riza Example":
                 e["bankAccountNumber"] = "700012345678"          # leading 0 lost
             if e["name"] == "Ika Contractor":
-                e["bankName"] = "Bank Jago"
+                e["bankName"] = "Bank Antah Berantah"
     db = _DB()
     asyncio.run(bf.generate_and_store_bank_files_id(_case(ents, payment_date="2026-10-01"), db, "tester"))
     cd = db.updates[-1]["check_data"]
     assert cd["crosscheck"]["ok"], cd["crosscheck"]
     reasons = {m["name"]: m["reason"] for m in cd["manualPayments"]}
     assert "12 digits, not 13" in reasons["Riza Example"]
-    assert "No Mandiri bank code for Bank Jago" in reasons["Ika Contractor"]
+    assert "No Mandiri bank code for Bank Antah Berantah" in reasons["Ika Contractor"]
     _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
     assert {r[4] for r in recs} == {"Budi Santoso", "Wang Wei"}
 
@@ -436,3 +436,16 @@ def test_mandiri_validator_catches_a_tampered_file():
                                      "2026-10-02", "1240007373641")
     codes = [i["code"] for i in bf._validate_mandiri_bulk_xlsx(bad, rows, "2026-10-01", "1240007373641")]
     assert codes == ["MANDIRI_HEADER", "MANDIRI_RECORD", "FILE_MISMATCH"]
+
+
+@pytest.mark.parametrize("name, mandiri, code", [
+    ("Bank Mandiri", True, ""), ("BANK MANDIRI", True, ""), ("Mandiri Bank", True, ""),
+    ("Bank Mandiri Taspen", False, "SIHBIDJ1"),          # a different bank
+    ("Bank BCA", False, "CENAIDJA"), ("BCA Syariah", False, "SYCAIDJ1"),
+    ("Bank BSI Syariah", False, "BSMDIDJA"), ("BANK SYARIAH INDONESIA", False, "BSMDIDJA"),
+    ("BANK CIMB NIAGA", False, "BNIAIDJA"), ("Bank HSBC", False, "HSBCIDJA"),
+    ("Bank Syariah", False, ""), ("", False, ""),       # not specific enough → not guessed
+])
+def test_mandiri_bank_codes(name, mandiri, code):
+    assert bf.is_bank_mandiri(name) is mandiri
+    assert bf.mandiri_bank_code(name) == code

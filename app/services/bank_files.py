@@ -1186,23 +1186,20 @@ MANDIRI_USD_DEBIT_ACCOUNT = ""
 MANDIRI_ACCOUNT_LEN = 13                         # every Bank Mandiri account
 MANDIRI_CHARGE = "OUR"
 MANDIRI_NAME_MAX = 70
-_MANDIRI_RE = re.compile(r"mandiri", re.I)
-# Destination Bank Code for Online transfers (SWIFT BIC, as Mandiri's sheet
-# uses). CENAIDJA is on finance's sample; the others are the banks' published
-# BICs — confirm against Mandiri's "List of Bank Codes" sheet when it arrives.
-# A bank not listed here is never guessed: the payee goes on the manual list.
-MANDIRI_BANK_CODES = (
-    (re.compile(r"\bbca\b|central asia", re.I), "CENAIDJA"),
-    (re.compile(r"\bbni\b|negara indonesia", re.I), "BNINIDJA"),
-    (re.compile(r"\bbri\b|rakyat indonesia", re.I), "BRINIDJA"),
-    (re.compile(r"cimb", re.I), "BNIAIDJA"),
-    (re.compile(r"\bbsi\b|syariah indonesia", re.I), "BSMDIDJA"),
-    (re.compile(r"hsbc", re.I), "HSBCIDJA"),
-)
+# Destination Bank Code for Online transfers: Mandiri's own "List of Bank
+# Codes" (app/services/id_bank_codes.py). Bank Mandiri itself is matched on
+# its exact name — "Bank Mandiri Taspen" (SIHBIDJ1) is a different bank. A
+# bank that isn't on the list is never guessed: the payee goes on the manual list.
+
+
+def is_bank_mandiri(bank_name: str) -> bool:
+    from app.services.id_bank_codes import norm_bank_name
+    return norm_bank_name(bank_name) == "mandiri"
 
 
 def mandiri_bank_code(bank_name: str) -> str:
-    return next((code for rx, code in MANDIRI_BANK_CODES if rx.search(bank_name or "")), "")
+    from app.services.id_bank_codes import bank_code
+    return bank_code(bank_name)
 
 
 def _mandiri_name(name: str) -> str:
@@ -1295,7 +1292,7 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
         ccy = p.get("payCurrency") or "IDR"
         if ccy not in ("IDR", "USD"):
             raise ValueError(f"{p['name']}: pay currency {ccy} — PTHIT pays in IDR or USD only")
-        is_mandiri = bool(_MANDIRI_RE.search(p["bankName"]))
+        is_mandiri = is_bank_mandiri(p["bankName"])
         code = "" if is_mandiri else mandiri_bank_code(p["bankName"])
         if p.get("bankProblem"):
             reason = p["bankProblem"]
