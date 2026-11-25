@@ -12,5 +12,6 @@ dist/
 .vercel
 start_local.sh
 *.xlsx
+!app/services/assets/*.xlsx
 *.csv
 .env*.local

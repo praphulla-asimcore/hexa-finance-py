@@ -1,6 +1,6 @@
 # PTHIT (Indonesia) CSI — open items
 
-Status as of 3 Nov 2026. The PTHIT CSI flow is built and was dry-run on the September 2026 pay file ("PTHIT CSI Template.xlsx") with Zoho and the database faked. Nothing has been posted to PTHIT's Zoho yet. Accounting follows "APEX Required Accounting Entries_PTHIT.xlsx". The rules are in `app/services/id_accounting.py`.
+Status as of 3 Nov 2026 (bank file updated 25 Nov 2026). The PTHIT CSI flow is built and was dry-run on the September 2026 pay file ("PTHIT CSI Template.xlsx") with Zoho and the database faked. Nothing has been posted to PTHIT's Zoho yet. Accounting follows "APEX Required Accounting Entries_PTHIT.xlsx". The rules are in `app/services/id_accounting.py`.
 
 ## To confirm with finance
 
@@ -18,6 +18,15 @@ Each item below is built one way today. Changing it is a small code change once 
 | 8 | **Revenue accrual** for Huawei / Applications / Wipro / Ericsson: where does the billing amount come from? | Not posted, because the pay file has no billing columns. Step 3 records it as "not applicable". | — |
 | 9 | Is **Novartis** a revenue-accrual client? It isn't on either list in finance's sheet. | No revenue accrual is posted for any client today (see 8), so this doesn't affect anything yet. | — |
 
+## Bank Mandiri upload — to confirm
+
+| # | Question | What the system does today |
+|---|----------|----------------------------|
+| B1 | **Online limit:** is there a per-transfer cap on Online? In Sep, 11 other-bank payees are over Rp 50M (largest Rp 243.5M). Should large amounts go BI FAST (up to Rp 250M), SKN or RTGS instead? | Every other-bank payee goes **Online**, as on finance's sample. |
+| B2 | **Bank codes:** the uploaded file has no "List of Bank Codes" sheet. Only CENAIDJA (BCA) is on the sample. | BNI BNINIDJA, BRI BRINIDJA, CIMB Niaga BNIAIDJA, BSI BSMDIDJA, HSBC HSBCIDJA (the banks' published SWIFT codes). Any other bank goes on the manual list. |
+| B3 | **USD debit account:** the full Bank_Mandiri_USD account number (Zoho shows only xxxx3658). | USD payees (5 in Sep) stay on the manual list. Once the number is set (`MANDIRI_USD_DEBIT_ACCOUNT`), a second USD file can be added. |
+| B4 | **Mandiri accounts not 13 digits:** 29 in Sep. 25 of them are 12 digits starting "700", most likely a lost leading 0 ("0700…"). | Not fixed up. They go on the manual list until the account is corrected in the pay file. |
+
 ## Not automated — finance to decide whether it should be
 
 - **Huawei "Accrued Salaries and Wages (Accrued in previous month)"** (DR and CR lines in finance's sheet): the file doesn't show which amounts were accrued the month before.
@@ -28,6 +37,7 @@ Each item below is built one way today. Changing it is a small code change once 
 ## To fix in the September pay file (shown as Step 2 flags)
 
 - **Duplicate KTP/Passport number:** two different people (xFusion) carry the same number (`DUPLICATE_EMPLOYEE`).
+- **Bank Mandiri account not 13 digits:** 29 payees (see B4). They're on the manual list, not in the upload file.
 - **Account number with a letter in it:** one Huawei payee, e.g. `…5376S` (`BANK_DETAILS_CHECK`). The person is still on the payment list, with a warning.
 - **No bank details:** one Multiplier payee, whose Bank Transfer cell holds only the name (`MISSING_BANK_ACCOUNT`). They are left off the payment list and the payment journal until fixed.
 - **Negative net:** three Huawei people, see item 2 (`NET_CARRIED_FORWARD`). One of them also has a negative Gross Income (`NEGATIVE_VALUE`).
@@ -35,7 +45,7 @@ Each item below is built one way today. Changing it is a small code change once 
 ## To do (development)
 
 - [ ] **First live run:** post one PTHIT case and check the journals in Zoho, especially the **USD payment journal** (currency_id + exchange_rate). It hasn't been accepted by live Zoho yet.
-- [ ] **Bank Mandiri bulk upload file:** needs a sample of Mandiri's format (e.g. MCM bulk transfer). Until then, payment is a manual list with IDR and USD sheets.
+- [x] **Bank Mandiri bulk upload file** (25 Nov): built from finance's "PTHIT Bulk Template.xlsx" (Mandiri MCM bulk transfer), stored with its sample payees removed at `app/services/assets/mandiri_mcm_bulk_template.xlsx`. IDR payees only, debited from 1240007373641 (Bank_Mandiri_IDR). Mandiri holders go In-House; other banks go Online with their bank code. Anyone else goes on the Manual Payments sheet with the reason. Sep 2026 dry run: 352 records / Rp 10.71B; 35 manual.
 - [ ] Apply finance's answers to items 1–9.
 - [ ] PTHIT **internal payroll** (PAYROLL cases) is not built; only CSI is.
 - [ ] Statutory **filing files** for the agency portals (DJP e-Bupot for PPh 21, BPJS SIPP / EDABU): today the schedules are only contribution lists.

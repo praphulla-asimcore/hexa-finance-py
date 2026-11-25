@@ -15,6 +15,7 @@
       {% elif bank_format == 'NP_BULK' %}HNPL bulk salary upload file (Nepal IPS banks, paid from Cash at Bank - SCB) plus a manual-payment list for anyone whose bank isn't recognised, generated on check approval.
       {% elif bank_format == 'MANUAL' %}Payment list for manual bank payment, generated on check approval (no bulk-upload template on file for this entity).
       {% elif bank_format == 'MANUAL_ID' %}PTHIT payment list — IDR payees from Bank_Mandiri_IDR, USD payees from Bank_Mandiri_USD — generated on check approval (no Bank Mandiri bulk-upload template on file yet).
+      {% elif bank_format == 'MANDIRI_ID' %}Bank Mandiri MCM bulk-transfer file for IDR payees (debited from Bank_Mandiri_IDR), plus a manual-payment list for USD payees and anyone whose bank details didn't pass, generated on check approval.
       {% else %}The official Maybank RCGEN2 macro workbook is pre-filled on check approval.{% endif %} SHA-256 hash recorded.</p>
   </div>
 
@@ -143,6 +144,7 @@
     {% elif bank_format == 'NP_BULK' %}Bank file ready — upload the HNPL bulk .xlsx to the bank, and pay the manual list by hand.
     {% elif bank_format == 'MANUAL' %}Payment list ready — pay each consultant from the entity's bank account.
     {% elif bank_format == 'MANUAL_ID' %}Payment list ready — pay the IDR sheet from Bank_Mandiri_IDR and the USD sheet from Bank_Mandiri_USD.
+    {% elif bank_format == 'MANDIRI_ID' %}Bank file ready — upload the Mandiri bulk .xlsx in Mandiri MCM (Bulk Transfer), and pay the manual list by hand.
     {% else %}Bank file ready — download the workbook, generate the TXT, then upload the TXT to Maybank CMS.{% endif %}
   </div>
   {% endif %}
@@ -153,9 +155,9 @@
     {% for m in manual_payments %}
     <div class="pf-flag-row"><span class="pf-flag-code">MANUAL</span>
       <span><strong>{{ m.payeeName }}</strong> — {{ m.bankName or 'bank not given' }} {{ m.accountNumber }} —
-        {{ currency_prefix }}{{ '{:,.2f}'.format(m.amount) }}{% if bank_format in ['RCMS_PH', 'CBB_MM', 'NP_BULK', 'MANUAL_ID'] %} <em style="color:#64748b">({{ m.reason }})</em>{% endif %}</span></div>
+        {{ currency_prefix }}{{ '{:,.2f}'.format(m.amount) }}{% if bank_format in ['RCMS_PH', 'CBB_MM', 'NP_BULK', 'MANUAL_ID', 'MANDIRI_ID'] %} <em style="color:#64748b">({{ m.reason }})</em>{% endif %}</span></div>
     {% endfor %}
-    <div style="font-size:12px;color:#475569;margin-top:8px">Listed on the workbook's {% if bank_format == 'MANUAL_ID' %}<em>IDR Payments</em> / <em>USD Payments</em> sheets (USD amounts shown here at their IDR equivalent){% else %}<em>Manual Payments</em> sheet{% endif %}. These are included in the Zoho payment entries once payment is approved.</div>
+    <div style="font-size:12px;color:#475569;margin-top:8px">Listed on the workbook's {% if bank_format == 'MANUAL_ID' %}<em>IDR Payments</em> / <em>USD Payments</em> sheets (USD amounts shown here at their IDR equivalent){% elif bank_format == 'MANDIRI_ID' %}<em>Manual Payments</em> sheet, in each payee's pay currency (USD amounts shown here at their IDR equivalent){% else %}<em>Manual Payments</em> sheet{% endif %}. These are included in the Zoho payment entries once payment is approved.</div>
   </div>
   {% endif %}
   {% if bank_format == 'RCGEN_MY' %}
@@ -193,11 +195,11 @@
   {% set bank_txt = (kase.check_data or {}).get('bankTxt') %}
   <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
     {% if bank_gate.blocked %}
-    <button class="btn btn-primary" disabled title="Blocked by a failed control" style="opacity:.45;cursor:not-allowed">⬇ Bank Upload File ({{ '.xls' if bank_format == 'CBB_MM' else ('.xlsx' if bank_format == 'NP_BULK' else '.txt') }})</button>
+    <button class="btn btn-primary" disabled title="Blocked by a failed control" style="opacity:.45;cursor:not-allowed">⬇ Bank Upload File ({{ '.xls' if bank_format == 'CBB_MM' else ('.xlsx' if bank_format in ['NP_BULK', 'MANDIRI_ID'] else '.txt') }})</button>
     <button class="btn btn-secondary" disabled title="Blocked by a failed control" style="opacity:.45;cursor:not-allowed">⬇ {{ 'RCGEN2 Macro Workbook (.xlsm)' if bank_format == 'RCGEN_MY' else 'Payment Workbook (.xlsx)' }}</button>
     {% else %}
     {% if bank_txt and bank_txt.data %}
-    <a href="/cases/{{ kase.id }}/bank-file-txt" class="btn btn-primary">⬇ {{ 'Maybank PH RCMS File (.txt)' if bank_format == 'RCMS_PH' else ('CB Bank Upload File (.xls)' if bank_format == 'CBB_MM' else ('Bulk Upload File (.xlsx)' if bank_format == 'NP_BULK' else 'Bank Upload File (.txt)')) }}</a>
+    <a href="/cases/{{ kase.id }}/bank-file-txt" class="btn btn-primary">⬇ {{ 'Maybank PH RCMS File (.txt)' if bank_format == 'RCMS_PH' else ('CB Bank Upload File (.xls)' if bank_format == 'CBB_MM' else ('Mandiri Bulk Upload File (.xlsx)' if bank_format == 'MANDIRI_ID' else ('Bulk Upload File (.xlsx)' if bank_format == 'NP_BULK' else 'Bank Upload File (.txt)'))) }}</a>
     {% endif %}
     {% if kase.bank_file_data %}
     <a href="/cases/{{ kase.id }}/bank-file-xlsx" class="btn {{ 'btn-primary' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'btn-secondary' }}">⬇ {{ 'RCGEN2 Macro Workbook (.xlsm)' if bank_format == 'RCGEN_MY' else ('Payment List (.xlsx)' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'Payment Workbook (.xlsx)') }}</a>

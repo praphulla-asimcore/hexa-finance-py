@@ -325,19 +325,43 @@ def test_no_revenue_accrual_without_billing(entities):
     assert res["not_applicable"] and "billing" in res["note"]
 
 
-def test_payment_list_and_payment_journals(monkeypatch, entities):
+def _mandiri_records(xlsx_bytes):
+    ws = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))[bf.MANDIRI_SHEET]
+    head = (ws["B14"].value, ws["C14"].value)
+    recs = [[c.value for c in r][1:11] for r in ws.iter_rows(min_row=19, max_row=60) if r[1].value]
+    return head, recs
+
+
+def test_mandiri_bulk_file_and_payment_journals(monkeypatch, entities):
     db = _DB()
     kase = _case(entities, payment_date="2026-10-01")
     asyncio.run(bf.get_bank_file_generator("ID")(kase, db, "tester"))
     cd = db.updates[-1]["check_data"]
-    assert cd["bankFormat"] == "MANUAL_ID" and cd["crosscheck"]["ok"], cd["crosscheck"]
+    assert cd["bankFormat"] == "MANDIRI_ID" and cd["crosscheck"]["ok"], cd["crosscheck"]
     assert [e["name"] for e in cd["excludedNoBank"]] == ["No Bank Person"]
     assert cd["paymentApproval"]["payableCount"] == 6   # Govind's net is 0
+
+    # The upload file: Mandiri's template, IDR payees only.
+    assert cd["bankTxt"]["name"] == "PTHIT_Mandiri_Bulk_IDR_01102026.xlsx"
+    head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    assert head == (20261001, bf.MANDIRI_IDR_DEBIT_ACCOUNT)
+    by_name = {r[4]: r for r in recs}
+    assert set(by_name) == {"Budi Santoso", "Wang Wei", "Ika Contractor", "Riza Example"}
+    assert by_name["Budi Santoso"][:3] == ["In-House", "1310002229633", "IDR"]
+    assert by_name["Budi Santoso"][6] is None                       # bank code is ignored for In-House
+    assert by_name["Wang Wei"][0] == "Online" and by_name["Wang Wei"][6] == "CENAIDJA"
+    assert by_name["Ika Contractor"][6] == "BNINIDJA"
+    assert {r[7] for r in recs} == {"OUR"} and {r[9] for r in recs} == {"Hexa Sep26 Salary"}
+    people = _people(entities)
+    assert by_name["Riza Example"][3] == round(people["Riza Example"]["netSalary"], 2)
+
+    # USD payees: manual until the USD debit account is set up.
+    assert sorted(m["name"] for m in cd["manualPayments"]) == ["Bikash Example", "Reshma Example"]
     wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(db.updates[-1]["bank_file_data"])))
-    assert wb.sheetnames == ["IDR Payments", "USD Payments"]
-    usd = [[c.value for c in r] for r in wb["USD Payments"].iter_rows(min_row=8)]
-    assert usd[0][1] == "Bikash Example" and usd[0][6] == round(3000 - 578 - 60 - 120000 / FX, 2)
-    assert usd[0][8] == "Salary Sep'26"
+    assert wb.sheetnames == ["Mandiri Upload (IDR)", "Manual Payments"]
+    man = [[c.value for c in r] for r in wb["Manual Payments"].iter_rows(min_row=3) if r[0].value]
+    bikash = next(r for r in man if r[1] == "Bikash Example")
+    assert bikash[6] == round(3000 - 578 - 60 - 120000 / FX, 2) and bikash[7] == "USD"
 
     posted = []
     _zoho(monkeypatch, posted)
@@ -377,3 +401,38 @@ def test_remittance_clears_employee_and_employer_accounts(monkeypatch):
     assert lines == [(ida.ID_ACCOUNT_IDS["ee_bpjs_tk"], "debit", 330_000),
                      (ida.ID_ACCOUNT_IDS["er_bpjs_tk"], "debit", 686_400),
                      (ida.ID_ACCOUNT_IDS["bank_idr"], "credit", 1_016_400)]
+
+
+def test_mandiri_file_refuses_what_it_cannot_send(entities):
+    """A Mandiri account that isn't 13 digits, or a bank with no known code,
+    goes to the manual list with the reason — never guessed into the file."""
+    import copy
+    ents = copy.deepcopy(entities)
+    for ent in ents:
+        for e in ent["employees"]:
+            if e["name"] == "Riza Example":
+                e["bankAccountNumber"] = "700012345678"          # leading 0 lost
+            if e["name"] == "Ika Contractor":
+                e["bankName"] = "Bank Jago"
+    db = _DB()
+    asyncio.run(bf.generate_and_store_bank_files_id(_case(ents, payment_date="2026-10-01"), db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    assert cd["crosscheck"]["ok"], cd["crosscheck"]
+    reasons = {m["name"]: m["reason"] for m in cd["manualPayments"]}
+    assert "12 digits, not 13" in reasons["Riza Example"]
+    assert "No Mandiri bank code for Bank Jago" in reasons["Ika Contractor"]
+    _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    assert {r[4] for r in recs} == {"Budi Santoso", "Wang Wei"}
+
+
+def test_mandiri_validator_catches_a_tampered_file():
+    rows = [{"method": "In-House", "accountNumber": "1310002229633", "currency": "IDR", "amount": 100.5,
+             "name": "A", "bankCode": "", "remark": "Hexa Sep26 Salary"},
+            {"method": "Online", "accountNumber": "4670286512", "currency": "IDR", "amount": 200,
+             "name": "B", "bankCode": "CENAIDJA", "remark": "Hexa Sep26 Salary"}]
+    good = bf.build_mandiri_bulk_xlsx(rows, "2026-10-01", "1240007373641")
+    assert bf._validate_mandiri_bulk_xlsx(good, rows, "2026-10-01", "1240007373641") == []
+    bad = bf.build_mandiri_bulk_xlsx([rows[0], {**rows[1], "bankCode": "", "amount": 201}],
+                                     "2026-10-02", "1240007373641")
+    codes = [i["code"] for i in bf._validate_mandiri_bulk_xlsx(bad, rows, "2026-10-01", "1240007373641")]
+    assert codes == ["MANDIRI_HEADER", "MANDIRI_RECORD", "FILE_MISMATCH"]
