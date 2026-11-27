@@ -218,9 +218,18 @@ async def apex_ingest(request: Request):
         return _json(503, {"error_code": "DB_UNAVAILABLE", "message": "Database not configured"})
 
     # ── Step 2: reject duplicate run_ref (mapped to payroll_cases.reference) ──
-    dup = db.from_("payroll_cases").select("id").eq("reference", run_ref).limit(1).execute()
+    dup = db.from_("payroll_cases").select("id,status,period,uploaded_at").eq("reference", run_ref).limit(1).execute()
     if dup.data:
-        return _json(409, {"error_code": "DUPLICATE_RUN_REF", "message": "Duplicate run_ref"})
+        prev = dup.data[0]
+        # Logged so a 409 can be traced from APEX's side: the sender's UI may
+        # show only "conflict" (no PII here — references and counts only).
+        logger.warning("ingest 409 DUPLICATE_RUN_REF run_ref=%s entity=%s period=%s existing_case=%s status=%s",
+                       run_ref, entity, period_month, prev.get("id"), prev.get("status"))
+        return _json(409, {"error_code": "DUPLICATE_RUN_REF",
+                           "message": (f"run_ref {run_ref} was already ingested as case {prev.get('id')} "
+                                       f"(status {prev.get('status')}). Send a new run_ref for a new run."),
+                           "existing_case_id": str(prev.get("id")),
+                           "existing_case_status": prev.get("status")})
 
     # ── Step 2b: drop any consultant already covered by an existing case for
     # this entity+period. run_ref only catches an exact replay of the SAME
@@ -254,6 +263,9 @@ async def apex_ingest(request: Request):
             fresh_consultants.append(c)
 
     if not fresh_consultants:
+        logger.warning("ingest 409 ALL_CONSULTANTS_ALREADY_INGESTED run_ref=%s entity=%s period=%s "
+                       "consultants=%d existing_cases=%s", run_ref, entity, period_month, len(consultants),
+                       sorted({d["existing_case_reference"] for d in duplicate_consultants}))
         return _json(409, {"error_code": "ALL_CONSULTANTS_ALREADY_INGESTED",
                            "message": f"Every consultant in this run already has a case for "
                                       f"{entity} {period_month}; nothing new to ingest",
