@@ -1277,7 +1277,7 @@ def _validate_mandiri_bulk_xlsx(xlsx_bytes: bytes, expected: list, transfer_date
 
 
 def _with_finance_profile_banks(kase: dict, db) -> dict:
-    """HexaFlow-fed PTHIT case: bank details come from the consultant finance
+    """HexaFlow-fed case (PTHIT, HNPL): bank details come from the consultant finance
     profiles pulled for this run (consultant_finance_profiles, by employee
     ID), not the run itself. Fills only rows the run left without an account;
     a person with no profile stays without one (→ no-bank list)."""
@@ -1500,7 +1500,7 @@ def _np_payees(kase: dict, db, triggered_by: str) -> dict:
                 "costCentre": emp.get("costCentre", ""),
                 "amount": amount, "accountNumber": account,
                 "bankName": (m.get("bank_name") or emp.get("bankName") or "").strip(),
-                "bankCode": (m.get("bank_code") or "").strip(),
+                "bankCode": (m.get("bank_code") or ("" if m else emp.get("bankCode")) or "").strip(),
                 "bankSource": "nepal_employee_master" if m else "csi",
             })
     return out
@@ -1557,7 +1557,7 @@ def _validate_np_bulk_xlsx(xlsx_bytes: bytes, expected: list) -> list:
 async def generate_and_store_bank_files_np(kase: dict, db, triggered_by: str) -> dict:
     """HNPL (CSI and internal payroll): payees whose bank is on the IPS list →
     bulk upload .xlsx; everyone else → 'Manual Payments' sheet."""
-    sel = _np_payees(kase, db, triggered_by)
+    sel = _np_payees(_with_finance_profile_banks(kase, db), db, triggered_by)
     if sel["excludedDocGate"] and not sel["payees"]:
         raise ValueError("No consultants cleared document gates — bank file cannot be generated")
     pay_date = kase.get("payment_date") or datetime.now(timezone.utc).date().isoformat()

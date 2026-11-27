@@ -30,7 +30,7 @@ from app.services.db import get_db
 from app.routers.payroll_cases import _audit_log, _get_ip, _now, _sha256
 from app.services.statutory_rates import is_local_national
 from app.services.hexaflow_finance_profiles import pull_finance_profiles
-from app.services.pthit_feed import entities_from_feed, is_pthit_feed
+from app.services import hnpl_feed, pthit_feed
 
 router = APIRouter()
 logger = logging.getLogger("hexa.ingest")
@@ -178,16 +178,21 @@ async def apex_ingest(request: Request):
         return _json(422, {"error_code": "VALIDATION_ERROR", "message": "Missing or invalid fields",
                            "errors": errors})
 
-    # ── Step 1b: PTHIT (Indonesia) — map statutory[] / pay_components[] onto
-    # the pay file's employee shape, or refuse the run before anything is
-    # stored (pthit_feed: unknown codes, missing USD details, bad amounts).
-    pthit = is_pthit_feed(str(body["entity"]).strip(), body)
-    if pthit:
-        _ents, pthit_errors = entities_from_feed(body["consultants"])
-        if pthit_errors:
-            return _json(422, {"error_code": "PTHIT_FEED_INVALID",
-                               "message": "PTHIT run cannot be booked as sent — nothing was stored",
-                               "errors": pthit_errors[:50]})
+    # ── Step 1b: PTHIT (Indonesia) and HNPL (Nepal) — map statutory[] /
+    # pay_components[] onto the uploaded template's employee shape, or refuse
+    # the run before anything is stored (unknown codes, bad amounts, …).
+    _entity = str(body["entity"]).strip()
+    feed_mapper = None
+    if pthit_feed.is_pthit_feed(_entity, body):
+        feed_mapper = ("PTHIT", lambda cs: pthit_feed.entities_from_feed(cs))
+    elif hnpl_feed.is_hnpl_feed(_entity, body):
+        feed_mapper = ("HNPL", lambda cs: hnpl_feed.entities_from_feed(cs, str(body.get("currency") or "")))
+    if feed_mapper:
+        _ents, feed_errors = feed_mapper[1](body["consultants"])
+        if feed_errors:
+            return _json(422, {"error_code": f"{feed_mapper[0]}_FEED_INVALID",
+                               "message": f"{feed_mapper[0]} run cannot be booked as sent — nothing was stored",
+                               "errors": feed_errors[:50]})
 
     run_ref       = str(body["run_ref"]).strip()
     entity        = str(body["entity"]).strip()
@@ -382,9 +387,9 @@ async def apex_ingest(request: Request):
                     for c in consultants
                 ]
                 entities = [{"sheetName": entity, "employees": employees}]
-                if pthit:
-                    # Already validated in step 1b; grouped by client like the pay file.
-                    entities, _errs = entities_from_feed(consultants)
+                if feed_mapper:
+                    # Already validated in step 1b; grouped by client like the template.
+                    entities, _errs = feed_mapper[1](consultants)
                 consultant_count = len(employees)
                 parsed = {
                     "source": "APEX_CSI_GENERATOR", "run_ref": run_ref,
