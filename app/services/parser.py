@@ -470,15 +470,12 @@ def _parse_employee_np(row, col_map) -> dict | None:
         "tdsRefund":          _get(row, col_map, "TDS Refund Prior Fiscal Year"),
         "sstArrears":         _get(row, col_map, "SST Arrears Prior Fiscal Year"),
         "tdsArrears":         _get(row, col_map, "TDS Arrears Prior Fiscal Year"),
-        # No confirmed Nepal margin/billing model yet -- this file has no
-        # CTC Client/Total Billing/Mgmt Fee columns like Malaysia's CSI does.
-        # ctcHexa is structurally required downstream (totalCTC summation),
-        # so use gross + the file's own employer-side SSF figure as an
-        # honest interim value (both real, present numbers -- nothing
-        # fabricated) rather than 0, which would misleadingly read as "no
-        # cost." Revisit once Nepal's margin/billing model is confirmed.
-        "ctcHexa":     round(gross + ssf_contribution, 2),
-        "ctcHexaFile": round(gross + ssf_contribution, 2),
+        # Cost to HNPL = Gross Income: HNPL's Gross Income already includes
+        # the employer's SSF contribution (it is an earning column left of
+        # Gross Income), so adding it again double-counted it. Matches
+        # HexaFlow's CTC for the same run (2026-11-27).
+        "ctcHexa":     round(gross, 2),
+        "ctcHexaFile": round(gross, 2),
         # Malaysia-specific concepts with no Nepal equivalent yet -- zeroed/
         # blank rather than guessed, since this file carries no billing data.
         "ctcClient":     0,

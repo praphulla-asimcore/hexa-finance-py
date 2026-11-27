@@ -98,6 +98,7 @@ def test_feed_books_the_same_journal_as_the_template(feed, template_row):
     assert problems == []
     assert emp["ssfContribution"] == template_row["ssfContribution"]   # employer 20%
     assert emp["ssfDeduction"] == template_row["ssfDeduction"]         # the 31% line
+    assert emp["ctcHexa"] == template_row["grossSalary"]               # gross already holds employer SSF
     assert _lines(emp) == _lines(template_row)
 
 

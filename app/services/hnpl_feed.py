@@ -164,8 +164,9 @@ def employee_from_feed(c: dict, ci: int, run_currency: str = "") -> tuple[dict |
         "bankName":          " ".join(str(c.get("bank_name") or "").split()),
         "bankAccountNumber": "".join(str(c.get("bank_account_number") or c.get("bank_account") or "").split()),
         "bankCode":          str(c.get("bank_code") or "").strip(),
-        # Same interim cost as the template parser: gross + employer SSF.
-        "ctcHexa":     _r2(gross + ssf_er), "ctcHexaFile": _r2(gross + ssf_er),
+        # Cost = gross, which already includes the employer SSF (as the
+        # template parser; equals HexaFlow's own CTC).
+        "ctcHexa":     gross, "ctcHexaFile": gross,
         "ctcClient": 0, "totalBilling": 0, "mgmtFee": 0,
         "favouriteBeneficiaryCode": "", "clientType": "",
         "claim": 0, "bonus": 0, "caDedn": 0,

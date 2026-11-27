@@ -803,9 +803,9 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
                 flags.append({"code": "ZERO_NET", "employee": name, "entity": entity})
 
             # ── CTC Hexa variance (Gross + employer statutory + Claims ≠ CTC) ─
-            # MY only -- Nepal's ctcHexa is an interim gross+SSF figure (see
-            # _parse_employee_np), not a confirmed formula to variance-check
-            # against yet.
+            # MY only -- Nepal's ctcHexa is simply Gross Income (which already
+            # holds the employer SSF; see _parse_employee_np), so there is no
+            # separate formula to variance-check it against.
             if country == "MY" and g > 0:
                 expected_ctc = g + epf + eis + soc + hrd + clm
                 if abs(c - expected_ctc) > 0.01:
