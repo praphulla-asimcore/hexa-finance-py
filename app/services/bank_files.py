@@ -1192,6 +1192,14 @@ MANDIRI_NAME_MAX = 70
 # bank that isn't on the list is never guessed: the payee goes on the manual list.
 
 
+def _mandiri_codes() -> frozenset:
+    from app.services.id_bank_codes import MANDIRI_DOMESTIC_BANK_CODES
+    return frozenset(code for _name, code in MANDIRI_DOMESTIC_BANK_CODES)
+
+
+MANDIRI_CODES = _mandiri_codes()
+
+
 def is_bank_mandiri(bank_name: str) -> bool:
     from app.services.id_bank_codes import norm_bank_name
     return norm_bank_name(bank_name) == "mandiri"
@@ -1268,6 +1276,34 @@ def _validate_mandiri_bulk_xlsx(xlsx_bytes: bytes, expected: list, transfer_date
     return issues
 
 
+def _with_finance_profile_banks(kase: dict, db) -> dict:
+    """HexaFlow-fed PTHIT case: bank details come from the consultant finance
+    profiles pulled for this run (consultant_finance_profiles, by employee
+    ID), not the run itself. Fills only rows the run left without an account;
+    a person with no profile stays without one (→ no-bank list)."""
+    pd = kase.get("parsed_data") or {}
+    if pd.get("source") != "APEX_CSI_GENERATOR":
+        return kase
+    try:
+        rows = db.from_("consultant_finance_profiles").select(
+            "employee_id,bank_name,bank_account_number,bank_code").eq("case_id", kase["id"]).execute().data or []
+    except Exception:
+        rows = []
+    prof = {str(r.get("employee_id") or "").strip(): r for r in rows}
+    entities = []
+    for ent in pd.get("entities", []):
+        emps = []
+        for emp in ent.get("employees", []):
+            p = prof.get(str(emp.get("employeeId") or "").strip())
+            if p and not emp.get("bankAccountNumber") and p.get("bank_account_number"):
+                emp = {**emp, "bankName": (p.get("bank_name") or "").strip(),
+                       "bankAccountNumber": re.sub(r"[\s-]", "", str(p["bank_account_number"])),
+                       "bankCode": (p.get("bank_code") or "").strip().upper()}
+            emps.append(emp)
+        entities.append({**ent, "employees": emps})
+    return {**kase, "parsed_data": {**pd, "entities": entities}}
+
+
 async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) -> dict:
     """PTHIT: IDR payees → Bank Mandiri MCM bulk-transfer file, debited from
     Bank_Mandiri_IDR — Mandiri holders In-House, other banks Online with their
@@ -1276,7 +1312,8 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
     bank detail the pay file flagged, or a USD payee while the USD debit
     account isn't on file. Bank details are the pay file's own "Bank
     Transfer" column — never fixed up."""
-    sel = _payees_with_exclusions(kase, db, triggered_by, use_consultant_db=False)
+    sel = _payees_with_exclusions(_with_finance_profile_banks(kase, db), db, triggered_by,
+                                  use_consultant_db=False)
     if sel["excludedDocGate"] and not sel["payees"]:
         raise ValueError("No consultants cleared document gates — bank file cannot be generated")
     pay_date = kase.get("payment_date") or datetime.now(timezone.utc).date().isoformat()
@@ -1293,9 +1330,16 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
         if ccy not in ("IDR", "USD"):
             raise ValueError(f"{p['name']}: pay currency {ccy} — PTHIT pays in IDR or USD only")
         is_mandiri = is_bank_mandiri(p["bankName"])
-        code = "" if is_mandiri else mandiri_bank_code(p["bankName"])
+        # HexaFlow's bank_code is used when it is on Mandiri's list; else the
+        # bank name is looked up there. A code Mandiri doesn't list is not sent.
+        sent_code = (p.get("bankCode") or "").upper()
+        code = "" if is_mandiri else (sent_code if sent_code in MANDIRI_CODES else mandiri_bank_code(p["bankName"]))
         if p.get("bankProblem"):
             reason = p["bankProblem"]
+        elif not p["accountNumber"].isdigit():
+            reason = "Account number is masked or not all digits — check the finance profile"
+        elif sent_code and not is_mandiri and sent_code not in MANDIRI_CODES:
+            reason = f"Bank code {sent_code} is not on Mandiri's list of bank codes — pay by hand"
         elif ccy == "USD" and not MANDIRI_USD_DEBIT_ACCOUNT:
             reason = "USD payee — pay from Bank_Mandiri_USD (USD debit account not set up for bulk upload)"
         elif ccy == "USD" and not is_mandiri:
@@ -1706,6 +1750,7 @@ def _payees_with_exclusions(kase: dict, db, triggered_by: str, use_consultant_db
                 "payCurrency": (emp.get("payCurrency") or "").upper(),
                 "payAmount": float(emp.get("payNet") or emp.get("netSalary") or 0),
                 "bankProblem": emp.get("bankProblem") or "",
+                "bankCode": "" if matched else (emp.get("bankCode") or ""),
             }
             if payee["amount"] <= 0:
                 continue

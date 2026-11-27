@@ -140,21 +140,32 @@ async def _fetch(run_id: str) -> dict:
 def _extract_record(profile: dict) -> dict:
     """Map one HexaFlow profile object -> our storage shape. The nested groups
     (id/bank/statutory/salary) mirror the include_unmasked query params."""
-    id_blk = profile.get("id") or {}
-    bank_blk = profile.get("bank") or {}
-    stat_blk = profile.get("statutory") or {}
+    def blk(name):
+        b = profile.get(name)
+        return b if isinstance(b, dict) else {}
+    id_blk, bank_blk, stat_blk = blk("id"), blk("bank"), blk("statutory")
+
+    def pick(group: dict, *keys):
+        # Nested group first; HexaFlow's PTHIT profile sample sends the same
+        # fields flat at the top level (bank_name, bank_code, tin, …).
+        for k in keys:
+            for src in (group, profile):
+                v = src.get(k)
+                if v not in (None, "") and not isinstance(v, dict):
+                    return v
+        return None
     return {
         "employee_id": str(profile.get("employee_id") or "").strip(),
         "consultant_name": str(profile.get("name") or profile.get("consultant_name") or "").strip(),
-        "id_type": id_blk.get("id_type"),
-        "id_number": id_blk.get("id_number"),
-        "bank_name": bank_blk.get("bank_name"),
-        "bank_account_number": bank_blk.get("bank_account_number"),
-        "bank_code": bank_blk.get("bank_code"),
-        "epf_number": stat_blk.get("epf_number"),
-        "socso_number": stat_blk.get("socso_number"),
-        "eis_number": stat_blk.get("eis_number"),
-        "tin_number": stat_blk.get("tin_number"),
+        "id_type": pick(id_blk, "id_type"),
+        "id_number": pick(id_blk, "id_number"),
+        "bank_name": pick(bank_blk, "bank_name"),
+        "bank_account_number": pick(bank_blk, "bank_account_number"),
+        "bank_code": pick(bank_blk, "bank_code"),
+        "epf_number": pick(stat_blk, "epf_number"),
+        "socso_number": pick(stat_blk, "socso_number"),
+        "eis_number": pick(stat_blk, "eis_number"),
+        "tin_number": pick(stat_blk, "tin_number", "tin"),
         "salary_data": profile.get("salary") or None,
     }
 

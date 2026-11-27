@@ -30,6 +30,7 @@ from app.services.db import get_db
 from app.routers.payroll_cases import _audit_log, _get_ip, _now, _sha256
 from app.services.statutory_rates import is_local_national
 from app.services.hexaflow_finance_profiles import pull_finance_profiles
+from app.services.pthit_feed import entities_from_feed, is_pthit_feed
 
 router = APIRouter()
 logger = logging.getLogger("hexa.ingest")
@@ -45,6 +46,8 @@ _CASE_STATUS = "documents_pending_review"
 _TOTALS_FIELDS = (
     "invoice_total", "net_salary_total", "epf_total", "socso_total",
     "eis_total", "pcb_total", "gp_total",
+    # PTHIT (Indonesia) runs
+    "pph21_total", "tax_on_billing_total", "invoice_total_incl_tax",
 )
 
 
@@ -174,6 +177,17 @@ async def apex_ingest(request: Request):
     if errors:
         return _json(422, {"error_code": "VALIDATION_ERROR", "message": "Missing or invalid fields",
                            "errors": errors})
+
+    # ── Step 1b: PTHIT (Indonesia) — map statutory[] / pay_components[] onto
+    # the pay file's employee shape, or refuse the run before anything is
+    # stored (pthit_feed: unknown codes, missing USD details, bad amounts).
+    pthit = is_pthit_feed(str(body["entity"]).strip(), body)
+    if pthit:
+        _ents, pthit_errors = entities_from_feed(body["consultants"])
+        if pthit_errors:
+            return _json(422, {"error_code": "PTHIT_FEED_INVALID",
+                               "message": "PTHIT run cannot be booked as sent — nothing was stored",
+                               "errors": pthit_errors[:50]})
 
     run_ref       = str(body["run_ref"]).strip()
     entity        = str(body["entity"]).strip()
@@ -368,6 +382,9 @@ async def apex_ingest(request: Request):
                     for c in consultants
                 ]
                 entities = [{"sheetName": entity, "employees": employees}]
+                if pthit:
+                    # Already validated in step 1b; grouped by client like the pay file.
+                    entities, _errs = entities_from_feed(consultants)
                 consultant_count = len(employees)
                 parsed = {
                     "source": "APEX_CSI_GENERATOR", "run_ref": run_ref,

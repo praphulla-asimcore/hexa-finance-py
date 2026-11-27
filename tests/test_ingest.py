@@ -330,7 +330,8 @@ def test_hexaflow_duplicate_run_ref_returns_409(client):
 
 
 def test_totals_whitelisted(client, state):
-    """Only the seven whitelisted totals keys are persisted; stray keys dropped."""
+    """Only the whitelisted totals keys are persisted (the seven MY ones plus
+    PTHIT's three); stray keys dropped."""
     payload = make_hexaflow_payload(run_ref="HEXA-CSI:totals-wl")
     payload["totals"]["api_key"] = "leak-me-not"
     payload["totals"]["unexpected_key"] = "x"
@@ -339,6 +340,7 @@ def test_totals_whitelisted(client, state):
     assert set(stored.keys()) == {
         "invoice_total", "net_salary_total", "epf_total", "socso_total",
         "eis_total", "pcb_total", "gp_total",
+        "pph21_total", "tax_on_billing_total", "invoice_total_incl_tax",
     }
     assert stored["invoice_total"] == "3000.00"
 
