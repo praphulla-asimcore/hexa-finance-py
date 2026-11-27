@@ -25,8 +25,16 @@ share one shape; only the expense account differs:
     CR CIT Payable / Provident Fund Payable   CIT / Deduction PF (not in the
                                      finance sheet; HNPL's own payable accounts)
 
-Forex Translation (earning or deduction) has no account yet, so a row with
-one is refused.
+Forex Translation is booked as Travel Allowance (finance, 2026-11-27): an
+earning adds to the Travel Allowance debit, a deduction reduces it. A
+deduction larger than the person's travel allowance is refused rather than
+turned into a negative debit.
+
+Confirmed by finance 2026-11-27: CIT → CIT Payable, Deduction PF → Provident
+Fund Payable (no consultant has an employer PF share), TDS Refund Prior
+Fiscal Year → DR TDS Payable- Staff (it was deducted from salary before, so
+it is added back and reimbursed). Shared Services reclassifications stay
+manual (finance posts them).
 
 Payment: DR Salary and Wages Payable / CR Cash at Bank - SCB (net salary).
 No revenue accrual — HNPL invoices in the same month.
@@ -106,18 +114,20 @@ def np_journal_lines(emp: dict, internal: bool) -> tuple[list, str | None]:
     ([], problem) when the row can't be booked as specified — a deduction
     with no account in the HNPL entries, or a row that doesn't balance."""
     name = emp.get("name") or emp.get("employeeId") or "?"
-    for side in ("Income", "Deduction"):
-        forex = _r2(emp.get(f"forex{side}"))
-        if forex:
-            return [], (f"{name}: Forex Translation ({side.lower()}) {forex:,.2f} — "
-                        "no account for it in the HNPL accounting entries")
+    fx_in, fx_out = _r2(emp.get("forexIncome")), _r2(emp.get("forexDeduction"))
 
     ssf_c   = _r2(emp.get("ssfContribution"))
-    travel  = _r2(emp.get("travelAllowance"))
+    travel_paid = _r2(emp.get("travelAllowance"))
+    # Forex Translation → Travel Allowance (finance): the earning is part of
+    # gross like the allowance; the deduction is taken off the allowance.
+    travel  = _r2(travel_paid + fx_in - fx_out)
+    if travel < 0:
+        return [], (f"{name}: Forex Translation deduction {fx_out:,.2f} is more than the travel "
+                    f"allowance {travel_paid + fx_in:,.2f} it is booked against — check the pay row")
     edu     = _r2(emp.get("educationAllowance"))
     refund  = _r2(emp.get("tdsRefund"))
     reduce  = _r2(_r2(emp.get("unpaidLeave")) + _r2(emp.get("absences")) + _r2(emp.get("salaryDeduction")))
-    salary  = _r2(_r2(emp.get("grossSalary")) - ssf_c - travel - edu - refund - reduce)
+    salary  = _r2(_r2(emp.get("grossSalary")) - ssf_c - travel_paid - fx_in - edu - refund - reduce)
     expense = "staff_expense" if internal else "csi_expense"
 
     dr = [(expense, salary, "Salary"), (expense, travel, "Travel Allowance"),

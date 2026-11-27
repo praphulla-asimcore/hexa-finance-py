@@ -139,10 +139,13 @@ def test_gross_without_employer_ssf_is_caught_by_the_balance_check():
     assert "doesn't add up" in npa.np_journal_lines(emp, internal=False)[1]
 
 
-def test_forex_translation_is_mapped_and_then_refused_by_the_accrual():
-    emp, _ = employee_from_feed(_with(GW_FEED, pay_components=GW_FEED["pay_components"]
+def test_forex_translation_from_the_feed_books_as_travel_allowance():
+    emp, _ = employee_from_feed(_with(GW_FEED, gross="300300.00", net_salary="221300.00",
+                                      pay_components=GW_FEED["pay_components"]
                                       + [_earn("FOREX_TRANSLATION", 300)]), 0)
-    assert "Forex Translation" in npa.np_journal_lines(emp, internal=False)[1]
+    lines, problem = npa.np_journal_lines(emp, internal=False)
+    assert problem is None
+    assert ("csi_expense", "debit", 10300, "Travel Allowance") in lines
 
 
 # ── Bank file ─────────────────────────────────────────────────────────────────

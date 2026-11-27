@@ -109,11 +109,22 @@ def test_cit_and_pf_credit_their_payables():
     assert ("cit", "credit", 500, "CIT") in lines and ("pf", "credit", 300, "Deduction PF") in lines
 
 
-def test_unmapped_or_unbalanced_rows_are_refused():
+def test_forex_translation_is_booked_as_travel_allowance():
+    """Finance, 2026-11-27: Forex Translation → Travel Allowance."""
+    def travel(lines):
+        return [(k, dc, a) for k, dc, a, l in lines if l == "Travel Allowance"]
+    lines, problem = npa.np_journal_lines({**SBC, "forexIncome": 500, "grossSalary": 48500,
+                                           "netSalary": 36100}, internal=False)
+    assert problem is None and travel(lines) == [("csi_expense", "debit", 500)]
+    assert _totals(lines) == (48500, 48500)
+    lines, problem = npa.np_journal_lines({**GW, "forexDeduction": 4000, "netSalary": 217000}, internal=False)
+    assert problem is None and travel(lines) == [("csi_expense", "debit", 6000)]   # 10,000 − 4,000
+    assert _totals(lines) == (294000, 294000)
     _l, problem = npa.np_journal_lines({**SBC, "forexDeduction": 500, "netSalary": 35100}, internal=False)
-    assert problem and "Forex" in problem and "deduction" in problem
-    _l, problem = npa.np_journal_lines({**SBC, "forexIncome": 500, "grossSalary": 48500}, internal=False)
-    assert problem and "Forex" in problem and "income" in problem
+    assert problem and "more than the travel allowance" in problem   # SBC has no travel allowance
+
+
+def test_unbalanced_rows_are_refused():
     _l, problem = npa.np_journal_lines({**SBC, "netSalary": 30000}, internal=False)
     assert problem and "differ" in problem
 

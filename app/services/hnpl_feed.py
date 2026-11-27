@@ -38,7 +38,7 @@ _EARNING_FIELDS: dict = {
     "TRAVEL_ALLOWANCE": "travelAllowance",
     "EDUCATION_ALLOWANCE": "educationAllowance",
     "TDS_REFUND": "tdsRefund",                     # prior fiscal year, paid inside gross
-    "FOREX_TRANSLATION": "forexIncome",            # no account yet → accrual refuses the row
+    "FOREX_TRANSLATION": "forexIncome",            # booked as Travel Allowance (finance)
 }
 _DEDUCTION_FIELDS: dict = {
     "TAX_ADJUSTMENT": "taxAdjustment",             # → TDS Payable- Staff
@@ -48,7 +48,7 @@ _DEDUCTION_FIELDS: dict = {
     "SALARY_DEDUCTION": "salaryDeduction",
     "SST_ARREARS": "sstArrears",                   # prior fiscal year → Staff Receivable
     "TDS_ARREARS": "tdsArrears",
-    "FOREX_TRANSLATION": "forexDeduction",         # no account yet → accrual refuses the row
+    "FOREX_TRANSLATION": "forexDeduction",         # reduces Travel Allowance (finance)
 }
 
 
