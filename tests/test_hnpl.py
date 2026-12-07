@@ -463,6 +463,7 @@ def test_hnpl_has_no_reviewer_other_entities_keep_theirs():
     from app.config import APPROVERS, PAYROLL_REVIEWER
     assert pc._resolve_reviewer({"entity": "HNPL", "type": "CSI"}) is None
     assert pc._resolve_reviewer({"entity": "HNPL", "type": "PAYROLL"}) is None
+    assert pc._resolve_reviewer({"entity": "PTHIT", "type": "CSI"}) is None
     assert pc._resolve_reviewer({"entity": "HSSB", "type": "CSI"}) == APPROVERS["reviewer"]
     assert pc._resolve_reviewer({"entity": "HSSB", "type": "PAYROLL"}) == PAYROLL_REVIEWER
 

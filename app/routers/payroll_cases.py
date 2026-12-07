@@ -211,6 +211,48 @@ def _resolve_reviewer(kase: dict) -> dict | None:
     return PAYROLL_REVIEWER if kase.get("type") == "PAYROLL" else APPROVERS["reviewer"]
 
 
+async def _skip_removed_reviewer(db, kase: dict, actor: str) -> dict:
+    """A case sent for check approval BEFORE its entity's reviewer step was
+    removed (REVIEWER_BY_ENTITY -> None) is still parked at "check_approval_sent"
+    with a pending reviewer token. Move it on to the final approver as if it had
+    been sent today: supersede the reviewer's link, issue the final approver's,
+    email them. No-op (returns kase unchanged) for every other case.
+
+    The status flip is a conditional UPDATE, so of two concurrent callers (the
+    3s detail poller, the old email link, Resend) only the one that wins it
+    issues the token and email."""
+    if kase.get("status") != "check_approval_sent" or _resolve_reviewer(kase) is not None:
+        return kase
+    claimed = (db.from_("payroll_cases").update({"status": "check_reviewer_approved"})
+               .eq("id", kase["id"]).eq("status", "check_approval_sent").execute()).data
+    if not claimed:
+        return kase
+    now = _now()
+    stale = (db.from_("payroll_approval_tokens").update({"status": "superseded", "action_at": now})
+             .eq("case_id", kase["id"]).eq("step", 3).eq("approver_role", "reviewer")
+             .eq("status", "pending").execute()).data or []
+    final = APPROVERS["final"]
+    token = secrets.token_hex(32)
+    db.from_("payroll_approval_tokens").insert({
+        "case_id": kase["id"], "step": 3,
+        "approver_email": final["email"], "approver_name": final["name"],
+        "approver_role": "final", "token": token, "status": "pending",
+    }).execute()
+    await _audit_log(db, kase["id"], "CHECK_REVIEWER_STEP_REMOVED", actor, None, None, {
+        "entity": kase.get("entity"), "supersededReviewers": [t.get("approver_name") for t in stale],
+        "sentTo": final["email"],
+    })
+    base_url = f"{APP_URL}/api/payroll-cases/approve/{token}"
+    try:
+        email_check_approval(final["email"], final["name"], "Final Approver", kase,
+                             f"{base_url}?action=approve", f"{base_url}?action=reject")
+        await _audit_log(db, kase["id"], "CHECK_APPROVAL_EMAIL_SENT", actor, None, None, {"to": final["email"], "role": "final"})
+    except Exception as e:
+        logger.exception("Failed to send final-approver email for case %s after reviewer step removal", kase["id"])
+        await _audit_log(db, kase["id"], "CHECK_APPROVAL_EMAIL_FAILED", actor, None, None, {"to": final["email"], "role": "final", "error": str(e)})
+    return {**kase, **claimed[0]}
+
+
 def _get_arranger_emails(db, country: str = "") -> list:
     """Active arrangers, filtered to those scoped to `country` plus any
     unscoped arranger (country_scope NULL/empty -> receives every country's
@@ -2904,6 +2946,11 @@ async def case_detail_page(case_id: str, request: Request, poll: str | None = No
     if not kase:
         raise HTTPException(404, "Case not found")
 
+    # Opening (or polling) a case still waiting on a since-removed reviewer
+    # moves it straight to the final approver — before the poll check, so the
+    # status change is what triggers the re-render.
+    kase = await _skip_removed_reviewer(db, kase, user.get("name") or user.get("email") or "System")
+
     # The 3s approval-poller passes the status it last rendered. While that
     # status is unchanged, return 204 so htmx does NOT re-swap the whole detail
     # view — otherwise the waiting screens (check/payment approval) visibly
@@ -4216,6 +4263,11 @@ async def resend_check_email(case_id: str, request: Request):
     if kase.get("status") not in ("check_approval_sent", "check_reviewer_approved"):
         return await _refresh_detail(case_id, db, request, user, _get_active_step(kase.get("status", "")))
 
+    # Reviewer step removed since this was sent: rerouting already emails the
+    # final approver, so there is nothing left to resend.
+    if (await _skip_removed_reviewer(db, kase, user.get("name") or user.get("email")))["status"] != kase["status"]:
+        return await _refresh_detail(case_id, db, request, user, 3)
+
     # Re-send against the existing pending token — no new token, no status change,
     # so the single-use approve/reject links already issued stay valid.
     tok_resp = (db.from_("payroll_approval_tokens")
@@ -4336,6 +4388,16 @@ async def email_approve(token: str, action: str = "approve"):
     tok = (tok_resp.data or [None])[0]
     if not tok:
         return HTMLResponse(_approval_page_html("Not Found", "#ef4444", "This approval link is invalid or expired."))
+
+    # This entity's reviewer step was removed after the link went out: the
+    # reviewer can no longer approve or reject — hand the case to the final
+    # approver (no-op if that already happened, e.g. someone opened the case).
+    if (tok.get("approver_role") == "reviewer" and tok.get("status") in ("pending", "superseded")
+            and _resolve_reviewer(tok["payroll_cases"] or {}) is None):
+        await _skip_removed_reviewer(db, tok["payroll_cases"], tok.get("approver_name") or "System")
+        return HTMLResponse(_approval_page_html("Link No Longer Valid", "#6366f1",
+            f"The reviewer step for {tok['payroll_cases'].get('entity')} has been removed. "
+            f"This check has been sent directly to {APPROVERS['final']['name']} for approval."))
     if tok.get("status") == "superseded":
         return HTMLResponse(_approval_page_html("Link No Longer Valid", "#6366f1",
             "The bank file for this case was corrected and regenerated after this approval request was sent. "
