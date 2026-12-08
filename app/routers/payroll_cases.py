@@ -25,8 +25,8 @@ from app.services.zoho import (
 )
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
 from app.services.id_accounting import (
-    ID_ACCOUNT_IDS, ID_ACCOUNT_NAMES, ID_CLIENT_EXPENSE, ID_USD_CURRENCY_ID, id_accrual_journals, id_person_lines,
-    resolve_id_accounts,
+    ID_ACCOUNT_IDS, ID_ACCOUNT_NAMES, ID_CLIENT_EXPENSE, ID_REVENUE_ACCRUAL_CLIENTS, ID_USD_CURRENCY_ID,
+    id_accrual_journals, id_person_lines, id_revenue_journals, resolve_id_accounts,
 )
 from app.services.bank_files import (
     generate_and_store_bank_files_payroll, get_bank_file_generator,
@@ -818,8 +818,8 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
                 elif carried:
                     flags.append({"code": "NET_CARRIED_FORWARD", "employee": name, "entity": entity,
                                   "diff": carried,
-                                  "reason": "Net is negative — booked to Consultant Salary Advance, "
-                                            "to be deducted from next month's salary"})
+                                  "reason": "Net is negative — booked to Other Receivable "
+                                            "(refundable from the resource), CR Consultant Salaries"})
                 if emp.get("bankProblem") and float(emp.get("netSalary") or 0) > 0:
                     # No account → not paid; an account that reads oddly is
                     # still listed for payment, with the reason beside it.
@@ -1443,6 +1443,9 @@ def _id_account_label(key: str) -> str:
     if key.startswith("expense:"):
         ck = key.split(":", 1)[1]
         return ID_CLIENT_EXPENSE.get(ck, (f"Salary CTC - {ck}",))[0]
+    if key.startswith("revenue:"):
+        ck = key.split(":", 1)[1]
+        return ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))[0]
     return ID_ACCOUNT_NAMES.get(key, key)
 
 
@@ -1540,6 +1543,78 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
     return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
             "failed": failed, "skipped": 0, "journal_date": journal_date,
             "carriedToNextMonth": _round2(sum(j["carried"] for j in journals))}
+
+
+async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
+    """PTHIT revenue accrual (id_accounting.id_revenue_journals): one journal
+    per accrual client — DR Accrued Sales | SOFP / CR Revenue - <client> —
+    dated like the cost accrual. Invoice-raised clients get none. A pay-file
+    case carries no billing, so there is nothing to accrue."""
+    people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
+    journals, other, seen = id_revenue_journals(people)
+    other_note = ("Billing for client(s) not on finance's accrual or invoiced list, not accrued: "
+                  + ", ".join(f"{c} {a:,.2f}" for c, a in sorted(other.items()))) if other else ""
+    if not seen:
+        return {"success": True, "not_applicable": True,
+                "note": "No billing amounts in this PTHIT run — revenue accrual not posted."}
+    journals = [j for j in journals if j["client"] not in already_posted]
+    if not journals:
+        return {"success": True, "posted": 0, "journal_ids": [], "posted_clients": [], "failed": [],
+                "note": "Nothing (left) to accrue — invoiced clients are not accrued."
+                        + (f" {other_note}" if other_note else "")}
+
+    org_id = get_entity_org(kase.get("entity", "")).get("id")
+    if not org_id:
+        return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
+    try:
+        journal_date = _accrual_date(kase)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    ids, err = await _id_accounts(org_id, {"accrued_sales"} | {j["key"] for j in journals})
+    if err:
+        return {"success": False, "error": err}
+    cust_tag, tag_options, err = await _id_customer_tag(org_id, {j["client"] for j in journals})
+    if err:
+        return {"success": False, "error": err}
+
+    mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
+    journal_ids, posted_clients, failed = [], [], []
+    for j in journals:
+        client = j["client"]
+        option = tag_options.get(client.lower()) if cust_tag else None
+        extra = {"description": f"{entity_code}_EOR_Revenue_Accrual_{client}_{mmm_yy}",
+                 **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
+        try:
+            journal = await post_journal_entry(org_id, {
+                "journal_date":     journal_date,
+                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(client)}-{str(kase['id'])[-8:]}",
+                "notes": f"Revenue Accrual – {kase.get('period')} – {client} – {j['count']} consultant(s) – Ref: {kase['reference']}",
+                "line_items": [
+                    {"account_id": ids["accrued_sales"], "debit_or_credit": "debit",  "amount": j["amount"], **extra},
+                    {"account_id": ids[j["key"]],        "debit_or_credit": "credit", "amount": j["amount"], **extra},
+                ],
+            })
+            if journal.get("journal_id"):
+                journal_ids.append(journal["journal_id"])
+                posted_clients.append(client)
+        except Exception as e:
+            failed.append({"client": client, "error": str(e)})
+
+    if journal_ids and db is not None:
+        fresh = db.from_("payroll_cases").select("zoho_journal_ids").eq("id", kase["id"]).single().execute()
+        existing = (fresh.data or {}).get("zoho_journal_ids") or []
+        db.from_("payroll_cases").update({
+            "zoho_org_id":      org_id,
+            "zoho_journal_ids": existing + journal_ids,
+        }).eq("id", kase["id"]).execute()
+    if failed and not journal_ids:
+        return {"success": False, "failed": failed, "posted_clients": [],
+                "error": f"No revenue accrual journals posted. First failure: {failed[0]}"}
+    return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
+            "posted_clients": posted_clients, "journal_date": journal_date, "failed": failed,
+            "total": _round2(sum(j["amount"] for j in journals)),
+            **({"note": other_note} if other_note else {}),
+            **({"error": f"{len(failed)} client journal(s) failed: {failed[0]}"} if failed else {})}
 
 
 def _payment_excluded_ids(kase: dict) -> set:
@@ -2264,10 +2339,7 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
         # HNPL invoices in the same month — no revenue accrual (finance, 2026-10-27).
         return {"success": True, "not_applicable": True}
     if get_entity_country(kase.get("entity", "")) == "ID":
-        # Finance accrues Huawei / Applications / Wipro / Ericsson revenue, but
-        # the PTHIT pay file has no billing figures to accrue from.
-        return {"success": True, "not_applicable": True,
-                "note": "PTHIT pay file has no billing amounts — revenue accrual not posted."}
+        return await _auto_book_revenue_accrual_id(kase, db, already_posted)
 
     org_id = get_entity_org(kase.get("entity", "")).get("id")
     if not org_id:

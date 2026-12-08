@@ -1,6 +1,6 @@
 # PTHIT (Indonesia) CSI — open items
 
-Status as of 3 Nov 2026 (bank file updated 25 Nov 2026). The PTHIT CSI flow is built and was dry-run on the September 2026 pay file ("PTHIT CSI Template.xlsx") with Zoho and the database faked. Nothing has been posted to PTHIT's Zoho yet. Accounting follows "APEX Required Accounting Entries_PTHIT.xlsx". The rules are in `app/services/id_accounting.py`.
+Status as of 3 Nov 2026 (bank file updated 25 Nov 2026; accounting updated 8 Dec 2026 to finance's **final** "APEX Required Accounting Entries_PTHIT_2.xlsx"). The PTHIT CSI flow is built and was dry-run on the September 2026 pay file ("PTHIT CSI Template.xlsx") with Zoho and the database faked. Nothing has been posted to PTHIT's Zoho yet. Accounting follows the final "APEX Required Accounting Entries_PTHIT_2.xlsx". The rules are in `app/services/id_accounting.py`.
 
 ## To confirm with finance
 
@@ -9,14 +9,14 @@ Each item below is built one way today. Changing it is a small code change once 
 | # | Question | What the system does today | Sep 2026 amount |
 |---|----------|----------------------------|-----------------|
 | 1 | Which account does **Non-Taxable Deduction** (column AE) credit? | Credits **KITAS(DP) Advance**. Finance's sheet lists two deduction accounts (Consultant Salary Advance, KITAS(DP) Advance) and the file has two deduction columns (Advance Deduction, Non-Taxable Deduction), so they were paired in order. The cell comments (excess hotel, penalty and lost laptop bag, excess Hanwha insurance) suggest this is probably wrong. | Rp 20.3M over 11 people |
-| 2 | Where does a **negative net** go? These are rows where deductions exceed pay; the file sets Net to 0 and notes "deducted from Oct26 prorate salary". | Debits **Consultant Salary Advance**, the same account next month's Advance Deduction credits, so the recovery clears it. Step 2 flags these as `NET_CARRIED_FORWARD`. | Rp 55.4M over 3 Huawei people |
-| 3 | Are **SUBEX consultants** booked as a normal accrual, or as the intercompany entry (DR Amount Due from Related Party_HSPL / CR Bank)? | Normal accrual: DR **Salary CTC - HSPL** (renamed in Zoho from "Salary CTC - Subex" on 6 Oct 2026), then the payment clears Accrued Salaries and Wages. The intercompany entries are not automated. | Rp 467.1M over 9 people (5 paid in USD) |
+| 2 | ~~Where does a **negative net** go?~~ **Answered (final sheet, 8 Dec):** DR **Other Receivable** / CR **Consultant Salaries**, as "refundable from resources". | Built that way. To keep the journal balanced with both lines, Salary CTC - <client> also carries the negative net, so the cost (Salary CTC − the Consultant Salaries credit) stays the row's CTC. Step 2 still flags these as `NET_CARRIED_FORWARD`. Note: if next month's file recovers the amount through Advance Deduction, that credits Consultant Salary Advance, not Other Receivable. Finance should clear Other Receivable against it. | Rp 55.4M over 3 Huawei people |
+| 3 | ~~Are **SUBEX consultants** booked as a normal accrual?~~ **Answered (final sheet):** HSPL / Subex-BSS is a normal client-wise cost accrual on Salary CTC - HSPL, and is invoiced before month end, so it gets no revenue accrual. | Normal accrual: DR **Salary CTC - HSPL** (renamed in Zoho from "Salary CTC - Subex" on 6 Oct 2026), then the payment clears Accrued Salaries and Wages. The intercompany entries are not automated. | Rp 467.1M over 9 people (5 paid in USD) |
 | 4 | Who are **Huawei's 4 ICs**? Finance books them consultant-wise on Salary CTC - Huawei IC, but the file has no marker for them. | All Huawei people book to Salary CTC - Huawei. Writing **IC** in the Status column (C) books that person separately. | — |
 | 5 | Is "Applications" in finance's sheet the **Amdocs** client? | "Applications" and "Amdocs" both map to Salary CTC - Amdocs. Neither appears in the September file. | — |
 | 6 | How should **Non-Taxable Addition** (column AD) be booked? Example: a penalty refunded from July. | Debits the client's Salary CTC account together with gross income. | Rp 13.5M over 4 people |
 | 7 | **Payment journals:** is one journal per client, DR Accrued Salaries and Wages / CR Bank_Mandiri_IDR, right? Finance's sheet gives no payment entry outside intercompany. | Built that way. USD payees go in a USD journal against Bank_Mandiri_USD at the file's MoF rate. | Rp 11.89B over 387 payees |
-| 8 | **Revenue accrual** for Huawei / Applications / Wipro / Ericsson: where does the billing amount come from? | Not posted, because the pay file has no billing columns. Step 3 records it as "not applicable". | — |
-| 9 | Is **Novartis** a revenue-accrual client? It isn't on either list in finance's sheet. | No revenue accrual is posted for any client today (see 8), so this doesn't affect anything yet. | — |
+| 8 | ~~**Revenue accrual**~~ **Answered (final sheet):** Huawei / Applications / Wipro / Ericsson are accrued client-wise, DR **Accrued Sales \| SOFP** / CR **Revenue - <client>**. xFusion, Subex-BSS, QualityKiosk, Multiplier and HSPL are invoiced before month end and are not accrued. | Built that way from the consultants' billing (`total_billing` in the HexaFlow feed; Huawei ICs bill under Huawei). An uploaded pay file has no billing columns, so Step 3 records "not applicable" for it. The accounts are looked up by name in PTHIT's Zoho. If one is missing (e.g. "Revenue - Wipro"), nothing is posted and the error names the account. | — |
+| 9 | Is **Novartis** (or Link Net, Sky Systems) a revenue-accrual client? They are on neither revenue list in the final sheet. | Not accrued. Their billing is listed in the Step 3 revenue note so finance can see it. | — |
 
 ## Bank Mandiri upload — to confirm
 
@@ -29,10 +29,10 @@ Each item below is built one way today. Changing it is a small code change once 
 
 ## Not automated — finance to decide whether it should be
 
-- **Huawei "Accrued Salaries and Wages (Accrued in previous month)"** (DR and CR lines in finance's sheet): the file doesn't show which amounts were accrued the month before.
+- **Huawei "Accrued Salaries and Wages (Accrued in previous month)"** and **"Accrued liabilities - Huawei EOC (Accrued in previous month)"** (DR and CR lines in finance's final sheet): neither the file nor the feed shows which amounts were accrued the month before, so these stay manual.
 - **THR (Already paid)** (column AG): no account in finance's entries. A row with a value here is refused and blocks the accrual until the account is decided. It is zero in September.
 - **Negative "Resigned Annualized PPh21"** for two people who resigned without notice (−Rp 30.2M and −Rp 1.2M): this is not part of their pay, so it is not booked. Zoho has "Other Payables - FY 2025- Resigned Employees (PPh 21 annualisation)" if finance wants it booked.
-- **Intercompany entries** with HSPL (amounts received from HSPL, paying HSPL invoices): see item 3.
+- **Intercompany entries** with HSPL (final sheet, "Intercompany Accounting entries"): HSPL consultants' salaries paid by PTHIT (DR Amount Due from Related Party_HSPL / CR Bank), amounts received from HSPL (DR Bank_Mandiri_USD + Bank Charges / CR Amount Due to Related Company - HSPL), and HSPL invoices settled (DR Amount Due to Related Company - HSPL / CR Accounts Receivable). These follow bank receipts and invoices, not the pay run, so they stay manual.
 
 ## To fix in the September pay file (shown as Step 2 flags)
 
@@ -40,13 +40,15 @@ Each item below is built one way today. Changing it is a small code change once 
 - **Bank Mandiri account not 13 digits:** 29 payees (see B4). They're on the manual list, not in the upload file.
 - **Account number with a letter in it:** one Huawei payee, e.g. `…5376S` (`BANK_DETAILS_CHECK`). The person is still on the payment list, with a warning.
 - **No bank details:** one Multiplier payee, whose Bank Transfer cell holds only the name (`MISSING_BANK_ACCOUNT`). They are left off the payment list and the payment journal until fixed.
-- **Negative net:** three Huawei people, see item 2 (`NET_CARRIED_FORWARD`). One of them also has a negative Gross Income (`NEGATIVE_VALUE`).
+- **Negative net:** three Huawei people, booked to Other Receivable (see item 2, `NET_CARRIED_FORWARD`). One of them also has a negative Gross Income (`NEGATIVE_VALUE`).
 
 ## To do (development)
 
 - [ ] **First live run:** post one PTHIT case and check the journals in Zoho, especially the **USD payment journal** (currency_id + exchange_rate). It hasn't been accepted by live Zoho yet.
 - [x] **Bank Mandiri bulk upload file** (25 Nov): built from finance's "PTHIT Bulk Template.xlsx" (Mandiri MCM bulk transfer), stored with its sample payees removed at `app/services/assets/mandiri_mcm_bulk_template.xlsx`. IDR payees only, debited from 1240007373641 (Bank_Mandiri_IDR). Mandiri holders go In-House; other banks go Online with their bank code. Anyone else goes on the Manual Payments sheet with the reason. Sep 2026 dry run: 352 records / Rp 10.71B; 35 manual.
-- [ ] Apply finance's answers to items 1–9.
+- [x] Apply finance's final sheet (8 Dec): negative net → Other Receivable / Consultant Salaries; revenue accrual for Huawei / Applications / Wipro / Ericsson; "Subex-BSS" and "Sky Systems" client names recognised.
+- [ ] Items still open: 1 (Non-Taxable Deduction → KITAS(DP) Advance), 4 (marking Huawei ICs), 6 (Non-Taxable Addition), 7 (payment journals).
+- [ ] Pin the IDs of Other Receivable, Consultant Salaries, Accrued Sales | SOFP and the Revenue - <client> accounts in `id_accounting.py` after the first live run. They are looked up by name until then.
 - [ ] PTHIT **internal payroll** (PAYROLL cases) is not built; only CSI is.
 - [ ] Statutory **filing files** for the agency portals (DJP e-Bupot for PPh 21, BPJS SIPP / EDABU): today the schedules are only contribution lists.
 - [ ] If APEX/HexaFlow ever pushes PTHIT runs by API instead of Excel upload, the ingest needs PTHIT's fields (PPh 21 and BPJS split). Today such a run would be refused at accrual, not mis-booked.

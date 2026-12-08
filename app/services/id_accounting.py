@@ -1,5 +1,5 @@
-"""PTHIT (PT Hexamatics Info Tech, Indonesia) journals, per "APEX Required
-Accounting Entries_PTHIT.xlsx" (finance, 2026-11).
+"""PTHIT (PT Hexamatics Info Tech, Indonesia) journals, per finance's FINAL
+"APEX Required Accounting Entries_PTHIT_2.xlsx" (2026-12).
 
 Cost accrual: ONE journal per client ("client wise"), except Huawei's
 independent contractors, who get one journal each on Salary CTC - Huawei IC.
@@ -13,28 +13,39 @@ Each person contributes, in IDR:
     CR Employer Contribution- BPJS TK BPJS JHT+JKK+JKM + JP 2%
     CR Employer Contribution- BPJS    BPJS Kesehatan 4%
     CR Consultant Salary Advance      Advance Deduction
-    CR KITAS(DP) Advance              Non-Taxable Deduction   (see NOTE)
+    CR KITAS(DP) Advance              Non-Taxable Deduction
     CR Accrued Salaries and Wages     Net Transfer
-    DR Consultant Salary Advance      a negative net the file leaves at 0
-                                      ("deducted from next month's salary"):
-                                      the person owes it, and next month's
-                                      Advance Deduction clears it
 
-and the client's lines are netted per account, so a person with a negative
-Gross Income (a recovery) just lowers the client's Salary CTC debit.
+A negative Net Transfer (deductions larger than pay; the file shows it, or
+leaves it at 0) is "refundable from resources". Finance's sheet books it as
+
+    DR Other Receivable               the negative net
+    CR Consultant Salaries            the negative net
+
+on top of the lines above. For the journal to balance with both lines, the
+Salary CTC debit carries the negative net as well, so the P&L cost is
+unchanged (Salary CTC + R − Consultant Salaries R = the row's cost).
+
+The client's lines are netted per account, so a person with a negative Gross
+Income (a recovery) just lowers the client's Salary CTC debit.
 "THR (Already paid)" has no account in finance's entries — a row with one is
 refused rather than guessed.
 
-NOTE (confirm with finance): finance's sheet lists two deduction credits,
-Consultant Salary Advance and KITAS(DP) Advance; the file has two deduction
-columns, Advance Deduction and Non-Taxable Deduction. They are paired in that
-order. Not automated: the Huawei "Accrued Salaries and Wages (Accrued in
-previous month)" lines — the file doesn't say which amounts were accrued the
-month before.
+Not automated (no figures for them in the pay file or the feed): Huawei's
+"Accrued Salaries and Wages (Accrued in previous month)" and "Accrued
+liabilities - Huawei EOC (Accrued in previous month)" lines, and the HSPL
+intercompany entries (cash received from HSPL, HSPL invoices settled).
 
-Revenue: finance accrues Huawei / Applications / Wipro / Ericsson (DR Accrued
-Sales | SOFP, CR Revenue - <client>), but the PTHIT file carries no billing
-figures, so there is nothing to accrue from it.
+Revenue: invoice-raised clients (xFusion, Subex-BSS, QualityKiosk,
+Multiplier, HSPL) get no accrual — the invoice is raised before month end.
+Huawei, Applications (Amdocs), Wipro and Ericsson are accrued client-wise:
+
+    DR Accrued Sales | SOFP           client's billing
+    CR Revenue - <client>             (under Employer of Record Services (EOR))
+
+from the consultants' billing (HexaFlow feed "total_billing"). The uploaded
+pay file has no billing, so a pay-file case accrues no revenue. A client on
+neither list is not accrued and is named in the result for finance.
 
 Payment: per client and pay currency — DR Accrued Salaries and Wages,
 CR Bank_Mandiri_IDR (IDR payees) or Bank_Mandiri_USD (USD payees, in USD at
@@ -60,6 +71,10 @@ ID_ACCOUNT_IDS: dict = {
     "accrued_salaries": "3002805000002222001",  # Accrued Salaries and Wages
     "bank_idr":         "3002805000000196003",  # ACC-1000A Bank_Mandiri_IDR
     "bank_usd":         "3002805000000196009",  # ACC-1000B Bank_Mandiri_USD (USD)
+    # Not pinned yet: looked up by name (ID_ACCOUNT_NAMES) in the live chart.
+    "other_receivable":    "",                  # Other Receivable (negative net)
+    "consultant_salaries": "",                  # Consultant Salaries (parent of Salary CTC - *)
+    "accrued_sales":       "",                  # Accrued Sales | SOFP
 }
 
 ID_ACCOUNT_NAMES: dict = {
@@ -69,6 +84,15 @@ ID_ACCOUNT_NAMES: dict = {
     "salary_advance": "Consultant Salary Advance", "kitas_advance": "KITAS(DP) Advance",
     "accrued_salaries": "Accrued Salaries and Wages",
     "bank_idr": "Bank_Mandiri_IDR", "bank_usd": "Bank_Mandiri_USD",
+    "other_receivable": "Other Receivable", "consultant_salaries": "Consultant Salaries",
+    "accrued_sales": "Accrued Sales | SOFP",
+}
+
+# Other names a by-name account may carry in Zoho (singular/plural etc.).
+ID_ACCOUNT_ALIASES: dict = {
+    "other_receivable": ("Other Receivable", "Other Receivables"),
+    "consultant_salaries": ("Consultant Salaries",),
+    "accrued_sales": ("Accrued Sales | SOFP", "Accrued Sales"),
 }
 
 # Project (as written in the file) → its "Salary CTC - <x>" expense account
@@ -90,6 +114,18 @@ ID_CLIENT_EXPENSE: dict = {
     "hspl":         ("Salary CTC - HSPL",         "3002805000009029038"),
 }
 
+# Revenue (finance's PTHIT entries, item 1). Client key → names its
+# "Revenue - <x>" account may carry. Clients invoiced before month end get no
+# accrual; any other client is reported, not guessed.
+ID_REVENUE_ACCRUAL_CLIENTS: dict = {
+    "huawei":       ("Revenue - Huawei",),
+    "applications": ("Revenue - Applications", "Revenue - Amdocs"),
+    "amdocs":       ("Revenue - Applications", "Revenue - Amdocs"),
+    "wipro":        ("Revenue - Wipro",),
+    "ericsson":     ("Revenue - Ericsson",),
+}
+ID_INVOICED_CLIENTS = frozenset({"xfusion", "subex", "qualitykiosk", "multiplier", "hspl"})
+
 # Statutory schedule → (employee-side key, employer-side key)
 ID_REMITTANCE: dict = {
     "PPH21":    ("pph21", None),
@@ -109,7 +145,15 @@ def _norm(name: str) -> str:
 
 def client_key(client: str) -> str:
     k = _norm(client)
-    return {"quality kiosk": "qualitykiosk", "linknet": "link net", "x fusion": "xfusion"}.get(k, k)
+    return {"quality kiosk": "qualitykiosk", "linknet": "link net", "x fusion": "xfusion",
+            "subex bss": "subex", "sky system": "sky systems", "skysystems": "sky systems"}.get(k, k)
+
+
+def revenue_key(client: str) -> str:
+    """Revenue groups by client: Huawei ICs bill under Huawei; Amdocs is
+    finance's "Applications"."""
+    k = client_key(client)
+    return "applications" if k == "amdocs" else k
 
 
 def expense_key(emp: dict) -> str:
@@ -121,10 +165,12 @@ def expense_key(emp: dict) -> str:
 
 
 def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
-    """{key: account_id} for fixed keys and 'expense:<client>' keys. A client
-    not in ID_CLIENT_EXPENSE is looked up as 'Salary CTC - <Client>' in the
-    live chart (accounts = zoho.fetch_accounts rows). Every key with no unique
-    match is a problem, so nothing is posted on a guess."""
+    """{key: account_id} for fixed keys, 'expense:<client>' and
+    'revenue:<client>' keys. Unpinned keys are looked up by name in the live
+    chart (accounts = zoho.fetch_accounts rows): a client not in
+    ID_CLIENT_EXPENSE as 'Salary CTC - <Client>', revenue as 'Revenue -
+    <Client>'. Every key with no unique match is a problem, so nothing is
+    posted on a guess."""
     ids, problems = {}, []
     for key in sorted(set(keys)):
         if key.startswith("expense:"):
@@ -132,23 +178,28 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
             if ck in ID_CLIENT_EXPENSE:
                 ids[key] = ID_CLIENT_EXPENSE[ck][1]
                 continue
-            want = f"Salary CTC - {ck}"
+            wants = (f"Salary CTC - {ck}",)
+        elif key.startswith("revenue:"):
+            ck = key.split(":", 1)[1]
+            wants = ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))
         elif ID_ACCOUNT_IDS.get(key):
             ids[key] = ID_ACCOUNT_IDS[key]
             continue
         else:
-            want = ID_ACCOUNT_NAMES[key]
-        hits = [a for a in accounts if _norm(a.get("name", "")) == _norm(want)]
+            wants = ID_ACCOUNT_ALIASES.get(key, (ID_ACCOUNT_NAMES[key],))
+        norms = {_norm(w) for w in wants}
+        hits = [a for a in accounts if _norm(a.get("name", "")) in norms]
         if len(hits) == 1:
             ids[key] = hits[0]["id"]
         else:
-            problems.append(f"{'more than one' if hits else 'no'} Zoho account named '{want}'")
+            problems.append(f"{'more than one' if hits else 'no'} Zoho account named "
+                            + " or ".join(f"'{w}'" for w in wants))
     return ids, problems
 
 
 def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     """Signed lines for one person: [(account key, amount, label)], debit > 0,
-    credit < 0. Returns (lines, carried_to_next_month, problem)."""
+    credit < 0. Returns (lines, negative net refundable from the person, problem)."""
     name = emp.get("name") or emp.get("employeeId") or "?"
     g = lambda k: _r2(emp.get(k))
     if g("thrPaid"):
@@ -180,12 +231,16 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
         return [], 0.0, f"{name}: Net Transfer differs from the row's own figures by {diff:,.2f}"
     cost = _r2(cost - diff)            # sub-rupiah rounding between the file's figures
     ek = expense_key(emp)
-    lines = [(ek, cost, "Salary CTC")] + [(k, -a, l) for k, a, l in credits if a]
+    carried = _r2(carried)
+    lines = [(ek, _r2(cost + carried), "Salary CTC")] + [(k, -a, l) for k, a, l in credits if a]
     if carried:
-        lines.append(("salary_advance", _r2(carried), "Negative net, recovered next month"))
+        # Finance: DR Other Receivable / CR Consultant Salaries — the negative
+        # net is refundable from the resource.
+        lines += [("other_receivable", carried, "Negative net, refundable from the resource"),
+                  ("consultant_salaries", -carried, "Negative net, refundable from the resource")]
     if net:
         lines.append(("accrued_salaries", -net, "Net Transfer"))
-    return lines, _r2(carried), None
+    return lines, carried, None
 
 
 def net_lines(signed: list) -> list:
@@ -234,3 +289,29 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
         except ValueError as e:
             problems.append(f"{g['client']}: {e}")
     return journals, problems
+
+
+def id_revenue_journals(people: list) -> tuple[list, dict, float]:
+    """people → ([{"client", "key", "amount", "count"}] for the revenue-accrual
+    clients, {client: billing} for clients on neither list, total billing seen).
+    Billing is the feed's totalBilling (IDR, before VAT); rows without it add
+    nothing. Invoice-raised clients are left out on purpose."""
+    groups: dict = {}
+    other: dict = {}
+    seen = 0.0
+    for emp in people:
+        amount = _r2(emp.get("totalBilling"))
+        if amount <= 0:
+            continue
+        seen = _r2(seen + amount)
+        client = (emp.get("costCentre") or "").strip()
+        rk = revenue_key(client)
+        if rk in ID_INVOICED_CLIENTS:
+            continue
+        if rk not in ID_REVENUE_ACCRUAL_CLIENTS:
+            other[client or "?"] = _r2(other.get(client or "?", 0) + amount)
+            continue
+        g = groups.setdefault(rk, {"client": client, "key": f"revenue:{rk}", "amount": 0.0, "count": 0})
+        g["amount"] = _r2(g["amount"] + amount)
+        g["count"] += 1
+    return [g for _k, g in sorted(groups.items())], other, seen

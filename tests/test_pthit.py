@@ -201,11 +201,17 @@ def test_person_lines_follow_finance_entries(entities):
                    "accrued_salaries": -10_640_000}
 
 
-def test_negative_net_left_at_zero_is_carried_to_salary_advance(entities):
+def test_negative_net_goes_to_other_receivable_and_consultant_salaries(entities):
+    # Finance's final sheet: DR Other Receivable / CR Consultant Salaries for a
+    # negative net "refundable from resources"; Salary CTC carries it too, so
+    # the cost (Salary CTC − Consultant Salaries) is the row's own CTC.
     lines, carried, problem = ida.id_person_lines(_people(entities)["Govind Example"])
     assert problem is None and carried == 340_000
-    assert ("salary_advance", 340_000, "Negative net, recovered next month") in lines
-    assert not any(k == "accrued_salaries" for k, _a, _l in lines)
+    got = {k: a for k, a, _l in lines}
+    assert got["other_receivable"] == 340_000 and got["consultant_salaries"] == -340_000
+    assert got["expense:huawei"] - 340_000 == 200_000 + 890_400 + 480_000
+    assert "salary_advance" not in got and "accrued_salaries" not in got
+    assert round(sum(got.values()), 2) == 0
 
 
 def test_thr_already_paid_and_unbalanced_rows_are_refused():
@@ -227,8 +233,9 @@ def test_one_journal_per_client_and_one_per_huawei_ic(entities):
     huawei = next(j for j in journals if j["client"] == "HUAWEI" and not j["person"])
     assert huawei["count"] == 3 and huawei["carried"] == 340_000
     lines = _by_name(huawei["lines"])
-    # carried 340,000 debit nets against Wang Wei's 4,500,000 advance deduction
-    assert lines["Consultant Salary Advance"] == ("credit", 4_160_000)
+    assert lines["Consultant Salary Advance"] == ("credit", 4_500_000)   # Wang Wei's advance, untouched
+    assert lines["Other Receivable"] == ("debit", 340_000)
+    assert lines["Consultant Salaries"] == ("credit", 340_000)
     ic = next(j for j in journals if j["person"])
     assert _by_name(ic["lines"])["Salary CTC - Huawei IC"] == ("debit", 15_600_000)
     subex = next(j for j in journals if j["client"] == "SUBEX")
@@ -263,9 +270,14 @@ class _DB:
         return type("R", (), {"data": []})()
 
 
+CHART = [{"id": "A-OR", "name": "Other Receivable"}, {"id": "A-CS", "name": "Consultant Salaries"},
+         {"id": "A-AS", "name": "Accrued Sales | SOFP"}, {"id": "A-RH", "name": "Revenue - Huawei"},
+         {"id": "A-RA", "name": "Revenue - Applications"}, {"id": "A-RE", "name": "Revenue - Ericsson"}]
+
+
 def _zoho(monkeypatch, posted):
     async def no_chart(_org):
-        raise AssertionError("every PTHIT account is pinned")
+        return CHART
     async def contacts(_org):
         return {}
     async def create_contact(_org, name, _kind):
@@ -323,6 +335,55 @@ def test_accrual_posts_client_journals_tagged_by_client(monkeypatch, entities):
 def test_no_revenue_accrual_without_billing(entities):
     res = asyncio.run(pc._auto_book_revenue_accrual(_case(entities), None))
     assert res["not_applicable"] and "billing" in res["note"]
+
+
+def _billed(client, billing, **kw):
+    return {"name": f"{client} person", "costCentre": client, "totalBilling": billing, **kw}
+
+
+def test_revenue_journals_follow_finance_client_lists():
+    people = [_billed("HUAWEI", 1_000_000), _billed("HUAWEI", 500_000, isIC=True),
+              _billed("Amdocs", 300_000), _billed("Ericsson", 200_000),
+              _billed("xFusion", 9_000_000), _billed("SUBEX-BSS", 9_000_000), _billed("Multiplier", 9_000_000),
+              _billed("QualityKiosk", 9_000_000), _billed("HSPL", 9_000_000),
+              _billed("Link Net", 700_000), _billed("HUAWEI", 0)]
+    journals, other, seen = ida.id_revenue_journals(people)
+    assert [(j["key"], j["amount"], j["count"]) for j in journals] == [
+        ("revenue:applications", 300_000, 1), ("revenue:ericsson", 200_000, 1), ("revenue:huawei", 1_500_000, 2)]
+    assert other == {"Link Net": 700_000}       # on neither list: reported, not accrued
+    assert seen == 47_700_000
+
+
+def test_revenue_accrual_posts_accrued_sales_against_client_revenue(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000), _billed("Applications", 300_000),
+                                                    _billed("xFusion", 5_000_000), _billed("Link Net", 70)]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert res["success"] and res["posted"] == 2 and res["total"] == 1_300_000, res
+    assert "Link Net" in res["note"]
+    by_rev = {p["line_items"][1]["account_id"]: p for p in posted}
+    assert set(by_rev) == {"A-RH", "A-RA"}
+    h = by_rev["A-RH"]["line_items"]
+    assert h[0]["account_id"] == "A-AS" and h[0]["debit_or_credit"] == "debit"
+    assert h[0]["amount"] == h[1]["amount"] == 1_000_000 and h[1]["debit_or_credit"] == "credit"
+    assert by_rev["A-RH"]["journal_date"] == "2026-09-30"
+
+
+def test_revenue_accrual_skips_clients_already_posted(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000)]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None, {"HUAWEI"}))
+    assert res["success"] and res["posted"] == 0 and posted == []
+
+
+def test_revenue_account_missing_from_chart_blocks_posting(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("Wipro", 1_000_000)]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert not res["success"] and "Revenue - Wipro" in res["error"] and posted == []
 
 
 def _mandiri_records(xlsx_bytes):
