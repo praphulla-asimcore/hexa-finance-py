@@ -250,3 +250,41 @@ def test_bad_prior_accrual_setoff_refuses_the_run():
                      ({"accrual_month": "2026-10", "eoc": "x"}, "not an amount"), ("5", "must be an object")):
         _emp, problems = employee_from_feed(_person(cost_centre="Huawei", prior_accrual_setoff=bad), 0)
         assert any(why in p for p in problems), (bad, problems)
+
+
+# ── Non-Taxable Deduction types (finance's list, Dec 2026) ────────────────────
+def _with_deductions(*items):
+    c = _person()
+    c["pay_components"] = c["pay_components"] + [
+        {"code": "NONTAX_DEDUCTION", "amount": a, **({"type": t} if t is not None else {})} for t, a in items]
+    c["net_salary"] = f"{9_813_110 - sum(float(a) for _t, a in items):.2f}"
+    return c
+
+
+def test_nontax_deduction_types_go_to_their_own_accounts():
+    emp, problems = employee_from_feed(_with_deductions(("Bluebird car", "100000"), ("BPJS_FAMILY", "50000"),
+                                                        ("Garuda travel", "30000"), (None, "20000")), 0)
+    assert problems == []
+    assert emp["nonTaxableDeduction"] == 200_000
+    assert emp["nonTaxableDeductions"] == {"nontax_project": 100_000, "ee_bpjs": 50_000,
+                                           "nontax_travel": 30_000, "kitas_advance": 20_000}
+    lines, _c, problem = ida.id_person_lines(emp)
+    assert problem is None
+    tot = {}
+    for k, a, _l in lines:
+        tot[k] = tot.get(k, 0) + a
+    assert tot["nontax_project"] == -100_000 and tot["nontax_travel"] == -30_000
+    assert tot["kitas_advance"] == -20_000 and tot["ee_bpjs"] == -150_000       # 100k employee BPJS + 50k family
+    assert round(sum(tot.values()), 2) == 0
+
+
+def test_unmapped_nontax_deduction_type_refuses_the_run():
+    _emp, problems = employee_from_feed(_with_deductions(("Laptop damage", "10000")), 0)
+    assert any("'Laptop damage' has no account" in p for p in problems)
+
+
+def test_untyped_nontax_deduction_stays_on_kitas_advance():
+    assert ida.nontax_deduction_key("") == "kitas_advance"
+    assert ida.nontax_deduction_key("KITAS / Hanwha claim") == "kitas_advance"
+    assert ida.nontax_deduction_key("KITAS") == "nontax_immigration"
+    assert ida.nontax_deduction_key("Other") == "nontax_other"

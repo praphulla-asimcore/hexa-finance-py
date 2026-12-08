@@ -114,7 +114,9 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         problems.append(f"{who}: both the merged BPJS_TK figure and its JHT/JP/JKK/JKM parts were sent")
 
     # ── pay_components[] ─────────────────────────────────────────────────────
+    from app.services.id_accounting import nontax_deduction_key
     comp = {f: 0.0 for f in set(_COMPONENT_FIELDS.values())}
+    nontax_split: dict = {}
     components = c.get("pay_components") or []
     if not isinstance(components, list):
         problems.append(f"{who}.pay_components must be a list")
@@ -125,7 +127,16 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         if not field:
             problems.append(f"{who}.pay_components[{pi}]: unknown code {code or '(blank)'!r}")
             continue
-        comp[field] += amt(p.get("amount"), f"pay_components[{pi}].amount")
+        value = amt(p.get("amount"), f"pay_components[{pi}].amount")
+        comp[field] += value
+        if code == "NONTAX_DEDUCTION":
+            dtype = str(p.get("type") or p.get("deduction_type") or "").strip()
+            key = nontax_deduction_key(dtype)
+            if key is None:
+                problems.append(f"{who}.pay_components[{pi}]: Non-Taxable Deduction type {dtype!r} has no "
+                                "account in finance's list — add it (id_accounting.ID_NONTAX_DEDUCTION_TYPES)")
+            else:
+                nontax_split[key] = nontax_split.get(key, 0.0) + value
     # Deductions are sent as positive amounts; a negative one would flip a
     # credit into a debit, so it is refused rather than guessed.
     for code, field in _COMPONENT_FIELDS.items():
@@ -207,6 +218,7 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         "bpjsTkEmployee": bpjs_tk_ee, "bpjsKesEmployee": kes_ee,
         "bpjsTkEmployer": bpjs_tk_er, "bpjsKesEmployer": kes_er,
         "nonTaxableAddition": nontax_add, "nonTaxableDeduction": _r2(comp["nonTaxableDeduction"]),
+        "nonTaxableDeductions": {k: _r2(v) for k, v in nontax_split.items() if _r2(v)} or None,
         "advanceDeduction": _r2(comp["advanceDeduction"]), "thrPaid": _r2(comp["thrPaid"]),
         "netSalary":     net,
         "priorAccrualSetoff": ({"accrualMonth": str(setoff.get("accrual_month") or "").strip(),

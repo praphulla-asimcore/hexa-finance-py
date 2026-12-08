@@ -13,7 +13,9 @@ Each person contributes, in IDR:
     CR Employer Contribution- BPJS TK BPJS JHT+JKK+JKM + JP 2%
     CR Employer Contribution- BPJS    BPJS Kesehatan 4%
     CR Consultant Salary Advance      Advance Deduction
-    CR KITAS(DP) Advance              Non-Taxable Deduction
+    CR KITAS(DP) Advance              Non-Taxable Deduction (by type when the
+                                      HexaFlow feed sends one: see
+                                      ID_NONTAX_DEDUCTION_TYPES)
     CR Accrued Salaries and Wages     Net Transfer
 
 A negative Net Transfer (deductions larger than pay — "adjustable unpaid
@@ -115,7 +117,38 @@ ID_ACCOUNT_NAMES: dict = {
     "huawei_eoc_accrued": "Accrued liabilities - Huawei EOC",
     "huawei_leave_accrued": "Accrued liabilities - Huawei Leave Compensation",
     "accrued_sales": "Accrued Sales | SOFP",
+    "nontax_immigration": "Cost of Immigration",
+    "nontax_project": "Project Expenditure",
+    "nontax_travel": "Travel Expenses- Consultants",
+    "nontax_other": "Consultant Salaries",
 }
+
+# Non-Taxable Deduction type (HexaFlow pay_components[].type on
+# NONTAX_DEDUCTION) → the account it is credited to, per finance's list
+# (Dec 2026). Types are matched case- and punctuation-blind. A deduction with
+# no type (the pay file has none) goes to KITAS(DP) Advance, as in finance's
+# final accrual sheet; a type not listed here refuses the run.
+ID_NONTAX_DEDUCTION_TYPES: dict = {
+    "kitas hanwha claim": "kitas_advance",     # KITAS / Hanwha claim → KITAS(DP) Advance
+    "kitas advance": "kitas_advance",
+    "kitas": "nontax_immigration",             # KITAS as a P&L item → Cost of Immigration
+    "bluebird": "nontax_project",              # Bluebird car → Project Expenditure
+    "bluebird car": "nontax_project",
+    "bpjs family": "ee_bpjs",                  # BPJS for family members → Employee Contribution- BPJS
+    "travel": "nontax_travel",                 # Garuda flights / travel → Travel Expenses- Consultants
+    "garuda": "nontax_travel",
+    "garuda travel": "nontax_travel",
+    "other": "nontax_other",                   # anything else → Consultant Salaries
+}
+
+
+def nontax_deduction_key(dtype: str) -> str | None:
+    """Account key for a Non-Taxable Deduction type; '' (no type) → KITAS(DP)
+    Advance; None for a type finance has not mapped."""
+    k = " ".join(re.sub(r"[^a-z0-9]+", " ", (dtype or "").lower()).split())
+    if not k:
+        return "kitas_advance"
+    return ID_NONTAX_DEDUCTION_TYPES.get(k)
 
 # Other names a by-name account may carry in Zoho (singular/plural etc.).
 ID_ACCOUNT_ALIASES: dict = {
@@ -241,6 +274,16 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
     return ids, problems
 
 
+def _nontax_credits(emp: dict, total: float) -> list:
+    """The Non-Taxable Deduction, split by type when the feed sent types
+    (emp["nonTaxableDeductions"] = {account key: amount}); else all to
+    KITAS(DP) Advance."""
+    split = {k: _r2(v) for k, v in (emp.get("nonTaxableDeductions") or {}).items() if _r2(v)}
+    if not split or abs(_r2(sum(split.values())) - total) > 0.005:
+        return [("kitas_advance", total, "Non-Taxable Deduction")]
+    return [(k, a, f"Non-Taxable Deduction ({ID_ACCOUNT_NAMES.get(k, k)})") for k, a in sorted(split.items())]
+
+
 def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     """Signed lines for one person: [(account key, amount, label)], debit > 0,
     credit < 0. Returns (lines, negative net refundable from the person, problem)."""
@@ -255,7 +298,7 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
                ("er_bpjs_tk", g("bpjsTkEmployer"), "Employer BPJS TK"),
                ("er_bpjs", g("bpjsKesEmployer"), "Employer BPJS Kesehatan"),
                ("salary_advance", g("advanceDeduction"), "Advance Deduction"),
-               ("kitas_advance", g("nonTaxableDeduction"), "Non-Taxable Deduction")]
+               *_nontax_credits(emp, g("nonTaxableDeduction"))]
     if any(a < 0 for _k, a, _l in credits) or g("nonTaxableAddition") < 0:
         return [], 0.0, f"{name}: negative tax, BPJS or deduction in the pay row — check the file"
     cost = _r2(g("grossSalary") + g("nonTaxableAddition") + g("bpjsTkEmployer") + g("bpjsKesEmployer"))
