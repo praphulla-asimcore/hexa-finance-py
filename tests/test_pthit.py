@@ -615,3 +615,13 @@ def test_set_off_posts_to_the_huawei_liability_accounts(monkeypatch):
     by_acct = {l["account_id"]: (l["debit_or_credit"], l["amount"]) for l in posted[0]["line_items"]}
     assert by_acct["A-HE"] == ("debit", 30_000_000) and by_acct["A-HL"] == ("debit", 5_000_000)
     assert by_acct[ida.ID_CLIENT_EXPENSE["huawei"][1]] == ("debit", 10_000_000)
+
+
+def test_preferred_account_name_wins_over_its_alternative():
+    chart = [{"id": "P", "name": "Other Receivables"}, {"id": "S", "name": "Other Receivable"}]
+    ids, problems = ida.resolve_id_accounts(chart, ["other_receivable"])
+    assert ids == {"other_receivable": "P"} and problems == []
+    ids, problems = ida.resolve_id_accounts(chart[1:], ["other_receivable"])
+    assert ids == {"other_receivable": "S"} and problems == []
+    ids, problems = ida.resolve_id_accounts(chart[:1] * 2, ["other_receivable"])
+    assert problems and "more than one" in problems[0]

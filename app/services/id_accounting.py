@@ -222,8 +222,13 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
             continue
         else:
             wants = ID_ACCOUNT_ALIASES.get(key, (ID_ACCOUNT_NAMES[key],))
-        norms = {_norm(w) for w in wants}
-        hits = [a for a in accounts if _norm(a.get("name", "")) in norms]
+        # Names are tried in order: the first that matches decides, so an
+        # alternative spelling is used only when the preferred one is absent.
+        hits = []
+        for w in wants:
+            hits = [a for a in accounts if _norm(a.get("name", "")) == _norm(w)]
+            if hits:
+                break
         if len(hits) == 1:
             ids[key] = hits[0]["id"]
         else:
