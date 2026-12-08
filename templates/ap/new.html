@@ -1,150 +1,340 @@
-<div class="pf-screen fade-in">
-  <div class="pf-list-header">
+<style>
+  .apf{--apf-gap:18px}
+  .apf-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px}
+  .apf-layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:22px;align-items:start}
+  @media (max-width:1180px){.apf-layout{grid-template-columns:1fr}.apf-side{position:static!important}}
+  .apf-sec{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);padding:22px 24px;margin-bottom:var(--apf-gap)}
+  .apf-sec-h{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+  .apf-num{width:28px;height:28px;border-radius:50%;background:var(--grad);color:#fff;font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+  .apf-sec-h h3{font-size:16px;font-weight:700;margin:0}
+  .apf-sec-h p{font-size:12px;color:var(--text-muted);margin:2px 0 0}
+  .apf-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
+  .apf-field label{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
+  .apf-field .hint{font-size:11.5px;color:var(--text-muted);margin-top:5px}
+  .apf input[type=text],.apf input:not([type]),.apf input[type=date],.apf input[type=search],.apf select,.apf textarea{
+    width:100%;padding:10px 12px;border:1.5px solid var(--border-strong);border-radius:10px;background:#fff;font:inherit;font-size:14px;color:var(--text-primary);transition:border-color .15s,box-shadow .15s}
+  .apf input:focus,.apf select:focus,.apf textarea:focus{outline:none;border-color:var(--purple);box-shadow:0 0 0 3px rgba(156,39,176,.12)}
+  .apf input:disabled,.apf select:disabled{background:var(--surface-2);color:var(--text-muted);cursor:not-allowed}
+  .apf .num{text-align:right;font-variant-numeric:tabular-nums}
+  /* kind tiles */
+  .apf-kinds{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .apf-kind{position:relative;border:1.5px solid var(--border-strong);border-radius:14px;padding:14px 16px 14px 46px;cursor:pointer;transition:all .15s;background:#fff}
+  .apf-kind input{position:absolute;opacity:0}
+  .apf-kind::before{content:"";position:absolute;left:16px;top:17px;width:16px;height:16px;border-radius:50%;border:2px solid var(--border-strong);background:#fff}
+  .apf-kind b{display:block;font-size:14px}
+  .apf-kind span{font-size:12px;color:var(--text-muted)}
+  .apf-kind:has(input:checked){border-color:var(--purple);background:var(--surface-2);box-shadow:0 0 0 3px rgba(156,39,176,.10)}
+  .apf-kind:has(input:checked)::before{border-color:var(--purple);background:radial-gradient(circle,var(--purple) 0 4px,#fff 5px)}
+  /* drop zone */
+  .apf-drop{border:2px dashed var(--border-strong);border-radius:14px;padding:26px;text-align:center;cursor:pointer;transition:all .15s;background:linear-gradient(180deg,#fff,var(--surface-2))}
+  .apf-drop:hover,.apf-drop.drag{border-color:var(--purple);background:var(--info-bg)}
+  .apf-drop svg{color:var(--purple);margin-bottom:6px}
+  .apf-drop b{display:block;font-size:14px}
+  .apf-drop span{font-size:12px;color:var(--text-muted)}
+  .apf-file{display:none;align-items:center;gap:12px;border:1.5px solid var(--border-strong);border-radius:12px;padding:10px 14px;background:#fff}
+  .apf-file .ico{width:36px;height:36px;border-radius:9px;background:var(--info-bg);color:var(--purple);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800}
+  .apf-file .meta{flex:1;min-width:0}
+  .apf-file .meta b{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .apf-file .meta span{font-size:12px;color:var(--text-muted)}
+  .apf-ai{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .apf-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px;border-radius:99px;background:var(--surface-2);color:var(--text-secondary)}
+  .apf-pill.ok{background:var(--success-bg);color:#047857}.apf-pill.warn{background:var(--warning-bg);color:#B45309}.apf-pill.err{background:var(--danger-bg);color:#B91C1C}
+  /* segmented radio pills */
+  .apf-seg{display:inline-flex;border:1.5px solid var(--border-strong);border-radius:10px;overflow:hidden;background:#fff}
+  .apf-seg label{margin:0;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;border-right:1px solid var(--border);color:var(--text-secondary)}
+  .apf-seg label:last-child{border-right:0}
+  .apf-seg input{display:none}
+  .apf-seg label:has(input:checked){background:var(--purple);color:#fff}
+  .apf-chips{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .apf-chip{font-size:11px;padding:3px 9px;border-radius:99px;border:1px solid var(--border-strong);background:#fff;cursor:pointer;color:var(--text-secondary)}
+  .apf-chip:hover{border-color:var(--purple);color:var(--purple)}
+  .apf-ccy{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;background:var(--info-bg);color:var(--purple);margin-left:6px}
+  /* lines */
+  .apf-lines{width:100%;border-collapse:separate;border-spacing:0 8px}
+  .apf-lines th{font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;text-align:left;padding:0 6px}
+  .apf-lines td{padding:0 6px;vertical-align:top}
+  .apf-lines td:first-child{padding-left:0}
+  .apf-del{border:0;background:none;color:var(--text-muted);cursor:pointer;padding:9px;border-radius:8px;font-size:18px;line-height:1}
+  .apf-del:hover{background:var(--danger-bg);color:var(--danger)}
+  .apf-add{border:1.5px dashed var(--border-strong);background:#fff;border-radius:10px;padding:9px 14px;font:inherit;font-size:13px;font-weight:600;color:var(--purple);cursor:pointer;width:100%}
+  .apf-add:hover{background:var(--surface-2)}
+  .apf-count{float:right;font-size:11.5px;color:var(--text-muted)}
+  .apf-count.ok{color:#047857}
+  /* side */
+  .apf-side{position:sticky;top:16px}
+  .apf-preview{height:360px;border-radius:12px;overflow:hidden;background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:13px}
+  .apf-preview iframe,.apf-preview img{width:100%;height:100%;border:0;object-fit:contain;background:#fff}
+  .apf-sum{width:100%;font-size:13.5px}
+  .apf-sum td{padding:5px 0}.apf-sum td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+  .apf-sum .muted td{color:var(--text-muted)}
+  .apf-due{border-top:1px solid var(--border);margin-top:8px;padding-top:12px;display:flex;justify-content:space-between;align-items:baseline}
+  .apf-due span{font-size:12px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
+  .apf-due b{font-size:24px;font-weight:800;font-variant-numeric:tabular-nums}
+  .apf-check{list-style:none;padding:0;margin:0;font-size:13px}
+  .apf-check li{display:flex;gap:8px;align-items:center;padding:4px 0;color:var(--text-muted)}
+  .apf-check li::before{content:"";width:16px;height:16px;border-radius:50%;border:2px solid var(--border-strong);flex-shrink:0}
+  .apf-check li.done{color:var(--text-primary)}
+  .apf-check li.done::before{border-color:var(--success);background:var(--success) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E") center/12px no-repeat}
+  .apf-submit{width:100%;padding:14px;font-size:15px;margin-top:14px}
+  .apf-err{display:none;border:1px solid var(--danger-border);background:var(--danger-bg);padding:12px 16px;border-radius:12px;margin-bottom:var(--apf-gap);font-size:13px;color:#991B1B}
+  .apf-loading{color:var(--text-muted);font-size:13px;padding:8px 0}
+</style>
+
+<div class="pf-screen fade-in apf">
+  <div class="apf-head">
     <div>
       <h1 class="screen-title">New vendor bill</h1>
-      <p class="screen-subtitle">After approval APEX creates this as an Open Bill in the entity's Zoho Books</p>
+      <p class="screen-subtitle">Fill in the sections, check the summary on the right, then submit. After approval APEX creates the Open Bill in the entity's Zoho Books.</p>
     </div>
     <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
   </div>
 
-  <form id="ap-form" class="card" onsubmit="return apSubmit(event)">
-    <div id="ap-errors" style="display:none;border:1px solid #fca5a5;background:#fef2f2;padding:10px 14px;border-radius:8px;margin-bottom:14px"></div>
+  <form id="ap-form" onsubmit="return apSubmit(event)" novalidate>
+    <div id="ap-errors" class="apf-err"></div>
+    <div class="apf-layout">
+      <div>
+        <!-- 1. Kind -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">1</div><div><h3>What are you raising?</h3><p>A bill for an invoice you have, or money paid before the invoice.</p></div></div>
+          <div class="apf-kinds">
+            <label class="apf-kind"><input type="radio" name="kind" value="bill" checked onchange="apKind()"><b>Vendor invoice</b><span>Becomes an Open Bill in Zoho on approval</span></label>
+            <label class="apf-kind"><input type="radio" name="kind" value="advance" onchange="apKind()"><b>Advance payment</b><span>Paid against a quotation or PO, before the invoice</span></label>
+          </div>
+        </section>
 
-    <div style="display:flex;gap:18px;margin-bottom:14px;font-size:14px">
-      <label><input type="radio" name="kind" value="bill" checked onchange="apKind()"> Vendor invoice (bill)</label>
-      <label><input type="radio" name="kind" value="advance" onchange="apKind()"> Advance payment (before the invoice)</label>
+        <!-- 2. Document -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">2</div><div><h3 id="ap-doc-title">Vendor invoice</h3><p id="ap-doc-label">PDF, JPG or PNG, up to 10 MB</p></div></div>
+          <input type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" hidden>
+          <div class="apf-drop" id="ap-drop" onclick="document.getElementById('ap-doc').click()">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <b>Drop the file here, or click to choose</b>
+            <span>PDF, JPG or PNG · up to 10 MB</span>
+          </div>
+          <div class="apf-file" id="ap-file">
+            <div class="ico" id="ap-file-ico">PDF</div>
+            <div class="meta"><b id="ap-file-name"></b><span id="ap-file-size"></span></div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('ap-doc').click()">Replace</button>
+            <button type="button" class="apf-del" title="Remove" onclick="apClearFile()">×</button>
+          </div>
+          <div class="apf-ai" id="ap-ai">
+            <button type="button" class="btn btn-primary btn-sm" id="ap-read" onclick="apRead()">✨ Read invoice and fill in</button>
+            <span id="ap-read-msg" class="apf-pill">Choose the entity and attach the invoice, then let APEX fill in the form</span>
+          </div>
+          {% if prefill %}<p style="font-size:12.5px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }}: leave this empty to reuse its file ({{ prefill.document_name }}).</p>{% endif %}
+        </section>
+
+        <!-- 3. Vendor & invoice -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">3</div><div><h3>Vendor and invoice details</h3><p>Vendors and accounts come live from the entity's Zoho Books.</p></div></div>
+          <div class="apf-grid">
+            <div class="apf-field"><label>Entity</label>
+              <select name="entity" id="ap-entity" onchange="apLoadEntity()" required>
+                <option value="">Choose an entity…</option>
+                {% for code, o in orgs.items() %}<option value="{{ code }}">{{ o.name }} ({{ code }})</option>{% endfor %}
+              </select></div>
+            <div class="apf-field"><label>Vendor <span id="ap-vendor-ccy"></span></label>
+              <input type="search" id="ap-vendor-search" list="ap-vendor-list" placeholder="Choose the entity first" autocomplete="off" disabled oninput="apVendorPicked()" onchange="apVendorPicked()">
+              <datalist id="ap-vendor-list"></datalist>
+              <input type="hidden" name="vendor_id" id="ap-vendor">
+              <div class="hint" id="ap-vendor-hint">Type to search the vendor list</div></div>
+            <div class="apf-field"><label id="ap-inv-label">Vendor invoice number</label>
+              <input type="text" name="invoice_number" placeholder="e.g. INV-2026-0142" required></div>
+            <div class="apf-field ap-bill-only"><label>Invoice date</label>
+              <input type="date" name="invoice_date" id="ap-inv-date" required></div>
+            <div class="apf-field"><label id="ap-due-label">Due date</label>
+              <input type="date" name="due_date" id="ap-due" required>
+              <div class="apf-chips ap-bill-only">{% for d in [7, 14, 30, 45, 60] %}<button type="button" class="apf-chip" onclick="apTerms({{ d }})">Net {{ d }}</button>{% endfor %}</div></div>
+            <div class="apf-field ap-adv-only" style="display:none"><label>Advance amount <span class="ap-ccy2 apf-ccy">—</span></label>
+              <input type="text" name="amount" id="ap-adv-amt" class="num" inputmode="decimal" placeholder="0.00" oninput="apTotals()"></div>
+            <div class="apf-field" id="ap-rate-box" style="display:none"><label id="ap-rate-label">Exchange rate</label>
+              <input type="text" name="exchange_rate" id="ap-rate" class="num" inputmode="decimal" placeholder="e.g. 4.4721" oninput="apTotals()">
+              <div class="hint">Converts the bill to the entity's currency for the approval limit</div></div>
+          </div>
+        </section>
+
+        <!-- 4. Lines -->
+        <section class="apf-sec ap-bill-only">
+          <div class="apf-sec-h"><div class="apf-num">4</div><div><h3>Bill lines, tax and reporting</h3><p>One line per expense account. Amounts are before tax, in <b id="ap-ccy">the vendor's currency</b>.</p></div></div>
+          <table class="apf-lines" id="ap-lines">
+            <thead><tr><th style="width:34%">Expense account</th><th>Description</th><th style="width:170px">Tax</th><th style="width:150px;text-align:right">Amount</th><th style="width:36px"></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <button type="button" class="apf-add" onclick="apAddLine()">+ Add line</button>
+          <div class="apf-grid" style="margin-top:18px">
+            <div class="apf-field"><label>Withholding tax</label>
+              <select name="wht_code" id="ap-wht" onchange="apTotals()"><option value="">None</option></select>
+              <div class="hint">Deducted from what the vendor is paid</div></div>
+          </div>
+          <div id="ap-tags" class="apf-grid" style="margin-top:16px"></div>
+          <div id="ap-setup-warn" class="hint" style="display:none;color:#B45309;margin-top:8px"></div>
+        </section>
+
+        <!-- 5. Purpose & compliance -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num" id="ap-num-5">5</div><div><h3>Purpose and compliance</h3><p>What approvers need to decide.</p></div></div>
+          <div class="apf-field" style="margin-bottom:16px"><label>Business purpose <span class="apf-count" id="ap-purpose-count">0 / 30</span></label>
+            <textarea name="business_purpose" id="ap-purpose" rows="3" placeholder="What was bought, for whom and why. For example: Office rent for December 2026, KL office floor 3" required></textarea></div>
+          <div class="apf-grid">
+            <div class="apf-field"><label>Fund type</label>
+              <select name="fund_type" required><option value="">Choose…</option>
+                {% for k, v in fund_types.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
+              </select></div>
+            <div class="apf-field"><label>Vendor contract on file</label>
+              <div class="apf-seg"><label><input type="radio" name="contract_on_file" value="yes">Yes</label><label><input type="radio" name="contract_on_file" value="no">No</label><label><input type="radio" name="contract_on_file" value="na">N/A</label></div></div>
+            <div class="apf-field"><label>Vendor registration form</label>
+              <div class="apf-seg"><label><input type="radio" name="vendor_registration" value="yes">Yes</label><label><input type="radio" name="vendor_registration" value="no">No</label><label><input type="radio" name="vendor_registration" value="not_required">Not required</label></div></div>
+          </div>
+        </section>
+        {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
+      </div>
+
+      <!-- Side: preview, summary, checklist -->
+      <aside class="apf-side">
+        <section class="apf-sec">
+          <div class="apf-sec-h" style="margin-bottom:12px"><div><h3>Document</h3></div></div>
+          <div class="apf-preview" id="ap-preview">{% if prefill %}<iframe src="/api/ap/requests/{{ prefill.id }}/invoice"></iframe>{% else %}No file attached yet{% endif %}</div>
+        </section>
+        <section class="apf-sec">
+          <div class="apf-sec-h" style="margin-bottom:10px"><div><h3>Summary</h3></div></div>
+          <table class="apf-sum">
+            <tr class="ap-bill-only"><td>Subtotal</td><td id="ap-sub">0.00</td></tr>
+            <tr class="ap-bill-only muted"><td>Tax</td><td id="ap-tax">0.00</td></tr>
+            <tr class="ap-bill-only"><td><b>Invoice total</b></td><td><b id="ap-gross">0.00</b></td></tr>
+            <tr class="ap-bill-only muted"><td id="ap-wht-lab">Withholding tax</td><td id="ap-whtamt">0.00</td></tr>
+          </table>
+          <div class="apf-due"><span id="ap-due-lab">Due to vendor</span><b><small id="ap-ccy3" style="font-size:13px;color:var(--text-muted);font-weight:600"></small> <span id="ap-total">0.00</span></b></div>
+          <div id="ap-total-base" style="font-size:12px;color:var(--text-muted);text-align:right;margin-top:4px"></div>
+          <ul class="apf-check" id="ap-check" style="margin-top:16px"></ul>
+          <button class="btn btn-primary apf-submit" id="ap-submit" type="submit">Submit for approval</button>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the entity's reviewer, and to the final approver above the entity's limit.</p>
+        </section>
+      </aside>
     </div>
-
-    <div style="margin-bottom:14px"><label class="label" id="ap-doc-label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input class="input" type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" {% if not prefill %}required{% endif %} style="max-width:420px">
-        <button type="button" class="btn btn-secondary btn-sm" id="ap-read" onclick="apRead()">Read invoice and prefill</button>
-        <span id="ap-read-msg" style="font-size:13px;color:var(--text-muted)"></span>
-      </div></div>
-
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
-      <div><label class="label">Entity</label>
-        <select class="input" name="entity" id="ap-entity" onchange="apLoadEntity()" required>
-          <option value="">Choose…</option>
-          {% for code, o in orgs.items() %}<option value="{{ code }}">{{ code }} — {{ o.name }}</option>{% endfor %}
-        </select></div>
-      <div><label class="label">Vendor (from Zoho)</label>
-        <select class="input" name="vendor_id" id="ap-vendor" onchange="apVendorChanged()" required disabled>
-          <option value="">Choose the entity first</option>
-        </select></div>
-      <div><label class="label" id="ap-inv-label">Vendor invoice number</label><input class="input" name="invoice_number" required></div>
-      <div class="ap-bill-only"><label class="label">Invoice date</label><input class="input" type="date" name="invoice_date" required></div>
-      <div><label class="label" id="ap-due-label">Due date</label><input class="input" type="date" name="due_date" required></div>
-      <div class="ap-adv-only" style="display:none"><label class="label">Advance amount (<span class="ap-ccy2">—</span>)</label>
-        <input class="input" name="amount" id="ap-adv-amt" inputmode="decimal"></div>
-      <div><label class="label">Fund type</label>
-        <select class="input" name="fund_type" required><option value="">Choose…</option>
-          {% for k, v in fund_types.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
-        </select></div>
-      <div><label class="label">Vendor contract on file</label>
-        <select class="input" name="contract_on_file" required><option value="">Choose…</option>
-          <option value="yes">Yes</option><option value="no">No</option><option value="na">N/A</option></select></div>
-      <div><label class="label">Vendor registration form</label>
-        <select class="input" name="vendor_registration" required><option value="">Choose…</option>
-          <option value="yes">Yes</option><option value="no">No</option><option value="not_required">Not required</option></select></div>
-      <div class="ap-bill-only"><label class="label">Withholding tax</label>
-        <select class="input" name="wht_code" id="ap-wht" onchange="apTotals()"><option value="">None</option></select></div>
-      <div id="ap-rate-box" style="display:none"><label class="label" id="ap-rate-label">Exchange rate</label>
-        <input class="input" name="exchange_rate" id="ap-rate" inputmode="decimal" oninput="apTotals()"></div>
-    </div>
-
-    <div style="margin-top:14px"><label class="label">Business purpose (at least 30 characters)</label>
-      <textarea class="input" name="business_purpose" rows="2" required minlength="30"></textarea></div>
-
-    <div class="ap-bill-only">
-    <div id="ap-tags" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:14px"></div>
-    <div id="ap-setup-warn" style="display:none;font-size:12px;color:#b45309;margin-top:6px"></div>
-
-    <h3 style="margin:18px 0 8px">Bill lines</h3>
-    <table class="bene-table" id="ap-lines">
-      <thead><tr><th style="width:32%">Expense account</th><th>Description</th><th style="width:170px">Tax</th><th style="width:150px;text-align:right">Amount before tax (<span id="ap-ccy">—</span>)</th><th style="width:40px"></th></tr></thead>
-      <tbody></tbody>
-      <tfoot><tr><td><button type="button" class="btn btn-secondary btn-sm" onclick="apAddLine()">Add line</button></td>
-        <td colspan="2" style="text-align:right;font-size:13px;line-height:1.7">Subtotal<br>Tax<br><b>Invoice total</b><br><span id="ap-wht-lab">Withholding tax</span><br><b>Due to vendor</b></td>
-        <td style="text-align:right;font-size:13px;line-height:1.7"><span id="ap-sub">0.00</span><br><span id="ap-tax">0.00</span><br><b id="ap-gross">0.00</b><br><span id="ap-whtamt">0.00</span><br><b id="ap-total">0.00</b>
-          <div id="ap-total-base" style="font-size:12px;color:var(--text-muted)"></div></td><td></td></tr></tfoot>
-    </table>
-    </div>
-
-
-    {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">
-    <p style="font-size:13px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }} — leave the file empty to reuse its invoice ({{ prefill.document_name }}).</p>{% endif %}
-    <div style="margin-top:18px"><button class="btn btn-primary" id="ap-submit" type="submit">Submit for approval</button></div>
   </form>
 </div>
+
 <script>
 (function () {
   window.apState = {vendors: [], accounts: [], base: '', taxes: [], tags: [], wht: []};
+  const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  const num = v => parseFloat(String(v || '').replace(/,/g, '')) || 0;
+  const form = $('ap-form');
+  const isAdv = () => form.querySelector('input[name="kind"]:checked').value === 'advance';
+  const vLabel = v => v.name + (v.currency ? ' · ' + v.currency : '');
 
-  window.apLoadEntity = async function () {
-    const entity = document.getElementById('ap-entity').value;
-    const vSel = document.getElementById('ap-vendor');
-    vSel.disabled = true; vSel.innerHTML = '<option value="">Loading from Zoho…</option>';
-    document.querySelector('#ap-lines tbody').innerHTML = '';
-    if (!entity) { vSel.innerHTML = '<option value="">Choose the entity first</option>'; return; }
-    const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
-                                            fetch('/api/ap/setup?entity=' + entity)]);
-    const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {taxes: [], tags: [], wht: [], warnings: ['Taxes and tags unavailable']};
-    if (!vr.ok || !ar.ok) { apErrors([vj.error || aj.error || 'Could not read Zoho']); vSel.innerHTML = ''; return; }
-    apState.vendors = vj.vendors; apState.accounts = aj.accounts; apState.base = aj.baseCurrency;
-    apState.taxes = sj.taxes; apState.tags = sj.tags; apState.wht = sj.wht;
-    document.getElementById('ap-wht').innerHTML = '<option value="">None</option>' +
-      sj.wht.map(w => `<option value="${esc(w.code)}">${esc(w.label)}</option>`).join('');
-    document.getElementById('ap-tags').innerHTML = sj.tags.map(t => `<div><label class="label">${esc(t.tag_name)}</label>
-      <select class="input ap-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
-      `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></div>`).join('');
-    const w = document.getElementById('ap-setup-warn');
-    w.style.display = (sj.warnings || []).length ? '' : 'none'; w.textContent = (sj.warnings || []).join(' · ');
-    vSel.innerHTML = '<option value="">Choose…</option>' + apState.vendors.map(v =>
-      `<option value="${esc(v.id)}">${esc(v.name)}${v.currency ? ' (' + esc(v.currency) + ')' : ''}</option>`).join('');
-    vSel.disabled = false;
-    apVendorChanged(); apAddLine();
-  };
+  function readMsg(text, cls) { const m = $('ap-read-msg'); m.textContent = text; m.className = 'apf-pill' + (cls ? ' ' + cls : ''); }
 
+  // ── Document: drop zone, chip, preview ──
+  const drop = $('ap-drop'), fileIn = $('ap-doc');
+  ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', ev => { if (ev.dataTransfer.files.length) { fileIn.files = ev.dataTransfer.files; apFile(); } });
+  fileIn.addEventListener('change', apFile);
+  let previewUrl = null;
+  function apFile() {
+    const f = fileIn.files[0];
+    if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+    if (!f) { drop.style.display = ''; $('ap-file').style.display = 'none'; $('ap-preview').innerHTML = 'No file attached yet'; apCheck(); return; }
+    drop.style.display = 'none'; $('ap-file').style.display = 'flex';
+    $('ap-file-name').textContent = f.name;
+    const big = f.size > 10 * 1024 * 1024;
+    $('ap-file-size').textContent = (f.size / 1024 / 1024).toFixed(2) + ' MB' + (big ? ' — too large, max 10 MB' : '');
+    $('ap-file-size').style.color = big ? 'var(--danger)' : '';
+    $('ap-file-ico').textContent = (f.name.split('.').pop() || '').toUpperCase().slice(0, 4);
+    previewUrl = URL.createObjectURL(f);
+    $('ap-preview').innerHTML = f.type.startsWith('image/') ? `<img src="${previewUrl}" alt="">` : `<iframe src="${previewUrl}"></iframe>`;
+    if (!isAdv()) readMsg($('ap-entity').value ? 'Ready: press Read invoice to fill in the form' : 'Choose the entity, then press Read invoice');
+    apCheck();
+  }
+  window.apClearFile = function () { fileIn.value = ''; apFile(); };
+
+  // ── Kind ──
   window.apKind = function () {
-    const adv = document.querySelector('input[name="kind"]:checked').value === 'advance';
+    const adv = isAdv();
     document.querySelectorAll('.ap-bill-only').forEach(e => e.style.display = adv ? 'none' : '');
     document.querySelectorAll('.ap-adv-only').forEach(e => e.style.display = adv ? '' : 'none');
-    document.getElementById('ap-read').style.display = adv ? 'none' : '';
-    const form = document.getElementById('ap-form');
-    form.invoice_date.required = !adv; document.getElementById('ap-adv-amt').required = adv;
-    document.getElementById('ap-inv-label').textContent = adv ? 'Quotation / PO number' : 'Vendor invoice number';
-    document.getElementById('ap-due-label').textContent = adv ? 'Needed by' : 'Due date';
-    document.getElementById('ap-doc-label').textContent = adv ? 'Quotation, PO or proforma invoice (PDF, JPG or PNG, up to 10 MB)'
-                                                              : 'Vendor invoice (PDF, JPG or PNG, up to 10 MB)';
-  };
-
-  window.apVendorChanged = function () {
-    const v = apState.vendors.find(x => x.id === document.getElementById('ap-vendor').value);
-    const ccy = (v && v.currency) || apState.base;
-    document.getElementById('ap-ccy').textContent = ccy || '—';
-    document.querySelectorAll('.ap-ccy2').forEach(e => e.textContent = ccy || '—');
-    const foreign = v && ccy !== apState.base;
-    document.getElementById('ap-rate-box').style.display = foreign ? '' : 'none';
-    document.getElementById('ap-rate-label').textContent = `Exchange rate (1 ${ccy} = ? ${apState.base})`;
-    if (!foreign) document.getElementById('ap-rate').value = '';
+    $('ap-ai').style.display = adv ? 'none' : '';
+    $('ap-inv-label').textContent = adv ? 'Quotation / PO number' : 'Vendor invoice number';
+    $('ap-due-label').textContent = adv ? 'Needed by' : 'Due date';
+    $('ap-doc-title').textContent = adv ? 'Quotation, PO or proforma invoice' : 'Vendor invoice';
+    $('ap-due-lab').textContent = adv ? 'Advance to pay' : 'Due to vendor';
+    $('ap-num-5').textContent = adv ? '4' : '5';
     apTotals();
   };
 
+  // ── Entity → vendors, accounts, taxes, tags ──
+  window.apLoadEntity = async function () {
+    const entity = $('ap-entity').value, vs = $('ap-vendor-search');
+    vs.disabled = true; vs.value = ''; $('ap-vendor').value = ''; $('ap-vendor-list').innerHTML = '';
+    document.querySelector('#ap-lines tbody').innerHTML = '';
+    if (!entity) { vs.placeholder = 'Choose the entity first'; apVendorChanged(); return; }
+    vs.placeholder = 'Loading vendors from Zoho…'; $('ap-vendor-hint').textContent = 'Loading…';
+    const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
+                                            fetch('/api/ap/setup?entity=' + entity)]);
+    const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {taxes: [], tags: [], wht: [], warnings: ['Taxes and tags unavailable']};
+    if (!vr.ok || !ar.ok) { apErrors([vj.error || aj.error || 'Could not read Zoho']); vs.placeholder = 'Zoho unavailable'; return; }
+    apState.vendors = vj.vendors; apState.accounts = aj.accounts; apState.base = aj.baseCurrency;
+    apState.taxes = sj.taxes; apState.tags = sj.tags; apState.wht = sj.wht;
+    $('ap-vendor-list').innerHTML = apState.vendors.map(v => `<option value="${esc(vLabel(v))}">`).join('');
+    $('ap-wht').innerHTML = '<option value="">None</option>' + sj.wht.map(w => `<option value="${esc(w.code)}">${esc(w.label)}</option>`).join('');
+    $('ap-tags').innerHTML = sj.tags.map(t => `<div class="apf-field"><label>${esc(t.tag_name)}</label>
+      <select class="ap-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
+      `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></div>`).join('');
+    const w = $('ap-setup-warn'); w.style.display = (sj.warnings || []).length ? '' : 'none'; w.textContent = (sj.warnings || []).join(' · ');
+    vs.disabled = false; vs.placeholder = `Search ${apState.vendors.length} vendors…`;
+    $('ap-vendor-hint').textContent = 'Type part of the name, then pick from the list';
+    apVendorChanged(); apAddLine();
+    if (fileIn.files[0] && !isAdv()) readMsg('Ready: press Read invoice to fill in the form');
+  };
+
+  window.apSetVendor = function (id) {
+    const v = apState.vendors.find(x => x.id === id);
+    $('ap-vendor').value = v ? v.id : ''; $('ap-vendor-search').value = v ? vLabel(v) : '';
+    apVendorChanged();
+  };
+  window.apVendorPicked = function () {
+    const v = apState.vendors.find(x => vLabel(x) === $('ap-vendor-search').value);
+    $('ap-vendor').value = v ? v.id : '';
+    apVendorChanged();
+  };
+  window.apVendorChanged = function () {
+    const v = apState.vendors.find(x => x.id === $('ap-vendor').value);
+    const ccy = (v && v.currency) || apState.base;
+    $('ap-ccy').textContent = ccy || "the vendor's currency";
+    $('ap-ccy3').textContent = ccy || '';
+    document.querySelectorAll('.ap-ccy2').forEach(e => e.textContent = ccy || '—');
+    $('ap-vendor-ccy').innerHTML = v && ccy ? `<span class="apf-ccy">${esc(ccy)}</span>` : '';
+    const foreign = v && ccy !== apState.base;
+    $('ap-rate-box').style.display = foreign ? '' : 'none';
+    $('ap-rate-label').textContent = `Exchange rate: 1 ${ccy} = ? ${apState.base}`;
+    if (!foreign) $('ap-rate').value = '';
+    apTotals();
+  };
+
+  window.apTerms = function (days) {
+    const d = $('ap-inv-date').value;
+    if (!d) { $('ap-inv-date').focus(); return; }
+    const x = new Date(d + 'T00:00:00'); x.setDate(x.getDate() + days);
+    $('ap-due').value = x.toISOString().slice(0, 10); apCheck();
+  };
+
+  // ── Read invoice (Claude) ──
   window.apRead = async function () {
-    const msg = document.getElementById('ap-read-msg'), f = document.getElementById('ap-doc').files[0];
-    if (!document.getElementById('ap-entity').value) { msg.textContent = 'Choose the entity first'; return; }
-    if (!f) { msg.textContent = 'Attach the invoice first'; return; }
-    const fd = new FormData(); fd.set('entity', document.getElementById('ap-entity').value); fd.set('document', f);
-    msg.textContent = 'Reading…'; document.getElementById('ap-read').disabled = true;
+    const f = fileIn.files[0];
+    if (!$('ap-entity').value) { readMsg('Choose the entity first', 'warn'); $('ap-entity').focus(); return; }
+    if (!f) { readMsg('Attach the invoice first', 'warn'); return; }
+    const fd = new FormData(); fd.set('entity', $('ap-entity').value); fd.set('document', f);
+    readMsg('Reading the invoice…'); $('ap-read').disabled = true;
     try {
       const r = await fetch('/api/ap/read-invoice', {method: 'POST', body: fd}); const j = await r.json();
-      if (j.enabled === false) { msg.textContent = 'Invoice reading is not switched on'; return; }
-      if (!r.ok) { msg.textContent = j.error || 'Could not read the invoice'; return; }
-      const x = j.fields, form = document.getElementById('ap-form');
-      if (j.vendor) { document.getElementById('ap-vendor').value = j.vendor.id; apVendorChanged(); }
+      if (j.enabled === false) { readMsg('Invoice reading is not switched on yet — fill in by hand', 'warn'); return; }
+      if (!r.ok) { readMsg(j.error || 'Could not read the invoice', 'err'); return; }
+      const x = j.fields;
+      if (j.vendor) apSetVendor(j.vendor.id);
       if (x.invoice_number) form.invoice_number.value = x.invoice_number;
       if (/^\d{4}-\d{2}-\d{2}$/.test(x.invoice_date)) form.invoice_date.value = x.invoice_date;
       if (/^\d{4}-\d{2}-\d{2}$/.test(x.due_date)) form.due_date.value = x.due_date;
@@ -153,71 +343,85 @@
       const use = items.length && Math.abs(sum - x.total_amount) <= x.total_amount * 0.01 ? items
                 : [{description: 'Invoice ' + (x.invoice_number || ''), amount: x.total_amount}];
       document.querySelector('#ap-lines tbody').innerHTML = '';
-      for (const l of use) {
-        apAddLine();
-        const tr = document.querySelector('#ap-lines tbody tr:last-child');
-        tr.querySelector('.ap-desc').value = l.description || ''; tr.querySelector('.ap-amt').value = l.amount || '';
-      }
+      for (const l of use) { const tr = apAddLine(); tr.querySelector('.ap-desc').value = l.description || ''; tr.querySelector('.ap-amt').value = l.amount || ''; }
       apTotals();
-      msg.textContent = (j.vendor ? 'Prefilled' : `Prefilled — vendor "${x.vendor_name}" not matched in Zoho, choose it`) +
-        `. Invoice total ${x.currency} ${Number(x.total_amount).toLocaleString()}. Check every field and choose the accounts.`;
-    } finally { document.getElementById('ap-read').disabled = false; }
+      readMsg((j.vendor ? 'Filled in' : `Filled in — vendor "${x.vendor_name}" not found in Zoho, pick it`) +
+              ` · invoice total ${x.currency} ${fmt(x.total_amount)} · check each field and choose the accounts`, j.vendor ? 'ok' : 'warn');
+    } finally { $('ap-read').disabled = false; }
   };
 
+  // ── Lines ──
   window.apAddLine = function () {
-    const opts = '<option value="">Choose…</option>' + apState.accounts.map(a =>
-      `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
-    const tr = document.createElement('tr');
+    const opts = '<option value="">Choose account…</option>' + apState.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
     const taxOpts = '<option value="">No tax</option>' + apState.taxes.map(t =>
       `<option value="${esc(t.id)}" data-rate="${t.rate}">${esc(t.name)} (${t.rate}%)</option>`).join('');
-    tr.innerHTML = `<td><select class="input ap-acct">${opts}</select></td>
-      <td><input class="input ap-desc"></td>
-      <td><select class="input ap-tax" onchange="apTotals()">${taxOpts}</select></td>
-      <td><input class="input ap-amt" inputmode="decimal" style="text-align:right" oninput="apTotals()"></td>
-      <td><button type="button" class="btn btn-secondary btn-sm" onclick="this.closest('tr').remove();apTotals()">×</button></td>`;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><select class="ap-acct">${opts}</select></td>
+      <td><input type="text" class="ap-desc" placeholder="What this line is for"></td>
+      <td><select class="ap-tax" onchange="apTotals()">${taxOpts}</select></td>
+      <td><input type="text" class="ap-amt num" inputmode="decimal" placeholder="0.00" oninput="apTotals()"></td>
+      <td><button type="button" class="apf-del" title="Remove line" onclick="this.closest('tr').remove();apTotals()">×</button></td>`;
     document.querySelector('#ap-lines tbody').appendChild(tr);
+    return tr;
   };
-
   function lines() {
     return [...document.querySelectorAll('#ap-lines tbody tr')].map(tr => ({
-      account_id: tr.querySelector('.ap-acct').value,
-      description: tr.querySelector('.ap-desc').value,
-      amount: tr.querySelector('.ap-amt').value,
-      tax_id: tr.querySelector('.ap-tax').value,
+      account_id: tr.querySelector('.ap-acct').value, description: tr.querySelector('.ap-desc').value,
+      amount: tr.querySelector('.ap-amt').value, tax_id: tr.querySelector('.ap-tax').value,
       _rate: parseFloat(tr.querySelector('.ap-tax').selectedOptions[0]?.dataset.rate || 0),
     }));
   }
 
-  const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  // ── Totals and checklist ──
   window.apTotals = function () {
-    let sub = 0, tax = 0;
-    for (const l of lines()) { const a = parseFloat(String(l.amount).replace(/,/g, '')) || 0; sub += a; tax += r2(a * l._rate / 100); }
-    const w = apState.wht.find(x => x.code === document.getElementById('ap-wht').value);
-    const wht = w ? r2(sub * w.rate / 100) : 0, gross = r2(sub + tax), total = r2(gross - wht);
-    document.getElementById('ap-sub').textContent = fmt(sub);
-    document.getElementById('ap-tax').textContent = fmt(tax);
-    document.getElementById('ap-gross').textContent = fmt(gross);
-    document.getElementById('ap-whtamt').textContent = wht ? '− ' + fmt(wht) : '0.00';
-    document.getElementById('ap-wht-lab').textContent = w ? w.label : 'Withholding tax';
-    document.getElementById('ap-total').textContent = fmt(total);
-    const rate = parseFloat(document.getElementById('ap-rate').value.replace(/,/g, ''));
-    const boxShown = document.getElementById('ap-rate-box').style.display !== 'none';
-    document.getElementById('ap-total-base').textContent = boxShown && rate > 0 ? `= ${apState.base} ${fmt(total * rate)}` : '';
+    let sub = 0, tax = 0, total;
+    if (isAdv()) { total = num($('ap-adv-amt').value); }
+    else {
+      for (const l of lines()) { const a = num(l.amount); sub += a; tax += r2(a * l._rate / 100); }
+      const w = apState.wht.find(x => x.code === $('ap-wht').value);
+      const wht = w ? r2(sub * w.rate / 100) : 0, gross = r2(sub + tax);
+      total = r2(gross - wht);
+      $('ap-sub').textContent = fmt(sub); $('ap-tax').textContent = fmt(tax); $('ap-gross').textContent = fmt(gross);
+      $('ap-whtamt').textContent = wht ? '− ' + fmt(wht) : '0.00';
+      $('ap-wht-lab').textContent = w ? w.label : 'Withholding tax';
+    }
+    $('ap-total').textContent = fmt(total);
+    const rate = num($('ap-rate').value), shown = $('ap-rate-box').style.display !== 'none';
+    $('ap-total-base').textContent = shown && rate > 0 ? `≈ ${apState.base} ${fmt(total * rate)}` : '';
+    apCheck();
   };
+  window.apCheck = function () {
+    const adv = isAdv(), ls = lines().filter(l => l.account_id || num(l.amount));
+    const purpose = form.business_purpose.value.trim().replace(/\s+/g, ' ').length;
+    const c = $('ap-purpose-count'); c.textContent = `${purpose} / 30`; c.className = 'apf-count' + (purpose >= 30 ? ' ok' : '');
+    const items = [
+      ['Document attached', !!fileIn.files[0] || {{ 'true' if prefill else 'false' }}],
+      ['Entity and vendor', !!$('ap-vendor').value],
+      [adv ? 'Quotation / PO number' : 'Invoice number', !!form.invoice_number.value.trim()],
+      [adv ? 'Needed-by date' : 'Invoice and due dates', adv ? !!form.due_date.value : !!(form.invoice_date.value && form.due_date.value)],
+      adv ? ['Advance amount', num($('ap-adv-amt').value) > 0]
+          : ['Lines with account and amount', ls.length > 0 && ls.every(l => l.account_id && num(l.amount) > 0)],
+      ['Business purpose (30+ characters)', purpose >= 30],
+      ['Fund type and compliance answers', !!(form.fund_type.value && form.contract_on_file.value && form.vendor_registration.value)],
+    ];
+    if ($('ap-rate-box').style.display !== 'none') items.splice(2, 0, ['Exchange rate', num($('ap-rate').value) > 0]);
+    $('ap-check').innerHTML = items.map(([t, ok]) => `<li class="${ok ? 'done' : ''}">${esc(t)}</li>`).join('');
+  };
+  form.addEventListener('input', apCheck); form.addEventListener('change', apCheck);
 
   window.apErrors = function (errs) {
-    const box = document.getElementById('ap-errors');
-    box.style.display = errs.length ? '' : 'none';
+    const box = $('ap-errors');
+    box.style.display = errs.length ? 'block' : 'none';
     box.innerHTML = errs.length ? '<b>Please fix:</b><ul style="margin:6px 0 0 18px">' + errs.map(e => `<li>${esc(e)}</li>`).join('') + '</ul>' : '';
     if (errs.length) box.scrollIntoView({behavior: 'smooth', block: 'center'});
   };
 
   window.apSubmit = async function (ev) {
     ev.preventDefault();
-    const form = document.getElementById('ap-form'), btn = document.getElementById('ap-submit');
-    const fd = new FormData(form);
-    fd.set('lines', JSON.stringify(lines().map(({_rate, ...l}) => l)));
-    fd.set('tags', JSON.stringify([...document.querySelectorAll('.ap-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
+    const btn = $('ap-submit'), fd = new FormData(form);
+    if (!fileIn.files[0]) fd.delete('document');
+    fd.set('lines', JSON.stringify(isAdv() ? [] : lines().map(({_rate, ...l}) => l)));
+    fd.set('tags', JSON.stringify(isAdv() ? [] : [...document.querySelectorAll('.ap-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const r = await fetch('/api/ap/requests', {method: 'POST', body: fd});
@@ -228,25 +432,27 @@
     } finally { btn.disabled = false; btn.textContent = 'Submit for approval'; }
     return false;
   };
+
+  apCheck();
   {% if prefill %}
   (async function () {
     const p = {{ prefill | tojson }};
-    const form = document.getElementById('ap-form');
-    if (p.kind === 'advance') { document.querySelector('input[name="kind"][value="advance"]').checked = true; apKind();
-                                form.amount.value = p.total_amount; }
-    document.getElementById('ap-entity').value = p.entity;
+    if (p.kind === 'advance') { form.querySelector('input[name="kind"][value="advance"]').checked = true; apKind(); form.amount.value = p.total_amount; }
+    $('ap-entity').value = p.entity;
     await apLoadEntity();
-    document.getElementById('ap-vendor').value = p.vendor_id; apVendorChanged();
+    apSetVendor(p.vendor_id);
     for (const k of ['invoice_number','invoice_date','due_date','fund_type','business_purpose','contract_on_file','vendor_registration'])
       if (form[k]) form[k].value = (p[k] || '').toString().slice(0, k.endsWith('date') ? 10 : undefined);
     if (p.exchange_rate) form.exchange_rate.value = p.exchange_rate;
-    if (p.wht_code) document.getElementById('ap-wht').value = p.wht_code;
+    if (p.wht_code) $('ap-wht').value = p.wht_code;
     for (const t of p.tags || []) { const sel = document.querySelector(`.ap-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
-    document.querySelector('#ap-lines tbody').innerHTML = '';
-    for (const l of p.lines) {
-      apAddLine(); const tr = document.querySelector('#ap-lines tbody tr:last-child');
-      tr.querySelector('.ap-acct').value = l.account_id; tr.querySelector('.ap-desc').value = l.description || '';
-      tr.querySelector('.ap-amt').value = l.amount; tr.querySelector('.ap-tax').value = l.tax_id || '';
+    if (p.kind !== 'advance') {
+      document.querySelector('#ap-lines tbody').innerHTML = '';
+      for (const l of p.lines) {
+        const tr = apAddLine();
+        tr.querySelector('.ap-acct').value = l.account_id; tr.querySelector('.ap-desc').value = l.description || '';
+        tr.querySelector('.ap-amt').value = l.amount; tr.querySelector('.ap-tax').value = l.tax_id || '';
+      }
     }
     apTotals();
   })();
