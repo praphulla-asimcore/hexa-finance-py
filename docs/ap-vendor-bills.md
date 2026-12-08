@@ -60,11 +60,66 @@ lines / Cr Accounts Payable) with the invoice file attached.
 * Off unless `ANTHROPIC_API_KEY` is set.
 * **Audit PDF** per bill and per payment batch: approvals, Zoho ids, payment, full trail.
 
+## Tax, withholding tax and reporting tags
+* Each line can carry a Zoho tax (input tax). Invoice total = lines + tax.
+* Withholding tax (`AP_WHT_TYPES` by country) is a negative line on the bill to the
+  WHT payable account, found by name. Due to vendor = invoice total − WHT.
+* Reporting tags from the entity's Zoho go on every bill line.
+* Approval limits use the invoice total in base currency; payments use Zoho's bill total.
+
+## Resubmitting
+A rejected or cancelled request can be raised again once ("Edit and resubmit"): the
+form is prefilled, the old invoice file is reused unless a new one is attached, and
+the two requests are linked.
+
+## Advances
+"Advance payment" on the new-request form: vendor, amount, quotation / PO number,
+needed-by date and the quotation file. Approved like a bill (same limits), but no
+Zoho bill is made; it is paid in a payment batch as a Zoho vendor payment with no bill,
+which Zoho keeps as an unused payment. When the invoice comes, raise the bill and
+apply the advance to it (below).
+
+## Part payments, payment-date rate, credits
+* On Unpaid & payments, "Pay now" takes part of a bill's balance. After the batch
+  is paid the bill returns to the unpaid list for the rest.
+* Confirming a batch paid asks for the rate on the payment date for each foreign
+  currency in it; Zoho books the exchange gain or loss from it.
+* On an Open Bill (finance, not in a batch): **Apply vendor credits or advances** lists
+  the vendor's open credit notes and unused payments in Zoho and applies the amounts
+  entered. Fully settled bills become Paid.
+
+## Recurring bills — `/ap/recurring`
+From an approved bill, "Repeat monthly": day of month, invoice number prefix
+(invoice number becomes `<prefix>-YYYY-MM`), optional end date. From next month the
+daily job raises the bill in the preparer's name with the same vendor, lines, tax,
+tags and invoice file, re-checked against Zoho, and sends it for approval. If Zoho
+refuses (vendor or account gone), the owner is emailed once that month. Stop a
+template from the list.
+
+## Daily job — `/api/jobs/ap-daily` (Vercel Cron, 01:17 UTC)
+* Approval links (bills and payments) still pending after 2 days are emailed again,
+  then every 2 days.
+* Approved payment batches past their payout date: the maker is reminded every 2 days.
+* Recurring bills due today are raised.
+Protected by `CRON_SECRET` like the ARIA sync.
+
+## Dashboard
+Finance roles see a Vendor bills card: awaiting approval, unpaid (and not scheduled),
+overdue, payments to approve and approved batches past their payout date.
+
 ## Go-live checklist (at the end)
 * Run `db/ap_bills.sql` on the production database (ap_requests, ap_approval_tokens,
-  ap_audit_log, ap_payment_batches, ap_vendor_banks).
+  ap_audit_log, ap_payment_batches, ap_vendor_banks, ap_recurring).
 * Level of authority: `AP_FINAL_APPROVAL_LIMIT` per entity, `REVIEWER_BY_ENTITY`,
   `AP_PAYMENT_APPROVER` (`app/config.py`).
 * `ANTHROPIC_API_KEY` in Vercel to switch invoice reading on.
 * Confirm with SCB that the HNPL bulk template takes vendor transfers.
 * Vendors must exist (active) in the entity's Zoho; bank details in Zoho or Vendor banks.
+* Withholding tax rates and WHT payable account names (`AP_WHT_TYPES`) confirmed with tax.
+* Not yet tried against a live Zoho org (built from the API's known shapes): negative
+  WHT bill lines, `/settings/taxes`, reporting tags on lines, `/vendorcredits`,
+  `/vendorpayments` unused balance, `/bills/{id}/credits`, vendor payments with an
+  unapplied part (advances), and bank details on Zoho vendor contacts.
+* PH and SG: no vendor bulk-payment format on file — payments are listed for manual
+  payment until the bank templates are provided.
+* Malaysia RCGEN with a company registration number: test upload to Maybank.
