@@ -186,7 +186,10 @@ def test_bank_transfer_cell_problems_are_reported_not_guessed():
 def _by_name(lines):
     out = {}
     for k, dc, a in lines:
-        name = (ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] if k.startswith("expense:") else ida.ID_ACCOUNT_NAMES[k])
+        if k.startswith("recovery:"):
+            name = ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] + " (recovery)"
+        else:
+            name = (ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] if k.startswith("expense:") else ida.ID_ACCOUNT_NAMES[k])
         out[name] = (dc, a)
     return out
 
@@ -201,14 +204,14 @@ def test_person_lines_follow_finance_entries(entities):
                    "accrued_salaries": -10_640_000}
 
 
-def test_negative_net_goes_to_other_receivable_and_consultant_salaries(entities):
-    # Finance's final sheet: DR Other Receivable / CR Consultant Salaries for a
-    # negative net "refundable from resources"; Salary CTC carries it too, so
-    # the cost (Salary CTC − Consultant Salaries) is the row's own CTC.
+def test_negative_net_goes_to_other_receivables_and_back_to_salary_ctc(entities):
+    # Journal #2669: DR Other Receivables / CR Salary CTC - Huawei (own line)
+    # for a negative net "refundable from resources"; the Salary CTC debit
+    # carries it too, so the cost is the row's own CTC.
     lines, carried, problem = ida.id_person_lines(_people(entities)["Govind Example"])
     assert problem is None and carried == 340_000
     got = {k: a for k, a, _l in lines}
-    assert got["other_receivable"] == 340_000 and got["consultant_salaries"] == -340_000
+    assert got["other_receivable"] == 340_000 and got["recovery:huawei"] == -340_000
     assert got["expense:huawei"] - 340_000 == 200_000 + 890_400 + 480_000
     assert "salary_advance" not in got and "accrued_salaries" not in got
     assert round(sum(got.values()), 2) == 0
@@ -234,8 +237,8 @@ def test_one_journal_per_client_and_one_per_huawei_ic(entities):
     assert huawei["count"] == 3 and huawei["carried"] == 340_000
     lines = _by_name(huawei["lines"])
     assert lines["Consultant Salary Advance"] == ("credit", 4_500_000)   # Wang Wei's advance, untouched
-    assert lines["Other Receivable"] == ("debit", 340_000)
-    assert lines["Consultant Salaries"] == ("credit", 340_000)
+    assert lines["Other Receivables"] == ("debit", 340_000)
+    assert lines["Salary CTC - Huawei (recovery)"] == ("credit", 340_000)
     ic = next(j for j in journals if j["person"])
     assert _by_name(ic["lines"])["Salary CTC - Huawei IC"] == ("debit", 15_600_000)
     subex = next(j for j in journals if j["client"] == "SUBEX")
@@ -270,7 +273,9 @@ class _DB:
         return type("R", (), {"data": []})()
 
 
-CHART = [{"id": "A-OR", "name": "Other Receivable"}, {"id": "A-CS", "name": "Consultant Salaries"},
+CHART = [{"id": "A-OR", "name": "Other Receivables"}, {"id": "A-CS", "name": "Consultant Salaries"},
+         {"id": "A-HE", "name": "Accrued liabilities - Huawei EOC"},
+         {"id": "A-HL", "name": "Accrued liabilities - Huawei Leave Compensation"},
          {"id": "A-AS", "name": "Accrued Sales | SOFP"}, {"id": "A-RH", "name": "Revenue - Huawei"},
          {"id": "A-RA", "name": "Revenue - Applications"}, {"id": "A-RE", "name": "Revenue - Ericsson"}]
 
@@ -577,3 +582,36 @@ def test_mercans_is_a_client_found_by_name():
     assert not journals[0]["monthEnd"]                               # Mercans accrues on the 25th
     ids, problems = ida.resolve_id_accounts([{"id": "MC", "name": "Salary CTC - Mercans"}], ["expense:mercans"])
     assert ids == {"expense:mercans": "MC"} and problems == []
+
+
+# ── Prior-month set-off (journal #2669, finance 8 Dec 2026) ──────────────────
+def _setoff_person(client="HUAWEI", eoc=0, leave=0):
+    # EOC 30M and leave encashment 5M paid in this payroll, PPh 21 1M.
+    return {"name": "S", "employeeId": "S1", "costCentre": client, "grossSalary": 45_000_000,
+            "pph21": 1_000_000, "netSalary": 44_000_000,
+            "priorAccrualSetoff": {"accrualMonth": "2026-10", "eoc": eoc, "leaveEncashment": leave}}
+
+
+def test_prior_month_eoc_and_leave_debit_the_accrued_liabilities():
+    lines, _c, problem = ida.id_person_lines(_setoff_person(eoc=30_000_000, leave=5_000_000))
+    assert problem is None
+    got = {k: a for k, a, _l in lines}
+    assert got == {"expense:huawei": 10_000_000, "huawei_eoc_accrued": 30_000_000,
+                   "huawei_leave_accrued": 5_000_000, "pph21": -1_000_000, "accrued_salaries": -44_000_000}
+
+
+def test_set_off_is_refused_outside_huawei_or_above_the_cost():
+    assert "Huawei's only" in ida.id_person_lines(_setoff_person("xFusion", eoc=1))[2]
+    assert "more than the cost" in ida.id_person_lines(_setoff_person(eoc=46_000_000))[2]
+    assert "negative" in ida.id_person_lines(_setoff_person(leave=-1))[2]
+
+
+def test_set_off_posts_to_the_huawei_liability_accounts(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "HUAWEI", "employees": [_setoff_person(eoc=30_000_000, leave=5_000_000)]}])
+    res = asyncio.run(pc._auto_book_accruals(kase, _DB()))
+    assert res["success"], res
+    by_acct = {l["account_id"]: (l["debit_or_credit"], l["amount"]) for l in posted[0]["line_items"]}
+    assert by_acct["A-HE"] == ("debit", 30_000_000) and by_acct["A-HL"] == ("debit", 5_000_000)
+    assert by_acct[ida.ID_CLIENT_EXPENSE["huawei"][1]] == ("debit", 10_000_000)

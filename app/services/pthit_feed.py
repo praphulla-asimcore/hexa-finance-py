@@ -19,6 +19,11 @@ Amounts arrive in IDR as two-decimal strings. USD-paid consultants also carry
 converted at) and the exact USD net to pay (``net_salary_pay_currency``). The
 net is booked as USD × rate so the USD payment clears the accrual exactly, as
 for the pay file's USD sheet.
+
+Huawei EOCs and leave encashment accrued in an earlier month and paid in this
+run come as ``prior_accrual_setoff: {"accrual_month": "2026-10", "eoc": "…",
+"leave_encashment": "…"}`` (IDR). Those amounts debit the accrued liabilities
+instead of Salary CTC (id_accounting).
 """
 import re
 
@@ -156,6 +161,17 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
                 problems.append(f"{who}: net_salary {net_idr:,.2f} IDR ≠ USD {pay_net:,.2f} × {fx:,.4f}"
                                 f" = {net:,.2f} — the IDR figures and the USD net disagree")
 
+    setoff = c.get("prior_accrual_setoff") or {}
+    if not isinstance(setoff, dict):
+        problems.append(f"{who}.prior_accrual_setoff must be an object")
+        setoff = {}
+    setoff_eoc = _r2(amt(setoff.get("eoc"), "prior_accrual_setoff.eoc"))
+    setoff_leave = _r2(amt(setoff.get("leave_encashment"), "prior_accrual_setoff.leave_encashment"))
+    if setoff_eoc < 0 or setoff_leave < 0:
+        problems.append(f"{who}: prior_accrual_setoff is negative")
+    if (setoff_eoc or setoff_leave) and not str(setoff.get("accrual_month") or "").strip():
+        problems.append(f"{who}: prior_accrual_setoff has no accrual_month")
+
     client = " ".join(str(c.get("cost_centre") or "").split())
     if not client:
         problems.append(f"{who}: no cost_centre (client) — PTHIT accrues client by client")
@@ -193,6 +209,9 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         "nonTaxableAddition": nontax_add, "nonTaxableDeduction": _r2(comp["nonTaxableDeduction"]),
         "advanceDeduction": _r2(comp["advanceDeduction"]), "thrPaid": _r2(comp["thrPaid"]),
         "netSalary":     net,
+        "priorAccrualSetoff": ({"accrualMonth": str(setoff.get("accrual_month") or "").strip(),
+                                "eoc": setoff_eoc, "leaveEncashment": setoff_leave}
+                               if (setoff_eoc or setoff_leave) else None),
         "payCurrency":   ccy, "payNet": pay_net, "fxRate": fx,
         # Bank details normally come from the finance profile (filled in when
         # the bank file is built); a run that carries them is used as sent.

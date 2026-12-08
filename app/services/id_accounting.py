@@ -16,15 +16,29 @@ Each person contributes, in IDR:
     CR KITAS(DP) Advance              Non-Taxable Deduction
     CR Accrued Salaries and Wages     Net Transfer
 
-A negative Net Transfer (deductions larger than pay; the file shows it, or
-leaves it at 0) is "refundable from resources". Finance's sheet books it as
+A negative Net Transfer (deductions larger than pay — "adjustable unpaid
+leave"; the file shows it, or leaves it at 0) is refundable from the
+resource. As in finance's posted journal #2669 (Huawei, Oct 2026):
 
-    DR Other Receivable               the negative net
-    CR Consultant Salaries            the negative net
+    DR Other Receivables              the negative net
+    CR Salary CTC - <client>          the negative net (its own line)
 
-on top of the lines above. For the journal to balance with both lines, the
-Salary CTC debit carries the negative net as well, so the P&L cost is
-unchanged (Salary CTC + R − Consultant Salaries R = the row's cost).
+on top of the lines above. The Salary CTC debit carries the negative net as
+well, so the P&L cost is unchanged (debit − the separate credit = the row's
+cost). The sheet names the credit "Consultant Salaries", the parent of the
+Salary CTC accounts; #2669 books it to the client's own Salary CTC account.
+
+Prior-month set-off (finance, 8 Dec 2026; journal #2669): Huawei EOCs and
+leave encashment accrued in an earlier month (revenue accrued then) and paid
+in this payroll are not expensed again. Per person, the set-off amounts
+(HexaFlow "prior_accrual_setoff") move that part of the cost off Salary CTC:
+
+    DR Accrued liabilities - Huawei EOC                 EOC set-off
+    DR Accrued liabilities - Huawei Leave Compensation  leave set-off
+    (Salary CTC - Huawei debit reduced by the same)
+
+The person's tax, BPJS and net lines are unchanged. Set-offs are Huawei
+only, and may not exceed the person's cost; anything else is refused.
 
 The client's lines are netted per account, so a person with a negative Gross
 Income (a recovery) just lowers the client's Salary CTC debit.
@@ -84,8 +98,9 @@ ID_ACCOUNT_IDS: dict = {
     "bank_idr":         "3002805000000196003",  # ACC-1000A Bank_Mandiri_IDR
     "bank_usd":         "3002805000000196009",  # ACC-1000B Bank_Mandiri_USD (USD)
     # Not pinned yet: looked up by name (ID_ACCOUNT_NAMES) in the live chart.
-    "other_receivable":    "",                  # Other Receivable (negative net)
-    "consultant_salaries": "",                  # Consultant Salaries (parent of Salary CTC - *)
+    "other_receivable":    "",                  # Other Receivables (negative net)
+    "huawei_eoc_accrued":  "",                  # Accrued liabilities - Huawei EOC
+    "huawei_leave_accrued": "",                 # Accrued liabilities - Huawei Leave Compensation
     "accrued_sales":       "",                  # Accrued Sales | SOFP
 }
 
@@ -96,14 +111,15 @@ ID_ACCOUNT_NAMES: dict = {
     "salary_advance": "Consultant Salary Advance", "kitas_advance": "KITAS(DP) Advance",
     "accrued_salaries": "Accrued Salaries and Wages",
     "bank_idr": "Bank_Mandiri_IDR", "bank_usd": "Bank_Mandiri_USD",
-    "other_receivable": "Other Receivable", "consultant_salaries": "Consultant Salaries",
+    "other_receivable": "Other Receivables",
+    "huawei_eoc_accrued": "Accrued liabilities - Huawei EOC",
+    "huawei_leave_accrued": "Accrued liabilities - Huawei Leave Compensation",
     "accrued_sales": "Accrued Sales | SOFP",
 }
 
 # Other names a by-name account may carry in Zoho (singular/plural etc.).
 ID_ACCOUNT_ALIASES: dict = {
-    "other_receivable": ("Other Receivable", "Other Receivables"),
-    "consultant_salaries": ("Consultant Salaries",),
+    "other_receivable": ("Other Receivables", "Other Receivable"),
     "accrued_sales": ("Accrued Sales | SOFP", "Accrued Sales"),
 }
 
@@ -187,7 +203,11 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
     <Client>'. Every key with no unique match is a problem, so nothing is
     posted on a guess."""
     ids, problems = {}, []
-    for key in sorted(set(keys)):
+    keys = set(keys)
+    # "recovery:<client>" is the client's Salary CTC account, on its own line.
+    recover = {k for k in keys if k.startswith("recovery:")}
+    keys = (keys - recover) | {"expense:" + k.split(":", 1)[1] for k in recover}
+    for key in sorted(keys):
         if key.startswith("expense:"):
             ck = key.split(":", 1)[1]
             if ck in ID_CLIENT_EXPENSE:
@@ -209,6 +229,10 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
         else:
             problems.append(f"{'more than one' if hits else 'no'} Zoho account named "
                             + " or ".join(f"'{w}'" for w in wants))
+    for k in recover:
+        ek = "expense:" + k.split(":", 1)[1]
+        if ek in ids:
+            ids[k] = ids[ek]
     return ids, problems
 
 
@@ -247,12 +271,28 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     cost = _r2(cost - diff)            # sub-rupiah rounding between the file's figures
     ek = expense_key(emp)
     carried = _r2(carried)
-    lines = [(ek, _r2(cost + carried), "Salary CTC")] + [(k, -a, l) for k, a, l in credits if a]
+    so = emp.get("priorAccrualSetoff") or {}
+    eoc_so, leave_so = _r2(so.get("eoc")), _r2(so.get("leaveEncashment"))
+    if eoc_so or leave_so:
+        if eoc_so < 0 or leave_so < 0:
+            return [], 0.0, f"{name}: negative prior-month set-off — check the set-off amounts"
+        if ek not in ("expense:huawei", "expense:huawei ic"):
+            return [], 0.0, (f"{name}: prior-month EOC / leave set-off sent for {emp.get('costCentre') or '?'} — "
+                             "finance's set-off accounts are Huawei's only")
+        if _r2(eoc_so + leave_so) > cost:
+            return [], 0.0, (f"{name}: set-off {eoc_so + leave_so:,.2f} is more than the cost {cost:,.2f} "
+                             "in this payroll — check the set-off amounts")
+    lines = [(ek, _r2(cost + carried - eoc_so - leave_so), "Salary CTC")]
+    if eoc_so:
+        lines.append(("huawei_eoc_accrued", eoc_so, "EOC accrued in a prior month, set off"))
+    if leave_so:
+        lines.append(("huawei_leave_accrued", leave_so, "Leave encashment accrued in a prior month, set off"))
+    lines += [(k, -a, l) for k, a, l in credits if a]
     if carried:
-        # Finance: DR Other Receivable / CR Consultant Salaries — the negative
-        # net is refundable from the resource.
+        # Journal #2669: DR Other Receivables / CR Salary CTC - <client> — the
+        # negative net (adjustable unpaid leave) is refundable from the resource.
         lines += [("other_receivable", carried, "Negative net, refundable from the resource"),
-                  ("consultant_salaries", -carried, "Negative net, refundable from the resource")]
+                  ("recovery:" + ek.split(":", 1)[1], -carried, "Negative net, refundable from the resource")]
     if net:
         lines.append(("accrued_salaries", -net, "Net Transfer"))
     return lines, carried, None

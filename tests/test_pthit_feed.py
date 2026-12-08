@@ -232,3 +232,21 @@ def test_feed_case_bank_file_uses_finance_profiles(monkeypatch):
     reasons = {m["name"]: m["reason"] for m in cd["manualPayments"]}
     assert "masked" in reasons["Masked Holder"]
     assert "NOTREAL1 is not on Mandiri's list" in reasons["Odd Code"]
+
+
+def test_prior_accrual_setoff_is_read_from_the_feed():
+    emp, problems = employee_from_feed(_person(cost_centre="Huawei", prior_accrual_setoff={
+        "accrual_month": "2026-10", "eoc": "5000000.00", "leave_encashment": "1000000.00"}), 0)
+    assert problems == []
+    assert emp["priorAccrualSetoff"] == {"accrualMonth": "2026-10", "eoc": 5_000_000, "leaveEncashment": 1_000_000}
+    got = {k: a for k, a, _l in ida.id_person_lines(emp)[0]}
+    assert got["huawei_eoc_accrued"] == 5_000_000 and got["huawei_leave_accrued"] == 1_000_000
+    assert got["expense:huawei"] == 11_624_000 - 6_000_000
+    assert employee_from_feed(SAMPLE, 0)[0]["priorAccrualSetoff"] is None
+
+
+def test_bad_prior_accrual_setoff_refuses_the_run():
+    for bad, why in (({"eoc": "5"}, "no accrual_month"), ({"accrual_month": "2026-10", "eoc": "-5"}, "negative"),
+                     ({"accrual_month": "2026-10", "eoc": "x"}, "not an amount"), ("5", "must be an object")):
+        _emp, problems = employee_from_feed(_person(cost_centre="Huawei", prior_accrual_setoff=bad), 0)
+        assert any(why in p for p in problems), (bad, problems)

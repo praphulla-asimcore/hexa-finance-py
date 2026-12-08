@@ -1436,7 +1436,9 @@ async def _auto_book_accruals_np(kase: dict, db, internal: bool) -> dict:
 async def _id_accounts(org_id: str, keys) -> tuple[dict, str | None]:
     """PTHIT account IDs: pinned ones, else 'Salary CTC - <Client>' etc. by name."""
     def pinned(k):
-        return (k.split(":", 1)[1] in ID_CLIENT_EXPENSE) if k.startswith("expense:") else bool(ID_ACCOUNT_IDS.get(k))
+        if k.startswith(("expense:", "recovery:")):
+            return k.split(":", 1)[1] in ID_CLIENT_EXPENSE
+        return bool(ID_ACCOUNT_IDS.get(k))
     accounts = []
     if not all(pinned(k) for k in keys):
         try:
@@ -1451,7 +1453,7 @@ async def _id_accounts(org_id: str, keys) -> tuple[dict, str | None]:
 
 
 def _id_account_label(key: str) -> str:
-    if key.startswith("expense:"):
+    if key.startswith(("expense:", "recovery:")):
         ck = key.split(":", 1)[1]
         return ID_CLIENT_EXPENSE.get(ck, (f"Salary CTC - {ck}",))[0]
     if key.startswith("revenue:"):
