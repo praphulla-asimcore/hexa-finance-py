@@ -1,0 +1,125 @@
+/* ══ HEXA brand + glassmorphism theme ════════════════════════════════════
+   A visual layer only, loaded after app.css / login.css: colours, glass
+   surfaces and the floating sidebar. No layout contracts, ids or behaviour
+   change — remove this file and the app looks as before.
+
+   Brand colours sampled from hexa-logo.png:
+     magenta #FA0E86 → purple #AC0FAD → violet #5511D7 → electric blue #0013FF
+   ═════════════════════════════════════════════════════════════════════════ */
+
+:root{
+  --hx-magenta:#FA0E86;--hx-purple:#AC0FAD;--hx-violet:#5511D7;--hx-blue:#0013FF;
+  --pink:#FA0E86;--purple:#8E14C4;--blue:#0013FF;
+  --grad:linear-gradient(120deg,#FA0E86 0%,#AC0FAD 38%,#5511D7 70%,#0013FF 100%);
+  --grad-hover:linear-gradient(120deg,#E00578 0%,#960C98 38%,#460CBE 70%,#0010D9 100%);
+  --grad-text:linear-gradient(120deg,#FA0E86 0%,#AC0FAD 40%,#5511D7 72%,#0013FF 100%);
+  --bg:#F3F1FF;--surface-2:rgba(245,240,255,0.75);
+  --border:rgba(85,17,215,0.10);--border-strong:rgba(85,17,215,0.20);
+  --info-bg:rgba(237,231,255,0.85);--info-border:#C4B5FD;
+
+  --glass:rgba(255,255,255,0.62);
+  --glass-strong:rgba(255,255,255,0.80);
+  --glass-border:rgba(255,255,255,0.75);
+  --glass-blur:saturate(170%) blur(18px);
+  --glass-shadow:0 1px 0 rgba(255,255,255,0.9) inset,0 8px 32px rgba(85,17,215,0.10),0 2px 6px rgba(13,13,26,0.04);
+  --shadow-grad:0 4px 18px rgba(250,14,134,0.32),0 8px 34px rgba(85,17,215,0.22);
+  --shadow-glow:0 0 0 1px rgba(250,14,134,0.18),0 6px 22px rgba(250,14,134,0.38),0 10px 40px rgba(0,19,255,0.22);
+}
+
+/* ── Backdrop: soft brand aurora behind every page, so the glass has depth ── */
+body{background:#F3F1FF}
+.app-shell{position:relative;isolation:isolate}
+.app-shell::before{
+  content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(42% 38% at 8% 4%,rgba(250,14,134,0.16) 0%,transparent 70%),
+    radial-gradient(38% 36% at 96% 6%,rgba(0,19,255,0.13) 0%,transparent 70%),
+    radial-gradient(46% 42% at 60% 100%,rgba(172,15,173,0.12) 0%,transparent 70%),
+    radial-gradient(30% 30% at 30% 60%,rgba(85,17,215,0.07) 0%,transparent 70%),
+    linear-gradient(180deg,#F7F5FF 0%,#F1EEFF 100%);
+}
+
+/* ── Sidebar: floating dark glass panel ── */
+.sidebar{
+  margin:12px 0 12px 12px;height:calc(100vh - 24px);top:12px;
+  border-radius:24px;overflow:hidden;
+  background:
+    linear-gradient(160deg,rgba(250,14,134,0.16) 0%,transparent 34%),
+    linear-gradient(340deg,rgba(0,19,255,0.18) 0%,transparent 40%),
+    linear-gradient(180deg,#0C0820 0%,#100A2C 55%,#0A0C2A 100%);
+  border:1px solid rgba(255,255,255,0.10);
+  box-shadow:0 20px 50px rgba(30,10,80,0.35),0 2px 8px rgba(0,0,0,0.20),inset 0 1px 0 rgba(255,255,255,0.10);
+}
+.sidebar::after{content:'';position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  background:linear-gradient(180deg,rgba(255,255,255,0.07) 0%,transparent 22%);}
+.sidebar-bottom{border-top:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02)}
+.sidebar-logo img{filter:drop-shadow(0 0 10px rgba(250,14,134,0.45)) brightness(1.08)}
+.sidebar-logo-name{background:linear-gradient(120deg,#FF6FB5,#D58BFF,#7D8BFF)!important;-webkit-background-clip:text!important;background-clip:text!important}
+.sidebar-item{color:rgba(255,255,255,0.58)}
+.sidebar-item:hover{background:rgba(255,255,255,0.08);color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,0.06)}
+.sidebar-sub{color:rgba(255,255,255,0.36)}
+.sidebar-item-active{
+  background:linear-gradient(120deg,rgba(250,14,134,0.30),rgba(172,15,173,0.24) 45%,rgba(0,19,255,0.22))!important;
+  border:1px solid rgba(255,255,255,0.16);
+  box-shadow:0 6px 22px rgba(250,14,134,0.22),inset 0 1px 0 rgba(255,255,255,0.16);
+}
+.sidebar-item-active .sidebar-icon svg{filter:drop-shadow(0 0 6px rgba(250,14,134,0.75))}
+.sidebar-user-avatar{box-shadow:0 2px 14px rgba(250,14,134,0.45),0 0 0 2px rgba(255,255,255,0.12)}
+.sidebar-logout:hover{background:rgba(250,14,134,0.16)}
+
+/* ── Glass surfaces ── */
+.card,.pf-panel,.pf-tracker,.dash-kpi,.apf-sec{
+  background:var(--glass);
+  backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);
+  border:1px solid var(--glass-border);
+  box-shadow:var(--glass-shadow);
+}
+.card:hover{box-shadow:0 1px 0 rgba(255,255,255,0.9) inset,0 14px 44px rgba(85,17,215,0.16),0 2px 6px rgba(13,13,26,0.05)}
+/* Coloured status cards set their tint inline, which still wins over the glass. */
+.modal-box{background:var(--glass-strong);backdrop-filter:saturate(170%) blur(26px);-webkit-backdrop-filter:saturate(170%) blur(26px);border:1px solid var(--glass-border)}
+.modal-overlay{background:rgba(20,10,50,0.45)}
+.pf-stamp-box{background:transparent}
+
+/* Tables read cleanly on glass */
+.bene-table th,.admin-table th,.dash-table th{background:rgba(255,255,255,0.35)}
+.bene-row:hover td,.admin-table tr:hover td,.dash-table tr:hover td{background:rgba(124,58,237,0.05)}
+
+/* ── Controls ── */
+.btn-secondary{
+  background:rgba(255,255,255,0.58);border:1px solid rgba(85,17,215,0.16);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  box-shadow:0 1px 0 rgba(255,255,255,0.9) inset,0 2px 8px rgba(85,17,215,0.06);
+}
+.btn-secondary:hover:not(:disabled){background:rgba(255,255,255,0.85);border-color:var(--hx-violet);color:var(--hx-violet)}
+.btn-primary{background-size:140% 100%;background-position:0% 50%;transition:all var(--transition),background-position .5s ease}
+.btn-primary:hover:not(:disabled){background:var(--grad);background-size:140% 100%;background-position:100% 50%}
+.app-shell input[type="text"],.app-shell input[type="number"],.app-shell input[type="date"],.app-shell input[type="email"],
+.app-shell input[type="password"],.app-shell input[type="search"],.app-shell input:not([type]),.app-shell select,
+.app-shell textarea{background-color:rgba(255,255,255,0.88)}
+.app-shell input:focus,.app-shell select:focus,.app-shell textarea:focus{border-color:var(--hx-violet)!important;box-shadow:0 0 0 4px rgba(85,17,215,0.12)!important}
+.app-shell select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%235511D7' stroke-width='2'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E")}
+.badge-info{color:var(--hx-violet)}
+.pf-ref-tag{color:var(--hx-violet)}
+
+/* Scrollbar and the navigation progress bar in brand colours */
+::-webkit-scrollbar-thumb{background:rgba(85,17,215,0.22)}
+::-webkit-scrollbar-thumb:hover{background:rgba(85,17,215,0.45)}
+#nav-progress{background:var(--grad)!important;box-shadow:0 0 10px rgba(250,14,134,0.5)}
+
+/* ── Login / invite pages ── */
+.login-body{background:radial-gradient(60% 60% at 0% 0%,#2A0B3F 0%,transparent 60%),
+                       radial-gradient(60% 60% at 100% 100%,#0A1060 0%,transparent 60%),
+                       linear-gradient(135deg,#0A0716 0%,#140A2A 50%,#080C2A 100%)!important}
+.orb-1{background:radial-gradient(circle,rgba(250,14,134,0.34),transparent 70%)!important}
+.orb-2{background:radial-gradient(circle,rgba(172,15,173,0.30),transparent 70%)!important}
+.orb-3{background:radial-gradient(circle,rgba(0,19,255,0.28),transparent 70%)!important}
+.login-card{background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.14);
+  box-shadow:0 0 0 1px rgba(250,14,134,0.14),0 32px 80px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.12)}
+.login-form .btn-primary{background:var(--grad);color:#fff;border:0;
+  box-shadow:0 4px 24px rgba(250,14,134,0.45),0 8px 48px rgba(0,19,255,0.25)}
+.login-form .btn-primary:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-1px)}
+.login-field input:focus{border-color:rgba(250,14,134,0.6);box-shadow:0 0 0 4px rgba(250,14,134,0.14)}
+.login-brand-name{background:linear-gradient(120deg,#FF6FB5,#D58BFF,#7D8BFF)!important;-webkit-background-clip:text!important;background-clip:text!important}
+
+/* Small screens: the sidebar sits flush again */
+@media(max-width:760px){.sidebar{margin:0;height:100vh;top:0;border-radius:0}}
