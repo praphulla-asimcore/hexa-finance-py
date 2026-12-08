@@ -18,6 +18,32 @@ async def root(request: Request):
     return RedirectResponse("/dashboard", status_code=302)
 
 
+_AP_CARD_ROLES = {"admin", "preparer", "approver", "reviewer"}
+
+
+def _ap_card(db) -> dict | None:
+    """Vendor bills at a glance. None when the AP tables are not there yet."""
+    from datetime import date
+    try:
+        today = date.today().isoformat()
+        def rows(table, status, cols):
+            return db.from_(table).select(cols).eq("status", status).execute().data or []
+        pending = rows("ap_requests", "pending_review", "id") + rows("ap_requests", "pending_final", "id")
+        unpaid = rows("ap_requests", "bill_created", "id,due_date,payment_batch_id")
+        to_approve = rows("ap_payment_batches", "pending_approval", "id")
+        approved = rows("ap_payment_batches", "approved", "id,payout_date")
+        return {
+            "pendingApproval": len(pending),
+            "unpaid": len(unpaid),
+            "unscheduled": sum(1 for r in unpaid if not r.get("payment_batch_id")),
+            "overdue": sum(1 for r in unpaid if str(r.get("due_date") or "9999")[:10] < today),
+            "batchesToApprove": len(to_approve),
+            "batchesPastPayout": sum(1 for b in approved if str(b.get("payout_date") or "9999")[:10] < today),
+        }
+    except Exception:
+        return None
+
+
 @router.get("/dashboard")
 async def dashboard(request: Request):
     user = get_current_user(request)
@@ -132,7 +158,8 @@ async def dashboard(request: Request):
         except Exception:
             recent_cases = recent_cases or []
 
-    ctx = {"request": request, "user": user, "section": "dashboard", "stats": stats, "posts": posts, "recent_cases": recent_cases}
+    ctx = {"request": request, "user": user, "section": "dashboard", "stats": stats, "posts": posts,
+           "recent_cases": recent_cases, "ap": _ap_card(db) if db and user.get("role") in _AP_CARD_ROLES else None}
     if request.headers.get("HX-Request"):
         return templates.TemplateResponse(request, "dashboard.html", ctx)
     return templates.TemplateResponse(request, "dashboard_page.html", ctx)

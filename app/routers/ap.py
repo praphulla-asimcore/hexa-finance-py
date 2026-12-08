@@ -286,15 +286,30 @@ async def ap_create(
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
 
+    preparer = {"id": str(user.get("id") or ""), "email": user.get("email", ""),
+                "name": user.get("name") or user.get("email", "")}
+    req, err = await store_request(db, clean, doc, preparer, src=src, ip=_ip(request))
+    if err:
+        return JSONResponse({"errors": [err[0]]}, status_code=err[1])
+    return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
+
+
+async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict | None = None, ip=None,
+                        recurring: dict | None = None) -> tuple[dict | None, tuple[str, int] | None]:
+    """Save a validated request and send it for approval. Shared by the form
+    and the recurring-bill job. Returns (request, None) or (None, (error, status))."""
     same_entity = db.from_("ap_requests").select(
         "reference,entity,vendor_id,invoice_number_key,status").eq("entity", clean["entity"]).execute().data or []
     dup = rules.duplicate_of(same_entity, clean["entity"], clean["vendor_id"], clean["invoice_number_key"])
     if dup:
-        return JSONResponse({"errors": [f"This vendor invoice is already in APEX as {dup['reference']}"]},
-                            status_code=409)
+        return None, (f"This vendor invoice is already in APEX as {dup['reference']}", 409)
 
     invoice_read, check = None, None
-    if invoice_reader.enabled():
+    if recurring:
+        check = {"status": "recurring",
+                 "message": f"Raised by recurring template from {recurring['source_reference']}; "
+                            "the invoice file is the template's — attach this month's in Zoho if it differs"}
+    elif invoice_reader.enabled():
         try:
             invoice_read = await invoice_reader.read_invoice(doc["data"], doc["mime"])
             check = invoice_reader.amount_check(clean["gross_amount"], invoice_read.get("total_amount"),
@@ -316,23 +331,25 @@ async def ap_create(
         "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
         "document_data": base64.b64encode(doc["data"]).decode(), "document_name": doc["name"],
         "document_mime": doc["mime"], "document_hash": hashlib.sha256(doc["data"]).hexdigest(),
-        "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
-        "prepared_by_name": user.get("name") or user.get("email", ""),
+        "prepared_by_id": preparer["id"], "prepared_by_email": preparer["email"],
+        "prepared_by_name": preparer["name"],
         "resubmitted_from": src["id"] if src else None,
+        "recurring_id": recurring["id"] if recurring else None,
     }
     created = db.from_("ap_requests").insert(row).execute().data or []
     if not created:
-        return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
+        return None, ("The request could not be saved — try again", 500)
     req = created[0]
     if src:
         db.from_("ap_requests").update({"resubmitted_as": req["id"]}).eq("id", src["id"]).execute()
-        _audit(db, src["id"], "AP_RESUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
+        _audit(db, src["id"], "AP_RESUBMITTED", preparer["name"], preparer["id"] or None, ip,
                {"newReference": req["reference"]})
-    _audit(db, req["id"], "AP_SUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
+    _audit(db, req["id"], "AP_RECURRING_RAISED" if recurring else "AP_SUBMITTED",
+           "Recurring bills job" if recurring else preparer["name"], None if recurring else (preparer["id"] or None), ip,
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
-            "invoiceCheck": check})
+            "invoiceCheck": check, **({"template": recurring["id"], "preparer": preparer["name"]} if recurring else {})})
     await _send_for_approval(db, req, role, first, row["prepared_by_name"])
-    return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
+    return req, None
 
 
 async def _send_for_approval(db, req: dict, role: str, who: dict, by: str) -> None:

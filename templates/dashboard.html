@@ -43,6 +43,21 @@
     </div>
   </div>
 
+  {% if ap %}
+  <div class="dash-panel card" style="margin-bottom:20px">
+    <div class="dash-panel-title" style="display:flex;justify-content:space-between">Vendor bills
+      <a href="#" hx-get="/ap" hx-target="#main-content" hx-push-url="true" style="font-size:13px;font-weight:500">Open AP →</a></div>
+    <div class="dash-kpis" style="margin:0">
+      <div class="dash-kpi"><div class="dash-kpi-label">Awaiting approval</div><div class="dash-kpi-value">{{ ap.pendingApproval }}</div></div>
+      <div class="dash-kpi"><div class="dash-kpi-label">Unpaid bills</div><div class="dash-kpi-value">{{ ap.unpaid }}</div>
+        <div class="dash-kpi-sub">{{ ap.unscheduled }} not scheduled</div></div>
+      <div class="dash-kpi"><div class="dash-kpi-label">Overdue</div><div class="dash-kpi-value" {% if ap.overdue %}style="color:#dc2626"{% endif %}>{{ ap.overdue }}</div></div>
+      <div class="dash-kpi"><div class="dash-kpi-label">Payments to approve</div><div class="dash-kpi-value">{{ ap.batchesToApprove }}</div>
+        {% if ap.batchesPastPayout %}<div class="dash-kpi-sub" style="color:#dc2626">{{ ap.batchesPastPayout }} approved, past payout date</div>{% endif %}</div>
+    </div>
+  </div>
+  {% endif %}
+
   {# ── Exceptions bar chart ── #}
   {% set exc_months = stats.excByMonth or [] %}
   {% if exc_months %}

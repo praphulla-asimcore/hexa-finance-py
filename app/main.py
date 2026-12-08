@@ -8,8 +8,8 @@ from pathlib import Path
 
 from app.config import PUBLIC_DIR, TEMPLATES_DIR
 from app.deps import try_get_user
-from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments
-from app.jobs import aria_sync, hexaflow_events_sync
+from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments, ap_recurring
+from app.jobs import aria_sync, hexaflow_events_sync, ap_daily
 
 # Surface app logs (email send/fail, approval-token errors) in the Vercel
 # function console. Without this only WARNING+ reaches stderr by default, so
@@ -30,8 +30,10 @@ app.include_router(journal_history.router)
 app.include_router(statutory.router)
 app.include_router(ingest.router)
 app.include_router(ap_payments.router)  # before ap: /ap/payments is not an AP request id
+app.include_router(ap_recurring.router)  # before ap: /ap/recurring likewise
 app.include_router(ap.router)
 app.include_router(aria_sync.router)
+app.include_router(ap_daily.router)
 app.include_router(hexaflow_events_sync.router)
 
 # AP preparers (people across the company who raise vendor bills) see the AP

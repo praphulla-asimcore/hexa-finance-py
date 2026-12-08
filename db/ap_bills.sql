@@ -68,6 +68,8 @@ create table if not exists ap_requests (
     paid_at                 date,
     zoho_payment_id         text,
 
+    recurring_id            uuid,                       -- ap_recurring.id when raised by a template
+
     created_at              timestamptz not null default now()
 );
 create index if not exists idx_ap_requests_entity on ap_requests (entity, created_at);
@@ -84,6 +86,7 @@ create table if not exists ap_approval_tokens (
     approver_role   text,                               -- reviewer | final | payment
     status          text not null default 'pending',    -- pending | approved | rejected | superseded
     action_at       timestamptz,
+    reminded_at     timestamptz,                        -- last reminder from the daily job
     created_at      timestamptz not null default now()
 );
 create index if not exists idx_ap_tokens_request on ap_approval_tokens (request_id);
@@ -130,6 +133,7 @@ create table if not exists ap_payment_batches (
     paid_at                 date,
     bank_reference          text,
     zoho_results            jsonb,                      -- [{vendorId, ok, paymentId | error}]
+    reminded_at             timestamptz,                -- last "past payout date" reminder
     created_at              timestamptz not null default now()
 );
 create index if not exists idx_ap_batches_entity_date on ap_payment_batches (entity, payout_date);
@@ -155,3 +159,32 @@ create table if not exists ap_vendor_banks (
     updated_at          timestamptz not null default now(),
     unique (entity, vendor_id)
 );
+
+-- Recurring bills: a monthly template made from an approved bill.
+create table if not exists ap_recurring (
+    id                  uuid primary key default gen_random_uuid(),
+    entity              text not null,
+    source_request_id   uuid not null references ap_requests (id),
+    source_reference    text,
+    vendor_id           text not null,
+    vendor_name         text,
+    currency            text,
+    total_amount        numeric(16,2),
+    day_of_month        int not null check (day_of_month between 1 and 31),
+    invoice_prefix      text not null,                  -- invoice number <prefix>-YYYY-MM
+    start_period        text not null,                  -- YYYY-MM
+    end_date            date,
+    active              boolean not null default true,
+    last_period         text,                           -- last YYYY-MM raised
+    last_request_id     uuid,
+    last_error          text,
+    last_error_period   text,
+    created_by_id       text,                           -- raised requests are prepared in this name
+    created_by_email    text,
+    created_by_name     text,
+    set_up_by           text,
+    deactivated_by      text,
+    deactivated_at      timestamptz,
+    created_at          timestamptz not null default now()
+);
+create index if not exists idx_ap_recurring_active on ap_recurring (active);

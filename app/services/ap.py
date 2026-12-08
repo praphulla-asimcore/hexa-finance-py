@@ -15,7 +15,7 @@ Fail loud: anything that would put a wrong or duplicate bill in Zoho is
 refused before it is saved.
 """
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from app.config import (AP_FINAL_APPROVAL_LIMIT, AP_FUND_TYPES, AP_WHT_TYPES, APPROVERS, ORGS,
                         REVIEWER_BY_ENTITY, get_entity_country, get_entity_currency)
@@ -287,3 +287,75 @@ def payable_balance(req: dict) -> float:
     total = req.get("zoho_bill_total")
     total = float(total) if total not in (None, "") else float(req.get("total_amount") or 0)
     return _r2(total - float(req.get("amount_paid") or 0))
+
+
+# ─── Recurring bills ──────────────────────────────────────────────────────────
+# A template made from an approved bill raises the same request every month
+# (same vendor, lines, tax, tags and invoice file) with the invoice number
+# <prefix>-YYYY-MM. Each one still goes through approval.
+
+def _month_day(year: int, month: int, day: int) -> date:
+    import calendar
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
+def recurring_due(tpl: dict, today: date) -> str | None:
+    """The period (YYYY-MM) a template should raise today, or None."""
+    if not tpl.get("active"):
+        return None
+    period = f"{today.year:04d}-{today.month:02d}"
+    if period < str(tpl.get("start_period") or "") or period <= str(tpl.get("last_period") or ""):
+        return None
+    bill_day = _month_day(today.year, today.month, int(tpl["day_of_month"]))
+    if today < bill_day:
+        return None
+    if tpl.get("end_date") and bill_day > date.fromisoformat(str(tpl["end_date"])[:10]):
+        return None
+    return period
+
+
+def recurring_form(src: dict, tpl: dict, period: str) -> dict:
+    """The request form a template raises for a period, from its source bill."""
+    year, month = int(period[:4]), int(period[5:7])
+    inv = _month_day(year, month, int(tpl["day_of_month"]))
+    days = (date.fromisoformat(str(src["due_date"])[:10]) - date.fromisoformat(str(src["invoice_date"])[:10])).days
+    return {
+        "entity": src["entity"], "vendor_id": src["vendor_id"],
+        "invoice_number": f"{tpl['invoice_prefix']}-{period}",
+        "invoice_date": inv.isoformat(), "due_date": (inv + timedelta(days=max(days, 0))).isoformat(),
+        "fund_type": src["fund_type"], "business_purpose": src["business_purpose"],
+        "contract_on_file": src["contract_on_file"], "vendor_registration": src["vendor_registration"],
+        "exchange_rate": src.get("exchange_rate") or "",
+        "lines": [{"account_id": l["account_id"], "description": l.get("description", ""),
+                   "amount": l["amount"], "tax_id": l.get("tax_id", "")} for l in src.get("lines") or []],
+        "wht_code": src.get("wht_code") or "",
+        "tags": [{"tag_id": t["tag_id"], "option_id": t["option_id"]} for t in src.get("tags") or []],
+    }
+
+
+def check_recurring(form: dict, today: date) -> tuple[dict | None, list]:
+    """Clean the "Repeat monthly" form."""
+    errors = []
+    try:
+        day = int(form.get("day_of_month") or 0)
+        assert 1 <= day <= 31
+    except (ValueError, AssertionError):
+        day = 0
+        errors.append("Day of month must be 1 to 31")
+    prefix = " ".join(str(form.get("invoice_prefix") or "").split())
+    if not invoice_key(prefix) or len(prefix) > 40:
+        errors.append("Give an invoice number prefix (up to 40 characters)")
+    end = None
+    if form.get("end_date"):
+        try:
+            end = date.fromisoformat(str(form["end_date"]))
+            if end < today:
+                errors.append("End date can't be in the past")
+        except ValueError:
+            errors.append("End date is not a date")
+    if errors:
+        return None, errors
+    nxt = today.month % 12 + 1
+    start = f"{today.year + (today.month == 12):04d}-{nxt:02d}"     # from next month: this month's bill exists
+    return {"day_of_month": day, "invoice_prefix": prefix, "end_date": end.isoformat() if end else None,
+            "start_period": start}, []

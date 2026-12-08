@@ -48,6 +48,7 @@
       {% if req.zoho_bill_number %}<tr><td style="color:var(--text-muted)">Zoho Bill</td><td><b>{{ req.zoho_bill_number }}</b> (Open)</td></tr>{% endif %}
       {% if req.payment_batch_ref %}<tr><td style="color:var(--text-muted)">Payment</td><td>{% if req.status == 'paid' %}Paid {{ (req.paid_at or '')[:10] }} · {% else %}Scheduled · {% endif %}
         {% if user.role in ['admin','preparer','approver'] %}<a href="#" hx-get="/ap/payments/{{ req.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ req.payment_batch_ref }}</a>{% else %}{{ req.payment_batch_ref }}{% endif %}</td></tr>{% endif %}
+      {% if req.recurring_id %}<tr><td style="color:var(--text-muted)">Recurring</td><td>Raised by a monthly template · <a href="#" hx-get="/ap/recurring" hx-target="#main-content" hx-push-url="true">Recurring bills</a></td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Invoice file</td><td><a href="/api/ap/requests/{{ req.id }}/invoice" target="_blank">{{ req.document_name }}</a></td></tr>
     </table>
   </div>
@@ -66,6 +67,19 @@
   <button class="btn btn-danger btn-sm" style="margin-bottom:16px" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
   {% endif %}
 
+  {% if req.status in ['bill_created','paid'] and (user.role in ['admin','preparer','approver'] or req.prepared_by_id|string == user.id|string) %}
+  <details class="card" style="margin-bottom:16px">
+    <summary style="cursor:pointer;font-weight:600">Repeat monthly</summary>
+    <p style="color:var(--text-muted);font-size:13px">APEX raises this bill again each month (same vendor, lines, tax, tags and invoice file) with invoice number <i>prefix</i>-YYYY-MM, starting next month. Each one still needs approval.</p>
+    <form onsubmit="return apRepeat(event)" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+      <div><label class="label">Day of month</label><input class="input" name="day_of_month" type="number" min="1" max="31" value="{{ (req.invoice_date or '2000-01-01')[8:10]|int }}" style="width:90px" required></div>
+      <div><label class="label">Invoice number prefix</label><input class="input" name="invoice_prefix" maxlength="40" value="{{ req.vendor_name[:12] | upper | replace(' ', '') }}" required></div>
+      <div><label class="label">End date (optional)</label><input class="input" name="end_date" type="date"></div>
+      <button class="btn btn-primary btn-sm">Set up</button>
+    </form>
+  </details>
+  {% endif %}
+
   <div class="card">
     <h3 style="margin:0 0 8px">Audit trail</h3>
     <table class="bene-table">
@@ -77,6 +91,15 @@
   </div>
 </div>
 <script>
+async function apRepeat(ev) {
+  ev.preventDefault();
+  const body = Object.fromEntries(new FormData(ev.target));
+  const r = await fetch('/api/ap/requests/{{ req.id }}/recurring', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert((j.errors || [j.detail || 'Failed']).join('\n')); return false; }
+  htmx.ajax('GET', '/ap/recurring', {target: '#main-content'});
+  return false;
+}
 async function apAction(url, question) {
   if (!confirm(question)) return;
   const r = await fetch(url, {method: 'POST'});

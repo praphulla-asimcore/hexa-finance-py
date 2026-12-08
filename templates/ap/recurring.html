@@ -1,0 +1,40 @@
+{% macro money(ccy, n) %}{{ ccy }} {{ "{:,.2f}".format((n or 0)|float) }}{% endmacro %}
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div><h1 class="screen-title">Recurring bills</h1>
+      <p class="screen-subtitle">Monthly templates. Each month's bill is raised on its day and still goes through approval. Set one up from an approved bill ("Repeat monthly").</p></div>
+  </div>
+  {% set tab = 'recurring' %}{% include "ap/_tabs.html" %}
+  {% if rows %}
+  <div class="card" style="padding:0;overflow:auto">
+    <table class="bene-table">
+      <thead><tr><th>Entity</th><th>Vendor</th><th style="text-align:right">Amount</th><th>Day</th><th>Invoice no.</th><th>From / to</th><th>Last raised</th><th>Status</th><th></th></tr></thead>
+      <tbody>{% for t in rows %}
+        <tr>
+          <td><span class="entity-badge">{{ t.entity }}</span></td>
+          <td>{{ t.vendor_name }}<div style="font-size:12px;color:var(--text-muted)">from <a href="#" hx-get="/ap/{{ t.source_request_id }}" hx-target="#main-content" hx-push-url="true">{{ t.source_reference }}</a></div></td>
+          <td style="text-align:right">{{ money(t.currency, t.total_amount) }}</td>
+          <td>{{ t.day_of_month }}</td>
+          <td>{{ t.invoice_prefix }}-YYYY-MM</td>
+          <td>{{ t.start_period }} → {{ (t.end_date or '')[:10] or 'no end' }}</td>
+          <td>{% if t.last_request_id %}<a href="#" hx-get="/ap/{{ t.last_request_id }}" hx-target="#main-content" hx-push-url="true">{{ t.last_period }}</a>{% else %}—{% endif %}
+            {% if t.last_error %}<div style="color:#dc2626;font-size:12px">{{ t.last_error_period }}: {{ t.last_error }}</div>{% endif %}</td>
+          <td>{% if t.active %}<span class="badge badge-success">Active</span>{% else %}<span class="badge badge-neutral">Stopped</span>{% endif %}</td>
+          <td>{% if t.active %}<button class="btn btn-secondary btn-sm" onclick="apStopRecurring('{{ t.id }}')">Stop</button>{% endif %}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="card dash-empty">No recurring bills yet.</div>
+  {% endif %}
+</div>
+<script>
+async function apStopRecurring(id) {
+  if (!confirm('Stop this recurring bill? Bills already raised are not affected.')) return;
+  const r = await fetch('/api/ap/recurring/' + id + '/deactivate', {method: 'POST'});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(j.detail || 'Failed');
+  htmx.ajax('GET', '/ap/recurring', {target: '#main-content'});
+}
+</script>
