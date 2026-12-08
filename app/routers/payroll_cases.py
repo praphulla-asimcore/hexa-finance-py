@@ -504,6 +504,53 @@ def _sighting_rows(db, case_id: str, kase: dict | None = None) -> list[dict]:
     return groups
 
 
+_DOC_LABELS = {"WORK_ORDER": "Work order", "TIMESHEET": "Timesheet", "APPROVED_PAYROLL_REPORT": "Payroll report",
+               "PO": "PO", "HIRING_NOTE": "Hiring note", "LETTER_TO_HIRE": "Letter to hire", "WCN": "WCN",
+               "APPROVED_COSTING": "Approved costing"}
+
+
+def _csi_table(kase: dict, sighting_map: dict, consultant_docs: list) -> dict:
+    """Every consultant in the case as one table row with the amounts finance
+    checks before sighting, plus totals. Read-only; built from parsed_data,
+    so it shows exactly what the check file will be generated from."""
+    docs_by_id = {str(g.get("consultant_id")): g for g in (consultant_docs or [])}
+    f = lambda v: float(v or 0)
+    rows, totals = [], {"gross": 0.0, "net": 0.0, "ctc": 0.0, "billing": 0.0, "count": 0,
+                         "sighted": 0, "missing": 0, "entities": {}}
+    for ent in (kase.get("parsed_data") or {}).get("entities", []):
+        sheet = ent.get("sheetName", "")
+        for emp in ent.get("employees", []):
+            cid = str(emp.get("employeeId") or "").strip()
+            if not cid:
+                continue
+            g = docs_by_id.get(cid) or {}
+            sr = (sighting_map or {}).get(cid)
+            status = (sr or {}).get("status") or ""
+            row = {
+                "id": cid, "name": emp.get("name") or cid, "entity": sheet,
+                "client": (emp.get("costCentre") or "").strip(),
+                "clientType": emp.get("clientType") or "", "category": emp.get("category") or "",
+                "gross": f(emp.get("grossSalary")), "net": f(emp.get("netSalary")),
+                "ctc": f(emp.get("ctcHexa")), "billing": f(emp.get("totalBilling")),
+                "bank": bool(emp.get("bankAccountNumber") or emp.get("bankAccount")),
+                "docCount": len(g.get("docs") or []),
+                "missingDocs": [_DOC_LABELS.get(d, d) for d in (g.get("missing_docs") or [])],
+                "status": status, "by": (sr or {}).get("sighted_by") or "",
+                "at": str((sr or {}).get("sighted_at") or "")[:16].replace("T", " "),
+            }
+            rows.append(row)
+            for k in ("gross", "net", "ctc", "billing"):
+                totals[k] += row[k]
+            totals["count"] += 1
+            if status == "sighted":
+                totals["sighted"] += 1
+            elif status == "missing":
+                totals["missing"] += 1
+            e = totals["entities"].setdefault(sheet or "—", {"count": 0, "net": 0.0, "ctc": 0.0})
+            e["count"] += 1; e["net"] += row["net"]; e["ctc"] += row["ctc"]
+    return {"rows": rows, "totals": totals}
+
+
 def _excluded_consultants(db, case_id: str, kase: dict | None = None) -> list[dict]:
     """Consultants excluded from the bank file due to missing documents,
     not yet resubmitted. Returns [] on any error."""
@@ -2668,6 +2715,8 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         entities = (kase.get("parsed_data") or {}).get("entities", [])
         total = sum(len(ent.get("employees", [])) for ent in entities)
         sighting_progress = _sighting_progress(db, str(kase.get("id")), total)
+    csi_table = (_csi_table(kase, sighting_map, consultant_docs)
+                 if kase.get("status") == "documents_pending_review" else {"rows": [], "totals": {}})
     declaration_signed = any(l.get("event_type") == "FE_DECLARATION_SIGNED" for l in (logs or []))
     excluded_consultants = []
     sighting_missing_consultants: list[dict] = []
@@ -2733,6 +2782,7 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         "sighting_orphaned_consultants": sighting_orphaned_consultants,
         "sighting_map": sighting_map,
         "sighting_progress": sighting_progress,
+        "csi_table": csi_table,
         "currency": case_currency,
         "currency_prefix": currency_prefix(case_currency),
     }
@@ -3459,6 +3509,85 @@ async def sight_all_consultants(case_id: str, request: Request):
     if newly_sighted > 0:
         await _audit_log(db, case_id, "SIGHT_ALL", by, user.get("id"), _get_ip(request), {
             "newlySighted": newly_sighted,
+        })
+
+    total_employees = sum(len(ent.get("employees", [])) for ent in entities)
+    progress = _sighting_progress(db, case_id, total_employees)
+    if progress["complete"]:
+        check_data = _build_check_data(entities, case_id=str(case_id), db=db,
+                                       currency=get_entity_currency(kase.get("entity", "")), country=get_entity_country(kase.get("entity", "")))
+        db.from_("payroll_cases").update({
+            "status": "uploaded",
+            "check_data": check_data,
+            "check_generated_at": now,
+        }).eq("id", case_id).execute()
+        await _audit_log(db, case_id, "SIGHTING_COMPLETE", by, user.get("id"), _get_ip(request), {
+            "sighted": progress["sighted"], "missing": progress["missing"],
+            "total": progress["total"],
+        })
+
+    return await _refresh_detail(case_id, db, request, user, 2)
+
+
+@router.post("/cases/{case_id}/sight-selected")
+async def sight_selected(case_id: str, request: Request):
+    """Mark the consultants ticked in the step-2 table as sighted or missing,
+    in one request. Same row shape and completion rule as sight_consultant /
+    mark_missing: once every consultant is marked, the case moves to
+    'uploaded' with its check data, ready for Generate Check File. Unlike
+    sight-all it acts only on the ticked ids, so it may change an earlier mark
+    the user deliberately re-ticked."""
+    user = get_current_user(request)
+    db = get_db()
+    form = await request.form()
+    ids = [str(v).strip() for v in form.getlist("consultant_ids") if str(v).strip()]
+    status = (form.get("status") or "sighted").strip()
+    if status not in ("sighted", "missing"):
+        return HTMLResponse('<div class="error-msg">Unknown sighting status.</div>')
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data
+    if not kase:
+        return HTMLResponse('<div class="error-msg">Case not found.</div>')
+    if kase.get("status") != "documents_pending_review":
+        return HTMLResponse(
+            f'<div class="error-msg">Sighting only allowed when status is '
+            f'documents_pending_review. Current: {kase["status"]}</div>')
+    if not ids:
+        return await _refresh_detail(case_id, db, request, user, 2)
+
+    entities = (kase.get("parsed_data") or {}).get("entities", [])
+    roster = {}
+    for ent in entities:
+        for emp in ent.get("employees", []):
+            eid = str(emp.get("employeeId", "")).strip()
+            if eid and eid not in roster:
+                roster[eid] = (emp, ent.get("sheetName", ""))
+
+    now = _now()
+    by = user.get("name") or user.get("email") or "unknown"
+    marked = []
+    for eid in dict.fromkeys(ids):
+        if eid not in roster:
+            continue
+        emp, sheet = roster[eid]
+        _sighting_row = {
+            "consultant_name": emp.get("name", eid),
+            "entity": sheet[:20],
+            "status": status,
+            "sighted_by": by,
+            "sighted_at": now,
+        }
+        try:
+            db.from_("consultant_sighting").insert(
+                {"case_id": case_id, "employee_id": eid, **_sighting_row}
+            ).execute()
+        except psycopg.errors.UniqueViolation:
+            db.from_("consultant_sighting").update(_sighting_row).eq(
+                "case_id", case_id).eq("employee_id", eid).execute()
+        marked.append(eid)
+
+    if marked:
+        await _audit_log(db, case_id, "SIGHT_SELECTED", by, user.get("id"), _get_ip(request), {
+            "status": status, "count": len(marked), "consultants": marked,
         })
 
     total_employees = sum(len(ent.get("employees", [])) for ent in entities)

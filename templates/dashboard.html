@@ -1,192 +1,159 @@
-{% set csi_data = namespace(count=0, tiles=[]) %}
-{% set payroll_data = namespace(count=0, tiles=[]) %}
-{% set statutory_data = namespace(count=0, tiles=[]) %}
-{% for m in stats.byModule %}
-  {% if m.module == 'csi' %}{% set csi_data.count = m.count %}{% set csi_data.tiles = m.currencyTiles %}{% endif %}
-  {% if m.module == 'payroll' %}{% set payroll_data.count = m.count %}{% set payroll_data.tiles = m.currencyTiles %}{% endif %}
-  {% if m.module == 'statutory' %}{% set statutory_data.count = m.count %}{% set statutory_data.tiles = m.currencyTiles %}{% endif %}
-{% endfor %}
+{% set mods = {'csi': {'count': 0, 'tiles': []}, 'payroll': {'count': 0, 'tiles': []}, 'statutory': {'count': 0, 'tiles': []}} %}
+{% for m in stats.byModule %}{% if m.module in mods %}{% set _ = mods.update({m.module: {'count': m.count, 'tiles': m.currencyTiles}}) %}{% endif %}{% endfor %}
+{% set exc = {} %}
+{% for e in stats.excByMonth or [] %}{% set _ = exc.update({e.month: e}) %}{% endfor %}
+{% set MONTHS = ['', 'Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'] %}
+{% set CUR_PREFIX = {'MYR':'RM','IDR':'Rp','NPR':'NPR'} %}
 
 {% macro fmt(n) %}{{ "{:,.2f}".format(n|float) }}{% endmacro %}
 {% macro fmt_date(d) %}{% if d %}{{ d[:10] }}{% else %}—{% endif %}{% endmacro %}
-{% macro currency_lines(tiles) %}{% for t in tiles %}<div>{{ t.prefix }} {{ fmt(t.amount) }}</div>{% endfor %}{% if not tiles %}—{% endif %}{% endmacro %}
+{% macro month_label(ym) %}{% if ym and ym|length == 7 and ym[5:7].isdigit() %}{{ MONTHS[ym[5:7]|int] }} {{ ym[:4] }}{% else %}{{ ym }}{% endif %}{% endmacro %}
+{% macro money_rows(tiles) %}{% for t in tiles %}<div class="dx-money"><span class="dx-ccy">{{ t.prefix }}</span><span class="dx-amt">{{ fmt(t.amount) }}</span></div>{% else %}<div class="dx-muted">—</div>{% endfor %}{% endmacro %}
+{% macro status_badge(s) %}<span class="badge {% if s == 'zoho_posted' %}badge-success{% elif 'reject' in s %}badge-danger{% elif 'approv' in s %}badge-warning{% else %}badge-neutral{% endif %}">{{ s.replace('_',' ').title() }}</span>{% endmacro %}
 
-<div class="dash fade-in">
-  <div class="screen-header">
-    <h1 class="screen-title">Dashboard</h1>
-    <p class="screen-subtitle">Completed CSI, Payroll &amp; Statutory activity by month</p>
-  </div>
+<style>{% include "css/_dashboard.css" %}</style>
 
-  <div class="dash-kpis">
-    <div class="dash-kpi card">
-      <div class="dash-kpi-label">Completed Cycles</div>
-      <div class="dash-kpi-value">{{ stats.totalPosts }}</div>
-    </div>
-    <div class="dash-kpi card">
-      <div class="dash-kpi-label">Total Amount</div>
-      <div class="dash-kpi-value">{{ currency_lines(stats.totalCurrencyTiles) }}</div>
-    </div>
-    <div class="dash-kpi card">
-      <div class="dash-kpi-label">CSI</div>
-      <div class="dash-kpi-value">{{ csi_data.count }}</div>
-      <div class="dash-kpi-sub">{{ currency_lines(csi_data.tiles) }}</div>
-    </div>
-    <div class="dash-kpi card">
-      <div class="dash-kpi-label">Payroll</div>
-      <div class="dash-kpi-value">{{ payroll_data.count }}</div>
-      <div class="dash-kpi-sub">{{ currency_lines(payroll_data.tiles) }}</div>
-    </div>
-    <div class="dash-kpi card">
-      <div class="dash-kpi-label">Statutory</div>
-      <div class="dash-kpi-value">{{ statutory_data.count }}</div>
-      <div class="dash-kpi-sub">{{ currency_lines(statutory_data.tiles) }}</div>
+<div class="dash dx fade-in">
+  <div class="dx-head">
+    <div>
+      <h1 class="screen-title">Dashboard</h1>
+      <p class="screen-subtitle">Completed CSI, Payroll and Statutory cycles, and what is waiting on finance.</p>
     </div>
   </div>
 
+  {# ── Headline figures: one strip, four equal columns ── #}
+  <div class="dx-strip card">
+    <div class="dx-stat">
+      <div class="dx-label">Completed cycles</div>
+      <div class="dx-num">{{ stats.totalPosts }}</div>
+      <div class="dx-sub">{{ money_rows(stats.totalCurrencyTiles) }}</div>
+    </div>
+    {% for key, title in [('csi','CSI'), ('payroll','Payroll'), ('statutory','Statutory')] %}
+    <div class="dx-stat">
+      <div class="dx-label"><span class="dx-dot dx-dot-{{ key }}"></span>{{ title }}</div>
+      <div class="dx-num">{{ mods[key].count }}</div>
+      <div class="dx-sub">{{ money_rows(mods[key].tiles) }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  {# ── Vendor bills: a compact to-do list ── #}
   {% if ap %}
-  <div class="dash-panel card" style="margin-bottom:20px">
-    <div class="dash-panel-title" style="display:flex;justify-content:space-between">Vendor bills
-      <a href="#" hx-get="/ap" hx-target="#main-content" hx-push-url="true" style="font-size:13px;font-weight:500">Open AP →</a></div>
-    <div class="dash-kpis" style="margin:0">
-      <div class="dash-kpi"><div class="dash-kpi-label">Awaiting approval</div><div class="dash-kpi-value">{{ ap.pendingApproval }}</div></div>
-      <div class="dash-kpi"><div class="dash-kpi-label">Unpaid bills</div><div class="dash-kpi-value">{{ ap.unpaid }}</div>
-        <div class="dash-kpi-sub">{{ ap.unscheduled }} not scheduled</div></div>
-      <div class="dash-kpi"><div class="dash-kpi-label">Overdue</div><div class="dash-kpi-value" {% if ap.overdue %}style="color:#dc2626"{% endif %}>{{ ap.overdue }}</div></div>
-      <div class="dash-kpi"><div class="dash-kpi-label">Payments to approve</div><div class="dash-kpi-value">{{ ap.batchesToApprove }}</div>
-        {% if ap.batchesPastPayout %}<div class="dash-kpi-sub" style="color:#dc2626">{{ ap.batchesPastPayout }} approved, past payout date</div>{% endif %}</div>
+  {% set ap_items = [
+      ('Bills awaiting approval', ap.pendingApproval, '/ap?status=pending_review', ''),
+      ('Unpaid bills', ap.unpaid, '/ap?status=bill_created', (ap.unscheduled ~ ' not yet in a payment run') if ap.unscheduled else ''),
+      ('Overdue bills', ap.overdue, '/ap?status=bill_created', ''),
+      ('Payment runs to approve', ap.batchesToApprove, '/ap/payments', (ap.batchesPastPayout ~ ' approved, past payout date') if ap.batchesPastPayout else ''),
+  ] %}
+  <div class="dx-panel card">
+    <div class="dx-panel-head">
+      <div class="dx-panel-title">Vendor bills</div>
+      <a href="#" class="dx-link" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Open vendor bills →</a>
     </div>
-  </div>
-  {% endif %}
-
-  {# ── Exceptions bar chart ── #}
-  {% set exc_months = stats.excByMonth or [] %}
-  {% if exc_months %}
-  <div class="dash-panel card" style="margin-bottom:20px">
-    <div class="dash-panel-title">Exceptions Flagged per Month</div>
-    {% set max_exc = namespace(val=1) %}
-    {% for m in exc_months %}{% set total_exc = (m.csi or 0) + (m.payroll or 0) %}{% if total_exc > max_exc.val %}{% set max_exc.val = total_exc %}{% endif %}{% endfor %}
-    <div class="dash-bars">
-      {% for m in exc_months %}
-      {% set csi_flags = m.csi or 0 %}
-      {% set pay_flags = m.payroll or 0 %}
-      {% set total_exc = csi_flags + pay_flags %}
-      <div class="dash-bar-row">
-        <div class="dash-bar-label">{{ m.month }}</div>
-        <div class="dash-bar-track" style="position:relative">
-          {% if csi_flags > 0 %}
-          <div class="dash-bar-fill" style="width:{{ ((csi_flags / max_exc.val) * 100)|int }}%;background:#6366f1;display:inline-block;height:100%"></div>
-          {% endif %}
-          {% if pay_flags > 0 %}
-          <div class="dash-bar-fill" style="width:{{ ((pay_flags / max_exc.val) * 100)|int }}%;background:#f59e0b;display:inline-block;height:100%"></div>
-          {% endif %}
-        </div>
-        <div class="dash-bar-value" style="min-width:80px">
-          {% if csi_flags > 0 %}<span style="color:#6366f1">CSI:{{ csi_flags }}</span>{% endif %}
-          {% if pay_flags > 0 %}<span style="color:#f59e0b;margin-left:6px">PR:{{ pay_flags }}</span>{% endif %}
-          {% if total_exc == 0 %}<span style="color:#22c55e">✓ 0</span>{% endif %}
-        </div>
-      </div>
+    <div class="dx-ap">
+      {% for label, n, url, note in ap_items %}
+      <a href="#" class="dx-ap-item {% if n %}is-live{% endif %} {% if loop.index == 3 and n %}is-alert{% endif %}"
+         hx-get="{{ url }}" hx-target="#main-content" hx-push-url="true">
+        <span class="dx-ap-n">{{ n }}</span>
+        <span class="dx-ap-text"><span class="dx-ap-label">{{ label }}</span>
+          {% if note %}<span class="dx-ap-note {% if loop.index == 4 %}is-alert{% endif %}">{{ note }}</span>{% endif %}</span>
+      </a>
       {% endfor %}
     </div>
-    <div style="margin-top:10px;font-size:12px;color:#888;display:flex;gap:16px">
-      <span><span style="color:#6366f1;font-weight:700">■</span> CSI</span>
-      <span><span style="color:#f59e0b;font-weight:700">■</span> Payroll</span>
-    </div>
   </div>
   {% endif %}
 
-  <div class="dash-grid">
-    <div class="dash-panel card">
-      <div class="dash-panel-title">Journals by Entity</div>
-      {% if stats.byEntity %}
-      <table class="dash-table">
-        <thead><tr><th>Entity</th><th>Count</th><th style="text-align:right">Total</th></tr></thead>
-        <tbody>
-          {% set CUR_PREFIX = {'MYR':'RM','IDR':'Rp','NPR':'NPR'} %}
-          {% for e in stats.byEntity %}
-          <tr>
-            <td><span class="entity-badge">{{ e.entity }}</span></td>
-            <td>{{ e.count }}</td>
-            <td style="text-align:right;font-variant-numeric:tabular-nums">{{ CUR_PREFIX.get(e.currency, e.currency or 'RM') }} {{ fmt(e.total) }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      {% else %}
-      <div class="dash-empty">No data yet</div>
-      {% endif %}
-    </div>
-
-    <div class="dash-panel card">
-      <div class="dash-panel-title">Monthly Activity</div>
+  {# ── Monthly activity and entity totals ── #}
+  <div class="dx-grid">
+    <div class="dx-panel card">
+      <div class="dx-panel-head"><div class="dx-panel-title">By month</div>
+        <div class="dx-legend"><span>Exceptions flagged: CSI / Payroll</span></div></div>
       {% if stats.recentMonths %}
       {% set max_total = namespace(val=1) %}
       {% for m in stats.recentMonths %}{% if m.total > max_total.val %}{% set max_total.val = m.total %}{% endif %}{% endfor %}
-      <div class="dash-bars">
+      <table class="dx-table">
+        <thead><tr><th>Month</th><th class="r">Cycles</th><th class="r">Amount</th><th class="r">Exceptions</th></tr></thead>
+        <tbody>
         {% for m in stats.recentMonths %}
-        <div class="dash-bar-row">
-          <div class="dash-bar-label">{{ m.month }}</div>
-          <div class="dash-bar-track">
-            <div class="dash-bar-fill" style="width:{{ ((m.total / max_total.val) * 100)|int }}%"></div>
-          </div>
-          <div class="dash-bar-value">{{ currency_lines(m.currencyTiles) }}</div>
-        </div>
+        {% set e = exc.get(m.month) %}
+        <tr>
+          <td><div class="dx-strong">{{ month_label(m.month) }}</div>
+            <div class="dx-bar"><span style="width:{{ ((m.total / max_total.val) * 100)|int }}%"></span></div></td>
+          <td class="r">{{ m.count }}</td>
+          <td class="r">{{ money_rows(m.currencyTiles) }}</td>
+          <td class="r">
+            {% if e and ((e.csi or 0) + (e.payroll or 0)) %}
+              <span class="dx-flag">{{ e.csi or 0 }}</span><span class="dx-muted"> / </span><span class="dx-flag">{{ e.payroll or 0 }}</span>
+            {% else %}<span class="dx-ok">None</span>{% endif %}
+          </td>
+        </tr>
         {% endfor %}
-      </div>
-      {% else %}
-      <div class="dash-empty">No data yet</div>
-      {% endif %}
+        </tbody>
+      </table>
+      {% else %}<div class="dx-empty">No completed cycles yet</div>{% endif %}
+    </div>
+
+    <div class="dx-panel card">
+      <div class="dx-panel-head"><div class="dx-panel-title">By entity</div></div>
+      {% if stats.byEntity %}
+      <table class="dx-table">
+        <thead><tr><th>Entity</th><th class="r">Cycles</th><th class="r">Amount</th></tr></thead>
+        <tbody>
+        {% for e in stats.byEntity %}
+        <tr>
+          <td><span class="entity-badge">{{ e.entity }}</span></td>
+          <td class="r">{{ e.count }}</td>
+          <td class="r"><div class="dx-money"><span class="dx-ccy">{{ CUR_PREFIX.get(e.currency, e.currency or 'RM') }}</span><span class="dx-amt">{{ fmt(e.total) }}</span></div></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="dx-empty">No completed cycles yet</div>{% endif %}
     </div>
   </div>
 
+  {# ── Recent cases ── #}
   {% if recent_cases %}
-  <div class="dash-panel card" style="margin-top:20px">
-    <div class="dash-panel-title">Recent Cases</div>
-    <div class="dash-activity">
+  <div class="dx-panel card">
+    <div class="dx-panel-head"><div class="dx-panel-title">Recent cases</div></div>
+    <table class="dx-table dx-click">
+      <thead><tr><th>Reference</th><th>Entity</th><th>Period</th><th>Status</th><th class="r">Amount</th><th>Uploaded by</th><th class="r">Date</th></tr></thead>
+      <tbody>
       {% for c in recent_cases %}
-      <div class="dash-activity-row" style="cursor:pointer"
-           hx-get="/cases/{{ c.id }}" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML">
-        <div class="dash-activity-left">
-          <span class="badge {% if c.status == 'zoho_posted' %}badge-success{% elif 'reject' in c.status %}badge-danger{% elif 'approv' in c.status %}badge-warning{% else %}badge-neutral{% endif %}">
-            {{ c.status.replace('_',' ').title() }}
-          </span>
-          <span class="dash-activity-ref">{{ c.reference }}</span>
-          <span class="dash-activity-entity">{{ c.entity_name or c.entity }}</span>
-        </div>
-        <div class="dash-activity-right">
-          {% if c.check_data and c.check_data.ctcTotal %}
-          <span class="dash-activity-amount">{{ c.currencyPrefix|default('RM') }} {{ fmt(c.check_data.ctcTotal) }}</span>
-          {% endif %}
-          <span class="dash-activity-by">{{ c.uploaded_by_name }}</span>
-          <span class="dash-activity-date">{{ fmt_date(c.uploaded_at) }}</span>
-        </div>
-      </div>
+      <tr hx-get="/cases/{{ c.id }}" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML">
+        <td><span class="dx-ref">{{ c.reference }}</span></td>
+        <td>{{ c.entity_name or c.entity }}</td>
+        <td>{% set per = (c.period or '')|string %}{% if per[:6].isdigit() %}{{ month_label(per[:4] ~ '-' ~ per[4:6]) }}{% if per[6:] %} <span class="dx-muted">{{ per[6:].lstrip('-') }}</span>{% endif %}{% else %}{{ per or '—' }}{% endif %}</td>
+        <td>{{ status_badge(c.status or '') }}</td>
+        <td class="r dx-num-cell">{% if c.check_data and c.check_data.ctcTotal %}{{ c.currencyPrefix|default('RM') }} {{ fmt(c.check_data.ctcTotal) }}{% else %}<span class="dx-muted">—</span>{% endif %}</td>
+        <td>{{ c.uploaded_by_name or '—' }}</td>
+        <td class="r dx-muted">{{ fmt_date(c.uploaded_at) }}</td>
+      </tr>
       {% endfor %}
-    </div>
+      </tbody>
+    </table>
   </div>
   {% endif %}
 
+  {# ── Recent journal posts ── #}
   {% if posts %}
-  <div class="dash-panel card" style="margin-top:20px">
-    <div class="dash-panel-title">Recent Journal Posts</div>
-    <div class="dash-activity">
+  <div class="dx-panel card">
+    <div class="dx-panel-head"><div class="dx-panel-title">Recent journal posts</div></div>
+    <table class="dx-table">
+      <thead><tr><th>Reference</th><th>Module</th><th>Entity</th><th class="r">Amount</th><th>Posted by</th><th class="r">Date</th></tr></thead>
+      <tbody>
       {% for p in posts %}
-      <div class="dash-activity-row">
-        <div class="dash-activity-left">
-          <span class="badge {% if p.module == 'payroll' %}badge-info{% else %}badge-neutral{% endif %}">
-            {{ 'Payroll' if p.module == 'payroll' else 'CSI' }}
-          </span>
-          <span class="dash-activity-ref">{{ p.reference_number }}</span>
-          <span class="dash-activity-entity">{{ p.entity }}</span>
-        </div>
-        <div class="dash-activity-right">
-          <span class="dash-activity-amount">{{ p.currencyPrefix|default('RM') }} {{ fmt(p.total_amount) }}</span>
-          <span class="dash-activity-by">{{ p.posted_by_name }}</span>
-          <span class="dash-activity-date">{{ fmt_date(p.posted_at) }}</span>
-        </div>
-      </div>
+      <tr>
+        <td><span class="dx-ref">{{ p.reference_number }}</span></td>
+        <td><span class="badge {% if p.module == 'payroll' %}badge-info{% else %}badge-neutral{% endif %}">{{ 'Payroll' if p.module == 'payroll' else 'CSI' }}</span></td>
+        <td>{{ p.entity }}</td>
+        <td class="r dx-num-cell">{{ p.currencyPrefix|default('RM') }} {{ fmt(p.total_amount) }}</td>
+        <td>{{ p.posted_by_name or '—' }}</td>
+        <td class="r dx-muted">{{ fmt_date(p.posted_at) }}</td>
+      </tr>
       {% endfor %}
-    </div>
+      </tbody>
+    </table>
   </div>
   {% endif %}
 </div>

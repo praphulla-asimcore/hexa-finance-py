@@ -1,0 +1,66 @@
+/* Dashboard (.dx-*). Scoped to the dashboard page. */
+.dx{max-width:1200px}
+.dx-head{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:18px}
+.dx .card{border-radius:16px}
+
+/* Headline strip */
+.dx-strip{display:grid;grid-template-columns:repeat(4,1fr);padding:0;margin-bottom:18px;overflow:hidden}
+.dx-stat{padding:18px 22px;border-left:1px solid rgba(85,17,215,0.08);min-width:0}
+.dx-stat:first-child{border-left:0}
+.dx-label{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted)}
+.dx-num{font-size:26px;font-weight:700;color:var(--text-primary);line-height:1.15;margin:6px 0 8px;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.dx-sub{display:flex;flex-direction:column;gap:2px}
+.dx-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dx-dot-csi{background:#5511D7}.dx-dot-payroll{background:#FA0E86}.dx-dot-statutory{background:#0013FF}
+@media(max-width:900px){.dx-strip{grid-template-columns:repeat(2,1fr)}.dx-stat:nth-child(3){border-left:0}
+  .dx-stat:nth-child(n+3){border-top:1px solid rgba(85,17,215,0.08)}}
+
+/* Money as aligned rows: small currency code, tabular amount */
+.dx-money{display:flex;justify-content:space-between;gap:10px;font-size:12.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.r .dx-money{justify-content:flex-end}
+.dx-ccy{color:var(--text-muted);font-weight:600;font-size:11px;min-width:30px}
+.dx-amt{color:var(--text-primary);font-weight:600}
+.dx-muted{color:var(--text-muted)}
+
+/* Panels */
+.dx-panel{padding:18px 22px;margin-bottom:18px}
+.dx-panel-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.dx-panel-title{font-size:14px;font-weight:700;color:var(--text-primary)}
+.dx-link{font-size:12.5px;font-weight:600;color:var(--hx-violet,#5511D7);text-decoration:none}
+.dx-link:hover{text-decoration:underline}
+.dx-legend{font-size:11.5px;color:var(--text-muted)}
+.dx-empty{font-size:13px;color:var(--text-muted);padding:22px 0;text-align:center}
+.dx-grid{display:grid;grid-template-columns:3fr 2fr;gap:18px}
+.dx-grid .dx-panel{margin-bottom:18px}
+@media(max-width:900px){.dx-grid{grid-template-columns:1fr}}
+
+/* Vendor bills to-do */
+.dx-ap{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media(max-width:900px){.dx-ap{grid-template-columns:repeat(2,1fr)}}
+.dx-ap-item{display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:12px;text-decoration:none;
+  border:1px solid rgba(85,17,215,0.08);background:rgba(255,255,255,0.45);transition:background .15s,border-color .15s}
+.dx-ap-item:hover{background:rgba(255,255,255,0.85);border-color:rgba(85,17,215,0.22)}
+.dx-ap-n{font-size:20px;font-weight:700;min-width:28px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.dx-ap-item.is-live .dx-ap-n{color:var(--hx-violet,#5511D7)}
+.dx-ap-item.is-alert .dx-ap-n{color:#dc2626}
+.dx-ap-text{display:flex;flex-direction:column;min-width:0}
+.dx-ap-label{font-size:12.5px;font-weight:600;color:var(--text-secondary)}
+.dx-ap-note{font-size:11.5px;color:var(--text-muted)}
+.dx-ap-note.is-alert{color:#dc2626}
+
+/* Tables */
+.dx-table{width:100%;border-collapse:collapse;font-size:13px}
+.dx-table th{font-size:11px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;
+  padding:8px 10px;border-bottom:1px solid rgba(85,17,215,0.12);text-align:left;background:transparent}
+.dx-table td{padding:10px;border-bottom:1px solid rgba(85,17,215,0.06);vertical-align:top;color:var(--text-primary)}
+.dx-table tr:last-child td{border-bottom:0}
+.dx-table th.r,.dx-table td.r{text-align:right}
+.dx-click tbody tr{cursor:pointer}
+.dx-table tbody tr:hover td{background:rgba(85,17,215,0.035)}
+.dx-strong{font-weight:600}
+.dx-bar{height:4px;border-radius:99px;background:rgba(85,17,215,0.08);margin-top:6px;max-width:160px;overflow:hidden}
+.dx-bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#AC0FAD,#5511D7)}
+.dx-num-cell{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
+.dx-ref{font-family:'SF Mono','Fira Code',monospace;font-size:12px;font-weight:600;color:var(--hx-violet,#5511D7)}
+.dx-flag{color:#b45309;font-weight:600}
+.dx-ok{color:#16a34a;font-size:12px}

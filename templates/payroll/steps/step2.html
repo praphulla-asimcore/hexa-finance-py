@@ -14,8 +14,9 @@
 
   {% if kase.status == 'documents_pending_review' %}
   <div class="pf-action-zone">
-    <p class="pf-action-desc">Click <strong>Document Sighted</strong> or <strong>Document Missing</strong> for each consultant.
-       Once all consultants are marked the check file is generated automatically.</p>
+    <p class="pf-action-desc">Check every consultant and amount below, tick them (or <strong>Tick all</strong>) and press
+       <strong>Sight ticked</strong>. Tick anyone whose documents are not in order and press <strong>Mark ticked missing</strong> instead.
+       Once every consultant is marked, the check data is built and you can generate the check file.</p>
 
     {# Progress counter #}
     {% set sp = sighting_progress %}
@@ -34,110 +35,122 @@
       {% endif %}
     </div>
 
-    {% if sp and sp.marked < sp.total %}
-    <div style="margin-bottom:16px">
-      <button type="button" id="sight-all-trigger" class="btn btn-primary"
-          style="background:#059669;border-color:#059669"
-          onclick="document.getElementById('sight-all-trigger').style.display='none';
-                   document.getElementById('sight-all-confirm').style.display='flex';">
-        ✓ Sight All ({{ sp.total - sp.marked }} remaining)
-      </button>
-      <div id="sight-all-confirm" style="display:none;flex-direction:column;gap:8px;margin-top:8px;padding:12px 14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;max-width:480px">
-        <p style="margin:0;font-size:12px;color:#065f46">
-          Mark all {{ sp.total - sp.marked }} remaining consultant(s) as <strong>Document Sighted</strong>? This skips individual review — only use it once documents have genuinely been checked for everyone left.
-        </p>
-        <div style="display:flex;gap:8px">
-          <button class="btn btn-primary" style="background:#059669;border-color:#059669"
-              hx-post="/cases/{{ kase.id }}/sight-all-consultants"
-              hx-target="#case-detail-inner"
-              hx-swap="innerHTML"
-              hx-indicator=".spinner">
-            <span class="spinner htmx-indicator"></span>
-            Yes, Sight All
-          </button>
-          <button type="button" class="btn btn-secondary"
-              onclick="document.getElementById('sight-all-confirm').style.display='none';
-                       document.getElementById('sight-all-trigger').style.display='inline-flex';">
-            Cancel
-          </button>
-        </div>
-      </div>
+    {% set ct = csi_table or {} %}
+    {% set rows = ct.rows or [] %}
+    {% set tot = ct.totals or {} %}
+    {% if rows %}
+    {% set multi_ent = tot.entities and tot.entities|length > 1 %}
+    {% include "payroll/steps/_csi_table_css.html" %}
+
+    {# Totals the preparer checks before sighting #}
+    <div class="csi-sum">
+      <div><span>Consultants</span><strong>{{ tot.count }}</strong></div>
+      <div><span>Gross salary</span><strong>{{ fmt_rm(tot.gross) }}</strong></div>
+      <div><span>Net salary (to bank)</span><strong>{{ fmt_rm(tot.net) }}</strong></div>
+      <div><span>Total CTC</span><strong>{{ fmt_rm(tot.ctc) }}</strong></div>
+      {% if tot.billing %}<div><span>Client billing</span><strong>{{ fmt_rm(tot.billing) }}</strong></div>{% endif %}
+    </div>
+    {% if tot.entities and tot.entities|length > 1 %}
+    <div class="csi-ents">
+      {% for name, e in tot.entities.items() %}
+      <span class="csi-ent"><b>{{ name }}</b> {{ e.count }} · net {{ fmt_rm(e.net) }} · CTC {{ fmt_rm(e.ctc) }}</span>
+      {% endfor %}
     </div>
     {% endif %}
 
-    {% for g in consultant_docs %}
-    {% set sr = sighting_map.get(g.consultant_id) if sighting_map else none %}
-    <div class="pf-detail-card" style="margin-bottom:10px">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:8px">
-        <div>
-          <div class="pf-detail-card-title" style="margin-bottom:2px">{{ g.consultant_name }}</div>
-          <div style="font-size:11px;color:var(--text-muted)">
-            {{ g.consultant_id }}
-            {% if g.entity %}&nbsp;·&nbsp;{{ g.entity }}{% endif %}
-            {% if g.cost_centre %}&nbsp;·&nbsp;{{ g.cost_centre }}{% endif %}
-          </div>
+    <form id="csi-sight-form" onsubmit="return false">
+      <div class="csi-bar">
+        <label class="csi-all"><input type="checkbox" id="csi-check-all" onchange="csiCheckAll(this.checked)">
+          Tick all</label>
+        <input type="search" class="csi-search" placeholder="Search name, ID or client" oninput="csiFilter(this.value)">
+        <span class="csi-count" id="csi-count">0 ticked</span>
+        <div class="csi-actions">
+          <button type="button" class="btn btn-primary btn-sm csi-btn-sight" id="csi-sight-btn" disabled
+                  hx-post="/cases/{{ kase.id }}/sight-selected" hx-vals='{"status":"sighted"}' hx-include="#csi-sight-form"
+                  hx-target="#case-detail-inner" hx-swap="innerHTML" hx-indicator=".spinner">
+            <span class="spinner htmx-indicator"></span> ✓ Sight ticked
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm csi-btn-missing" id="csi-missing-btn" disabled
+                  hx-post="/cases/{{ kase.id }}/sight-selected" hx-vals='{"status":"missing"}' hx-include="#csi-sight-form"
+                  hx-target="#case-detail-inner" hx-swap="innerHTML"
+                  hx-confirm="Mark the ticked consultants as Document Missing? They will be held out of the bank file until their documents are resubmitted.">
+            ✗ Mark ticked missing
+          </button>
         </div>
-
-        {% if sr is none %}
-        {# Not yet marked — show both action buttons #}
-        <div style="display:flex;gap:8px;flex-shrink:0">
-          <form hx-post="/cases/{{ kase.id }}/sight-consultant"
-                hx-target="#case-detail-inner" hx-swap="innerHTML" hx-indicator=".spinner">
-            <input type="hidden" name="consultant_id" value="{{ g.consultant_id }}">
-            <button type="submit" class="btn btn-primary"
-                    style="padding:5px 12px;font-size:12px;background:#059669;border-color:#059669">
-              <span class="spinner htmx-indicator"></span> ✓ Document Sighted
-            </button>
-          </form>
-          <form hx-post="/cases/{{ kase.id }}/mark-missing"
-                hx-target="#case-detail-inner" hx-swap="innerHTML" hx-indicator=".spinner">
-            <input type="hidden" name="consultant_id" value="{{ g.consultant_id }}">
-            <button type="submit" class="btn btn-secondary"
-                    style="padding:5px 12px;font-size:12px;color:#b91c1c;border-color:#fca5a5">
-              <span class="spinner htmx-indicator"></span> ✗ Document Missing
-            </button>
-          </form>
-        </div>
-
-        {% elif sr.status == 'sighted' %}
-        {# Already sighted #}
-        <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
-          <span style="font-size:12px;color:#065f46;background:#d1fae5;padding:3px 10px;border-radius:10px;font-weight:600">
-            ✓ Sighted
-          </span>
-          <span style="font-size:11px;color:var(--text-muted)">{{ sr.sighted_by }} · {{ sr.sighted_at[:16].replace('T',' ') if sr.sighted_at else '' }}</span>
-          <form hx-post="/cases/{{ kase.id }}/mark-missing"
-                hx-target="#case-detail-inner" hx-swap="innerHTML" hx-indicator=".spinner">
-            <input type="hidden" name="consultant_id" value="{{ g.consultant_id }}">
-            <button type="submit" class="btn btn-secondary"
-                    style="padding:2px 8px;font-size:11px;color:#6b7280;border-color:#d1d5db">
-              Change to Missing
-            </button>
-          </form>
-        </div>
-
-        {% else %}
-        {# Already marked missing #}
-        <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
-          <span style="font-size:12px;color:#b91c1c;background:#fee2e2;padding:3px 10px;border-radius:10px;font-weight:600">
-            ✗ Missing
-          </span>
-          <span style="font-size:11px;color:var(--text-muted)">{{ sr.sighted_by }} · {{ sr.sighted_at[:16].replace('T',' ') if sr.sighted_at else '' }}</span>
-          <form hx-post="/cases/{{ kase.id }}/sight-consultant"
-                hx-target="#case-detail-inner" hx-swap="innerHTML" hx-indicator=".spinner">
-            <input type="hidden" name="consultant_id" value="{{ g.consultant_id }}">
-            <button type="submit" class="btn btn-secondary"
-                    style="padding:2px 8px;font-size:11px;color:#6b7280;border-color:#d1d5db">
-              Change to Sighted
-            </button>
-          </form>
-        </div>
-        {% endif %}
       </div>
-    </div>
+
+      <div class="csi-wrap">
+        <table class="csi-table">
+          <thead><tr>
+            <th class="c"></th><th>Consultant</th><th>Client</th>{% if multi_ent %}<th>Entity</th>{% endif %}
+            <th class="r">Gross</th><th class="r">Net (bank)</th><th class="r">CTC</th>
+            <th class="c">Bank</th><th>Docs</th><th>Sighting</th>
+          </tr></thead>
+          <tbody>
+          {% for r in rows %}
+          <tr class="csi-row {% if r.status %}is-{{ r.status }}{% endif %}"
+              data-q="{{ (r.name ~ ' ' ~ r.id ~ ' ' ~ r.client ~ ' ' ~ r.entity)|lower }}">
+            <td class="c"><input type="checkbox" name="consultant_ids" value="{{ r.id }}" class="csi-cb" onchange="csiCount()"></td>
+            <td class="csi-who"><div class="csi-name" title="{{ r.name }}">{{ r.name }}</div><div class="csi-sub">{{ r.id }}{% if r.category %} · {{ r.category }}{% endif %}</div></td>
+            <td class="csi-client"><div title="{{ r.client }}">{{ r.client or '—' }}</div>{% if r.clientType %}<span class="csi-tag">{{ r.clientType }}</span>{% endif %}</td>
+            {% if multi_ent %}<td>{{ r.entity or '—' }}</td>{% endif %}
+            <td class="r">{{ "{:,.2f}".format(r.gross) }}</td>
+            <td class="r csi-strong">{{ "{:,.2f}".format(r.net) }}</td>
+            <td class="r">{{ "{:,.2f}".format(r.ctc) }}</td>
+            <td class="c">{% if r.bank %}<span class="csi-ok">✓</span>{% else %}<span class="csi-bad" title="No bank account on file">✗</span>{% endif %}</td>
+            <td>{% if r.missingDocs %}<span class="csi-bad" title="Required by the client profile">Needs {{ r.missingDocs|join(', ') }}</span>
+                {% elif r.docCount %}<span class="csi-ok">{{ r.docCount }}</span>{% else %}<span class="csi-muted">—</span>{% endif %}</td>
+            <td>{% if r.status == 'sighted' %}<span class="csi-pill ok" title="{{ r.by }} · {{ r.at }}">✓ Sighted</span>
+                {% elif r.status == 'missing' %}<span class="csi-pill bad" title="{{ r.by }} · {{ r.at }}">✗ Missing</span>
+                {% else %}<span class="csi-pill">Not yet</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+          <tfoot><tr>
+            <td></td><td colspan="{{ 3 if multi_ent else 2 }}">Total · {{ tot.count }} consultants</td>
+            <td class="r">{{ "{:,.2f}".format(tot.gross) }}</td>
+            <td class="r">{{ "{:,.2f}".format(tot.net) }}</td>
+            <td class="r">{{ "{:,.2f}".format(tot.ctc) }}</td>
+            <td colspan="3"></td>
+          </tr></tfoot>
+        </table>
+      </div>
+    </form>
+    <script>
+    (function(){
+      function boxes(){ return Array.prototype.slice.call(document.querySelectorAll('#csi-sight-form .csi-cb')); }
+      window.csiCount = function(){
+        var all = boxes(), on = all.filter(function(b){ return b.checked; }).length;
+        document.getElementById('csi-count').textContent = on + ' ticked';
+        document.getElementById('csi-sight-btn').disabled = !on;
+        document.getElementById('csi-missing-btn').disabled = !on;
+        var visible = all.filter(function(b){ return b.closest('tr').style.display !== 'none'; });
+        var ca = document.getElementById('csi-check-all');
+        var pickable = visible.filter(function(b){ return !b.closest('tr').classList.contains('is-missing'); });
+        ca.checked = pickable.length > 0 && pickable.every(function(b){ return b.checked; });
+      };
+      window.csiCheckAll = function(on){
+        // Tick all never re-ticks a consultant already marked Missing: that was a
+        // deliberate call, so changing it takes an individual tick.
+        boxes().forEach(function(b){
+          var tr = b.closest('tr');
+          if (tr.style.display === 'none') return;
+          b.checked = on && !tr.classList.contains('is-missing');
+        });
+        csiCount();
+      };
+      window.csiFilter = function(q){
+        q = (q || '').toLowerCase().trim();
+        document.querySelectorAll('#csi-sight-form .csi-row').forEach(function(tr){
+          tr.style.display = (!q || tr.getAttribute('data-q').indexOf(q) !== -1) ? '' : 'none';
+        });
+        csiCount();
+      };
+    })();
+    </script>
     {% else %}
     <div class="pf-flags-card pf-flags-warn">No consultants found for this case.</div>
-    {% endfor %}
+    {% endif %}
   </div>
 
   {% else %}
