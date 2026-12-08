@@ -1,7 +1,7 @@
 import logging
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.exceptions import HTTPException
 from fastapi.templating import Jinja2Templates
 from pathlib import Path
@@ -41,6 +41,27 @@ app.include_router(hexaflow_events_sync.router)
 _AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/login", "/logout", "/accept-invite", "/api/auth/",
                       "/css/", "/hexa-logo.png", "/api/health")
 
+
+def _ap_tables_missing(request: Request, exc: Exception):
+    """The AP module's tables (db/ap_bills.sql) are not in the database yet:
+    say so instead of a bare 500."""
+    msg = ("The Vendor Bills module is not set up yet: its database tables are missing. "
+           "Run db/ap_bills.sql on the database, then reload.")
+    logging.getLogger("hexa").error("Missing table or column on %s: %s", request.url.path, exc)
+    if not (request.url.path.startswith(("/ap", "/api/ap/", "/api/jobs/ap-daily"))):
+        return Response("Internal Server Error", status_code=500)
+    if request.url.path.startswith("/api/"):
+        return JSONResponse({"error": msg, "errors": [msg]}, status_code=503)
+    return HTMLResponse(f"<div style='padding:40px;font-family:sans-serif'><h2>Vendor Bills</h2><p>{msg}</p></div>",
+                        status_code=503)
+
+
+try:
+    import psycopg
+    app.add_exception_handler(psycopg.errors.UndefinedTable, _ap_tables_missing)
+    app.add_exception_handler(psycopg.errors.UndefinedColumn, _ap_tables_missing)
+except ImportError:
+    pass
 
 @app.middleware("http")
 async def _ap_preparer_scope(request: Request, call_next):
