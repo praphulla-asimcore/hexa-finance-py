@@ -31,6 +31,18 @@ Income (a recovery) just lowers the client's Salary CTC debit.
 "THR (Already paid)" has no account in finance's entries — a row with one is
 refused rather than guessed.
 
+Accrual date (finance, 7 Dec 2026): Link Net and Applications (Amdocs) send
+their final payroll late, and Huawei ICs are paid at month end, so on a 25th
+payout their journals are dated the month's last day; every other client is
+dated the 25th. Any other cycle books everything on the month's last day.
+
+Currency (finance, 7 Dec 2026): people paid in USD (Subex/HSPL today) are
+accrued in USD, exactly as the payroll states it, at the payroll's MoF (KMK)
+rate, in their own journal per client — so the USD payment at the same rate
+clears Accrued Salaries and Wages to zero. Each line is the IDR figure ÷ the
+rate, to the cent; Accrued Salaries carries the exact USD net, and the Salary
+CTC line takes the sub-cent rounding so the journal balances.
+
 Not automated (no figures for them in the pay file or the feed): Huawei's
 "Accrued Salaries and Wages (Accrued in previous month)" and "Accrued
 liabilities - Huawei EOC (Accrued in previous month)" lines, and the HSPL
@@ -125,6 +137,9 @@ ID_REVENUE_ACCRUAL_CLIENTS: dict = {
     "ericsson":     ("Revenue - Ericsson",),
 }
 ID_INVOICED_CLIENTS = frozenset({"xfusion", "subex", "qualitykiosk", "multiplier", "hspl"})
+
+# Booked on the month's last day even on a 25th payout (finance, 7 Dec 2026).
+ID_MONTH_END_CLIENTS = frozenset({"link net", "amdocs", "applications"})
 
 # Statutory schedule → (employee-side key, employer-side key)
 ID_REMITTANCE: dict = {
@@ -260,9 +275,34 @@ def net_lines(signed: list) -> list:
     return [(k, "debit" if tot[k] > 0 else "credit", abs(tot[k])) for k in order if tot[k]]
 
 
+def month_end_accrual(client: str, is_ic: bool = False) -> bool:
+    """True when the client's accrual is dated the month's last day even on a
+    25th payout: Link Net, Applications (Amdocs) and the Huawei ICs."""
+    return is_ic or client_key(client) in ID_MONTH_END_CLIENTS
+
+
+def _usd_lines(signed: list, emp: dict) -> list:
+    """One person's IDR lines → USD at the row's rate, to the cent. The net
+    (Accrued Salaries) is the exact USD the bank pays."""
+    fx = float(emp.get("fxRate") or 0)
+    out = []
+    for k, a, label in signed:
+        if k == "accrued_salaries":
+            out.append((k, -_r2(emp.get("payNet")), label))
+        else:
+            out.append((k, _r2(a / fx), label))
+    diff = _r2(sum(a for _k, a, _l in out))
+    if diff:   # cent rounding: the Salary CTC line absorbs it
+        i = next(i for i, (k, _a, _l) in enumerate(out) if k.startswith("expense:"))
+        k, a, label = out[i]
+        out[i] = (k, _r2(a - diff), label)
+    return out
+
+
 def id_accrual_journals(people: list) -> tuple[list, list]:
-    """people → ([{"client", "person" (IC only), "lines": [(key, dc, amt)],
-    "carried"}], problems). One journal per client; Huawei ICs one each."""
+    """people → ([{"client", "person" (IC only), "currency", "fx", "monthEnd",
+    "lines": [(key, dc, amt)], "carried"}], problems). One journal per client
+    and pay currency; Huawei ICs one each. USD journals carry USD amounts."""
     groups: dict = {}
     problems = []
     for emp in people:
@@ -274,9 +314,22 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
         if not client:
             problems.append(f"{emp.get('name') or '?'}: no Project (client) on the row")
             continue
+        ccy = (emp.get("payCurrency") or "IDR").upper()
+        fx = 1.0
+        if ccy == "USD":
+            fx = float(emp.get("fxRate") or 0)
+            if fx <= 0:
+                problems.append(f"{emp.get('name') or '?'}: paid in USD but no MoF rate on the row")
+                continue
+            lines, carried = _usd_lines(lines, emp), _r2(carried / fx)
+        elif ccy != "IDR":
+            problems.append(f"{emp.get('name') or '?'}: pay currency {ccy} — PTHIT pays in IDR or USD only")
+            continue
         ic = expense_key(emp) == "expense:huawei ic"
-        gk = ("ic", emp.get("employeeId") or emp.get("name")) if ic else ("client", client_key(client))
-        g = groups.setdefault(gk, {"client": client, "person": emp if ic else None,
+        who = ("ic", emp.get("employeeId") or emp.get("name")) if ic else ("client", client_key(client))
+        gk = (*who, ccy, fx)
+        g = groups.setdefault(gk, {"client": client, "person": emp if ic else None, "currency": ccy, "fx": fx,
+                                   "monthEnd": month_end_accrual(client, ic),
                                    "signed": [], "carried": 0.0, "count": 0})
         g["signed"] += lines
         g["carried"] = _r2(g["carried"] + carried)
@@ -285,9 +338,10 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
     for g in groups.values():
         try:
             journals.append({"client": g["client"], "person": g["person"], "count": g["count"],
+                             "currency": g["currency"], "fx": g["fx"], "monthEnd": g["monthEnd"],
                              "carried": g["carried"], "lines": net_lines(g["signed"])})
         except ValueError as e:
-            problems.append(f"{g['client']}: {e}")
+            problems.append(f"{g['client']} ({g['currency']}): {e}")
     return journals, problems
 
 

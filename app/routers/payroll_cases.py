@@ -26,7 +26,7 @@ from app.services.zoho import (
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
 from app.services.id_accounting import (
     ID_ACCOUNT_IDS, ID_ACCOUNT_NAMES, ID_CLIENT_EXPENSE, ID_REVENUE_ACCRUAL_CLIENTS, ID_USD_CURRENCY_ID,
-    id_accrual_journals, id_person_lines, id_revenue_journals, resolve_id_accounts,
+    id_accrual_journals, id_person_lines, id_revenue_journals, month_end_accrual, resolve_id_accounts,
 )
 from app.services.bank_files import (
     generate_and_store_bank_files_payroll, get_bank_file_generator,
@@ -1010,6 +1010,17 @@ def _compute_journal_date(period_str: str) -> str:
     return f"{yr:04d}-{mo:02d}-{last:02d}"
 
 
+def _id_accrual_date(kase: dict, month_end: bool) -> str:
+    """PTHIT: the case's accrual date, except that Link Net, Applications
+    (Amdocs) and Huawei IC journals of a 25th payout go on the month's last
+    day (id_accounting.month_end_accrual)."""
+    date = _accrual_date(kase)
+    if month_end and date.endswith("-25"):
+        yr, mo = int(date[:4]), int(date[5:7])
+        return f"{yr:04d}-{mo:02d}-{calendar.monthrange(yr, mo)[1]:02d}"
+    return date
+
+
 def _period_mmm_yy(period_str: str) -> str:
     try:
         yr, mo, _cycle = _parse_period(period_str)
@@ -1508,30 +1519,39 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
     if err:
         return {"success": False, "error": err}
 
-    journal_ids, failed = [], []
+    journal_ids, failed, dates = [], [], set()
     for j in journals:
         client, person = j["client"], j["person"]
+        usd = j.get("currency") == "USD"
         who = (person.get("name") or "").strip() if person else ""
-        desc = (f"{entity_code}_CSI_{client}_IC_{who.replace(' ', '_')}_{mmm_yy}" if person
-                else f"{entity_code}_CSI_{client}_{mmm_yy}")
+        desc = ((f"{entity_code}_CSI_{client}_IC_{who.replace(' ', '_')}_{mmm_yy}" if person
+                 else f"{entity_code}_CSI_{client}_{mmm_yy}") + ("_USD" if usd else ""))
         option = tag_options.get(client.lower()) if cust_tag else None
         extra = {**({"customer_id": contacts.get(who.lower())} if person else {}),
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
+        date = _id_accrual_date(kase, j.get("monthEnd", False))
+        dates.add(date)
+        payload = {
+            "journal_date":     date,
+            "reference_number": (f"ACCR-{kase['period']}-{entity_code}-{_id_slug(who or client)}"
+                                 f"{'-USD' if usd else ''}-{str(kase['id'])[-8:]}"),
+            "notes": (f"CSI Payroll Accrual – {kase.get('period')} – {client}"
+                      + (f" IC – {who}" if person else f" – {j['count']} consultant(s)")
+                      + (f" – USD at MoF rate {j['fx']:,.4f}" if usd else "")
+                      + f" – Ref: {kase['reference']}"),
+            "line_items": [{"account_id": ids[k], "debit_or_credit": dc, "amount": amt,
+                            "description": f"{desc} – {_id_account_label(k)}", **extra}
+                           for k, dc, amt in j["lines"]],
+        }
+        if usd:
+            payload.update({"currency_id": ID_USD_CURRENCY_ID, "exchange_rate": j["fx"]})
         try:
-            journal = await post_journal_entry(org_id, {
-                "journal_date":     journal_date,
-                "reference_number": f"ACCR-{kase['period']}-{entity_code}-{_id_slug(who or client)}-{str(kase['id'])[-8:]}",
-                "notes": (f"CSI Payroll Accrual – {kase.get('period')} – {client}"
-                          + (f" IC – {who}" if person else f" – {j['count']} consultant(s)")
-                          + f" – Ref: {kase['reference']}"),
-                "line_items": [{"account_id": ids[k], "debit_or_credit": dc, "amount": amt,
-                                "description": f"{desc} – {_id_account_label(k)}", **extra}
-                               for k, dc, amt in j["lines"]],
-            })
+            journal = await post_journal_entry(org_id, payload)
             if journal.get("journal_id"):
                 journal_ids.append(journal["journal_id"])
         except Exception as e:
-            failed.append({"client": client + (f" IC {who}" if person else ""), "error": str(e)})
+            failed.append({"client": client + (f" IC {who}" if person else "") + (" (USD)" if usd else ""),
+                           "error": str(e)})
 
     if not journal_ids:
         return {"success": False, "failed": failed,
@@ -1541,8 +1561,10 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
         "zoho_journal_ids": journal_ids,
     }).eq("id", kase["id"]).execute()
     return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
-            "failed": failed, "skipped": 0, "journal_date": journal_date,
-            "carriedToNextMonth": _round2(sum(j["carried"] for j in journals))}
+            "failed": failed, "skipped": 0, "journal_date": max(dates) if dates else journal_date,
+            "journal_dates": sorted(dates),
+            # IDR-equivalent, whatever currency each journal was posted in
+            "carriedToNextMonth": _round2(sum(j["carried"] * j.get("fx", 1.0) for j in journals))}
 
 
 async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
@@ -1586,7 +1608,8 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
         try:
             journal = await post_journal_entry(org_id, {
-                "journal_date":     journal_date,
+                # Same date as the client's cost accrual (Huawei ICs bill under Huawei).
+                "journal_date":     _id_accrual_date(kase, month_end_accrual(client)),
                 "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(client)}-{str(kase['id'])[-8:]}",
                 "notes": f"Revenue Accrual – {kase.get('period')} – {client} – {j['count']} consultant(s) – Ref: {kase['reference']}",
                 "line_items": [

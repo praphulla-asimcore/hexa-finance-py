@@ -510,3 +510,70 @@ def test_mandiri_validator_catches_a_tampered_file():
 def test_mandiri_bank_codes(name, mandiri, code):
     assert bf.is_bank_mandiri(name) is mandiri
     assert bf.mandiri_bank_code(name) == code
+
+
+# ── Finance, 7 Dec 2026: USD accrual for USD payees; month-end clients ───────
+def test_usd_payees_are_accrued_in_usd_at_the_mof_rate(entities):
+    journals, problems = ida.id_accrual_journals(list(_people(entities).values()))
+    assert problems == []
+    subex = next(j for j in journals if j["client"] == "SUBEX")
+    assert subex["currency"] == "USD" and subex["fx"] == FX
+    lines = _by_name(subex["lines"])
+    assert lines["Income Tax Payable - PPH21"] == ("credit", 578 + 944)          # as the payroll states it
+    assert lines["Consultant Salary Advance"] == ("credit", 666.67)
+    assert lines["Accrued Salaries and Wages"] == ("credit", round(2355.28 + 2538.96, 2))
+    dr = round(sum(a for _k, dc, a in subex["lines"] if dc == "debit"), 2)
+    cr = round(sum(a for _k, dc, a in subex["lines"] if dc == "credit"), 2)
+    assert dr == cr
+    assert all(j["currency"] == "IDR" for j in journals if j["client"] != "SUBEX")
+
+
+def test_usd_accrual_and_payment_post_in_usd_and_clear_each_other(monkeypatch, entities):
+    posted = []
+    _zoho(monkeypatch, posted)
+    asyncio.run(pc._auto_book_accruals(_case(entities), _DB()))
+    accr = next(p for p in posted if p.get("currency_id"))
+    assert accr["exchange_rate"] == FX and accr["reference_number"].endswith("-USD-0000abcd")
+    accrued_cr = sum(l["amount"] for l in accr["line_items"]
+                     if l["account_id"] == ida.ID_ACCOUNT_IDS["accrued_salaries"])
+    posted.clear()
+    asyncio.run(pc._auto_book_payment(_case(entities, payment_date="2026-10-01"), _DB()))
+    pay = next(p for p in posted if p.get("currency_id"))
+    assert pay["exchange_rate"] == FX
+    assert pay["line_items"][0]["amount"] == round(accrued_cr, 2)     # Accrued Salaries cleared to zero
+
+
+def test_25th_payout_dates_link_net_amdocs_and_huawei_ics_at_month_end(monkeypatch, entities):
+    posted = []
+    _zoho(monkeypatch, posted)
+    extra = [{"sheetName": c, "employees": [
+        {"name": f"{c} P", "employeeId": f"E-{c}", "costCentre": c, "grossSalary": 1000, "netSalary": 1000,
+         "totalBilling": 1500}]} for c in ("Link Net", "Amdocs")]
+    kase = _case(entities + extra, period="202611-25th")
+    res = asyncio.run(pc._auto_book_accruals(kase, _DB()))
+    assert res["success"], res
+    by_desc = {p["line_items"][0]["description"].split(" – ")[0]: p["journal_date"] for p in posted}
+    assert by_desc["PTHIT_CSI_HUAWEI_Nov'26"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_xFusion_Nov'26"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_SUBEX_Nov'26_USD"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_HUAWEI_IC_Ika_Contractor_Nov'26"] == "2026-11-30"
+    assert by_desc["PTHIT_CSI_Link Net_Nov'26"] == "2026-11-30"
+    assert by_desc["PTHIT_CSI_Amdocs_Nov'26"] == "2026-11-30"
+    assert res["journal_dates"] == ["2026-11-25", "2026-11-30"]
+
+    posted.clear()
+    kase["parsed_data"]["entities"].append(
+        {"sheetName": "HUAWEI", "employees": [{"name": "H", "costCentre": "HUAWEI", "totalBilling": 900}]})
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert res["success"], res
+    dates = {p["line_items"][1]["account_id"]: p["journal_date"] for p in posted}
+    assert dates == {"A-RH": "2026-11-25", "A-RA": "2026-11-30"}   # revenue dated like its cost
+
+
+def test_mercans_is_a_client_found_by_name():
+    emp = {"name": "M", "employeeId": "M1", "costCentre": "Mercans", "grossSalary": 100, "netSalary": 100}
+    journals, problems = ida.id_accrual_journals([emp])
+    assert problems == [] and journals[0]["lines"][0][0] == "expense:mercans"
+    assert not journals[0]["monthEnd"]                               # Mercans accrues on the 25th
+    ids, problems = ida.resolve_id_accounts([{"id": "MC", "name": "Salary CTC - Mercans"}], ["expense:mercans"])
+    assert ids == {"expense:mercans": "MC"} and problems == []
