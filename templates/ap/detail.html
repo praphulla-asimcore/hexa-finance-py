@@ -27,7 +27,12 @@
   <div class="card" style="margin-bottom:16px">
     <table class="bene-table">
       <tr><td style="width:200px;color:var(--text-muted)">Vendor invoice</td><td>{{ req.invoice_number }} dated {{ (req.invoice_date or '')[:10] }}, due {{ (req.due_date or '')[:10] }}</td></tr>
-      <tr><td style="color:var(--text-muted)">Amount</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
+      {% if req.tax_total or req.wht_amount %}
+      <tr><td style="color:var(--text-muted)">Invoice total</td><td>{{ money(req.currency, req.gross_amount) }} (before tax {{ money(req.currency, req.subtotal) }}, tax {{ money(req.currency, req.tax_total or 0) }})</td></tr>
+      {% if req.wht_amount %}<tr><td style="color:var(--text-muted)">Withholding tax</td><td>{{ req.wht_label }} − {{ money(req.currency, req.wht_amount) }} → {{ req.wht_account_name }}</td></tr>{% endif %}
+      {% endif %}
+      {% if req.tags %}<tr><td style="color:var(--text-muted)">Reporting tags</td><td>{% for t in req.tags %}{{ t.tag_name }}: {{ t.option_name }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
+      <tr><td style="color:var(--text-muted)">Due to vendor</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
         {% if req.exchange_rate %} · rate {{ req.exchange_rate }} → {{ money(base_currency, req.total_base) }}{% endif %}</td></tr>
       {% if req.amount_check %}{% set ck = req.amount_check %}
       <tr><td style="color:var(--text-muted)">Invoice check</td><td><span class="badge badge-{% if ck.status == 'match' %}success{% elif ck.status == 'mismatch' %}danger{% else %}warning{% endif %}">{{ ck.status }}</span> {{ ck.message }}</td></tr>{% endif %}
@@ -50,9 +55,9 @@
   <div class="card" style="margin-bottom:16px">
     <h3 style="margin:0 0 8px">Bill lines</h3>
     <table class="bene-table">
-      <thead><tr><th>Account</th><th>Description</th><th style="text-align:right">Amount</th></tr></thead>
+      <thead><tr><th>Account</th><th>Description</th><th>Tax</th><th style="text-align:right">Amount</th></tr></thead>
       <tbody>{% for l in req.lines %}
-        <tr><td>{{ l.account_name }}</td><td>{{ l.description }}</td><td style="text-align:right">{{ money(req.currency, l.amount) }}</td></tr>
+        <tr><td>{{ l.account_name }}</td><td>{{ l.description }}</td><td>{% if l.tax_name %}{{ l.tax_name }} {{ money(req.currency, l.tax_amount) }}{% else %}—{% endif %}</td><td style="text-align:right">{{ money(req.currency, l.amount) }}</td></tr>
       {% endfor %}</tbody>
     </table>
   </div>

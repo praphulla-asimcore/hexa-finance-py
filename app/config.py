@@ -164,6 +164,44 @@ AP_FINAL_APPROVAL_LIMIT: dict = {
 # Who approves an AP payment batch (one per entity and payout date) before
 # its bank file can be downloaded. None → APPROVERS["director"], as payroll.
 AP_PAYMENT_APPROVER: dict | None = None
+# Withholding tax on vendor bills, by entity country. The tax withheld is
+# booked as a negative line on the Zoho bill to the first account in
+# "accounts" that exists in the entity's Zoho (looked up by name), so the
+# bill — and the payment — is the net amount due to the vendor; the
+# withheld tax sits in that payable account until it is paid to the tax
+# office. Base = the bill's amount before input tax.
+# Rates as commonly applied — TO CONFIRM WITH TAX before go-live, along
+# with the account names in each entity's Zoho.
+AP_WHT_TYPES: dict = {
+    "ID": [
+        {"code": "PPH23_2", "label": "PPh 23 — services 2%", "rate": 2.0, "accounts": ["PPh 23 Payable", "Tax Payable - PPh 23"]},
+        {"code": "PPH23_4", "label": "PPh 23 — services, vendor without NPWP 4%", "rate": 4.0, "accounts": ["PPh 23 Payable", "Tax Payable - PPh 23"]},
+        {"code": "PPH23_15", "label": "PPh 23 — royalty / dividend 15%", "rate": 15.0, "accounts": ["PPh 23 Payable", "Tax Payable - PPh 23"]},
+        {"code": "PPH4_2_10", "label": "PPh 4(2) — rent of land / building 10%", "rate": 10.0, "accounts": ["PPh 4(2) Payable", "Tax Payable - PPh 4(2)"]},
+        {"code": "PPH26_20", "label": "PPh 26 — foreign vendor 20%", "rate": 20.0, "accounts": ["PPh 26 Payable", "Tax Payable - PPh 26"]},
+    ],
+    "NP": [
+        {"code": "TDS_1_5", "label": "TDS — service, VAT-registered vendor 1.5%", "rate": 1.5, "accounts": ["TDS Payable"]},
+        {"code": "TDS_15", "label": "TDS — service, non-VAT vendor 15%", "rate": 15.0, "accounts": ["TDS Payable"]},
+        {"code": "TDS_10_RENT", "label": "TDS — rent 10%", "rate": 10.0, "accounts": ["TDS Payable"]},
+    ],
+    "MY": [
+        {"code": "WHT_109B_10", "label": "WHT s.109B — non-resident services 10%", "rate": 10.0, "accounts": ["Withholding Tax Payable"]},
+        {"code": "WHT_109_10", "label": "WHT s.109 — royalty / interest 10%", "rate": 10.0, "accounts": ["Withholding Tax Payable"]},
+        {"code": "WHT_107D_2", "label": "WHT s.107D — agent commission 2%", "rate": 2.0, "accounts": ["Withholding Tax Payable"]},
+    ],
+    "PH": [
+        {"code": "EWT_2", "label": "EWT — services 2%", "rate": 2.0, "accounts": ["Expanded Withholding Tax Payable", "EWT Payable"]},
+        {"code": "EWT_5_RENT", "label": "EWT — rent 5%", "rate": 5.0, "accounts": ["Expanded Withholding Tax Payable", "EWT Payable"]},
+        {"code": "EWT_10_PROF", "label": "EWT — professional fees 10%", "rate": 10.0, "accounts": ["Expanded Withholding Tax Payable", "EWT Payable"]},
+    ],
+    "MM": [
+        {"code": "WHT_MM_2", "label": "WHT — resident vendor services 2%", "rate": 2.0, "accounts": ["Withholding Tax Payable"]},
+    ],
+    "SG": [
+        {"code": "WHT_SG_17", "label": "WHT s.12(7) — non-resident services 17%", "rate": 17.0, "accounts": ["Withholding Tax Payable"]},
+    ],
+}
 AP_FUND_TYPES: dict = {
     "eor": "EOR", "operational": "Operational", "project": "Project",
     "ipo": "IPO", "statutory": "Statutory",

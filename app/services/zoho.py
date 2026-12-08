@@ -395,6 +395,82 @@ async def create_vendor_payment(org_id: str, payload: dict) -> dict:
     return data.get("vendorpayment", {})
 
 
+async def _get(org_id: str, path: str, params: dict | None = None) -> dict:
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(f"{_zoho_base()}{path}", headers={"Authorization": f"Zoho-oauthtoken {token}"},
+                                params={"organization_id": str(org_id).strip(), **(params or {})})
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho error on {path} [{data.get('code')}]: {data.get('message')}")
+    return data
+
+
+async def _post(org_id: str, path: str, payload: dict) -> dict:
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(f"{_zoho_base()}{path}",
+                                 headers={"Authorization": f"Zoho-oauthtoken {token}", "Content-Type": "application/json"},
+                                 params={"organization_id": str(org_id).strip()}, json=payload)
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho error on {path} [{data.get('code')}]: {data.get('message')}")
+    return data
+
+
+async def fetch_taxes(org_id: str) -> list[dict]:
+    """Active taxes of the org: [{id, name, rate}] (AP bill lines)."""
+    data = await _get(org_id, "/settings/taxes")
+    return [{"id": t["tax_id"], "name": t.get("tax_name", ""), "rate": float(t.get("tax_percentage") or 0)}
+            for t in data.get("taxes", []) if not t.get("is_inactive") and t.get("status", "active") == "active"]
+
+
+async def fetch_tags_with_options(org_id: str) -> list[dict]:
+    """Reporting tags with option ids: [{tag_id, tag_name, options: [{id, name}]}]."""
+    out = []
+    for t in await fetch_reporting_tags(org_id):
+        opts = await fetch_tag_options(org_id, t["tag_id"])
+        detail_names = {}
+        try:
+            d = (await fetch_tag_detail(org_id, t["tag_id"])).get("reporting_tag") or {}
+            detail_names = {o.get("tag_option_id"): o.get("tag_option_name") for o in d.get("tag_options", [])}
+        except Exception:
+            pass
+        out.append({"tag_id": t["tag_id"], "tag_name": t["tag_name"],
+                    "options": sorted(({"id": oid, "name": detail_names.get(oid) or nm} for nm, oid in opts.items()),
+                                      key=lambda o: o["name"].lower())})
+    return out
+
+
+async def fetch_open_vendor_credits(org_id: str, vendor_id: str) -> list[dict]:
+    """Open vendor credits of one vendor: [{id, number, date, currency, total, balance}]."""
+    data = await _get(org_id, "/vendorcredits", {"vendor_id": vendor_id, "filter_by": "Status.Open"})
+    return [{"id": c["vendor_credit_id"], "number": c.get("vendor_credit_number", ""), "date": c.get("date", ""),
+             "currency": c.get("currency_code", ""), "total": float(c.get("total") or 0),
+             "balance": float(c.get("balance") or 0)}
+            for c in data.get("vendor_credits", []) if float(c.get("balance") or 0) > 0]
+
+
+async def fetch_unused_vendor_payments(org_id: str, vendor_id: str) -> list[dict]:
+    """Vendor payments with money not yet applied to a bill (advances):
+    [{id, number, date, currency, amount, balance}]."""
+    data = await _get(org_id, "/vendorpayments", {"vendor_id": vendor_id})
+    return [{"id": p["payment_id"], "number": p.get("payment_number", ""), "date": p.get("date", ""),
+             "currency": p.get("currency_code", ""), "amount": float(p.get("amount") or 0),
+             "balance": float(p.get("balance") or p.get("unused_amount") or 0)}
+            for p in data.get("vendorpayments", []) if float(p.get("balance") or p.get("unused_amount") or 0) > 0]
+
+
+async def apply_credits_to_bill(org_id: str, bill_id: str, *, vendor_credits=(), payments=()) -> dict:
+    """Apply open vendor credits and/or unused vendor payments (advances) to a bill.
+    vendor_credits / payments: [(id, amount)]."""
+    payload = {
+        "apply_vendor_credits": [{"vendor_credit_id": i, "amount_applied": a} for i, a in vendor_credits],
+        "bill_payments": [{"payment_id": i, "amount_applied": a} for i, a in payments],
+    }
+    return await _post(org_id, f"/bills/{bill_id}/credits", payload)
+
+
 def clear_token_cache() -> None:
     global _cached_token, _token_expiry
     _cached_token = ""

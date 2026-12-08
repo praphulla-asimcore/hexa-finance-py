@@ -17,7 +17,7 @@ import logging
 import secrets
 from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
@@ -27,7 +27,8 @@ from app.services import ap as rules
 from app.services import invoice_reader
 from app.services.db import get_db
 from app.services.email import email_ap_approval, email_ap_outcome
-from app.services.zoho import attach_bill_document, create_bill, fetch_accounts, fetch_vendors
+from app.services.zoho import (attach_bill_document, create_bill, fetch_accounts, fetch_tags_with_options,
+                               fetch_taxes, fetch_vendors)
 
 logger = logging.getLogger("hexa.ap")
 router = APIRouter()
@@ -111,11 +112,25 @@ async def ap_list(request: Request, status: str = ""):
 
 
 @router.get("/ap/new")
-async def ap_new(request: Request):
+async def ap_new(request: Request, from_: str = Query("", alias="from")):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise AP requests")
-    return _render(request, "new", {"user": user, "orgs": ORGS})
+    prefill = None
+    if from_:
+        src = _resubmittable(_db(), from_, user)
+        prefill = {k: v for k, v in src.items() if k not in ("document_data", "invoice_read")}
+    return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill})
+
+
+def _resubmittable(db, request_id: str, user: dict) -> dict:
+    """A rejected or cancelled request the user may raise again."""
+    src = _get_request(db, request_id)
+    if not _can_see(user, src) or (user.get("role") != "admin" and str(src.get("prepared_by_id")) != str(user.get("id"))):
+        raise HTTPException(403, "Only the preparer or an admin can resubmit it")
+    if src["status"] not in (rules.REJECTED, rules.CANCELLED) or src.get("resubmitted_as"):
+        raise HTTPException(409, "Only a rejected or cancelled request can be resubmitted, once")
+    return src
 
 
 @router.get("/ap/{request_id}")
@@ -165,6 +180,28 @@ async def ap_accounts(request: Request, entity: str):
                          "baseCurrency": get_entity_currency(entity)})
 
 
+async def _taxes_and_tags(org_id: str) -> tuple[list, list, list]:
+    """Live Zoho taxes and reporting tags; either may be unavailable (warning)."""
+    warnings, taxes, tags = [], [], []
+    try:
+        taxes = await fetch_taxes(org_id)
+    except Exception as e:
+        warnings.append(f"Zoho taxes unavailable: {e}")
+    try:
+        tags = await fetch_tags_with_options(org_id)
+    except Exception as e:
+        warnings.append(f"Zoho reporting tags unavailable: {e}")
+    return taxes, tags, warnings
+
+
+@router.get("/api/ap/setup")
+async def ap_setup(request: Request, entity: str):
+    """Taxes, reporting tags and withholding-tax types for the entity's form."""
+    get_current_user(request)
+    taxes, tags, warnings = await _taxes_and_tags(_org_id(entity))
+    return JSONResponse({"taxes": taxes, "tags": tags, "wht": rules.wht_types(entity), "warnings": warnings})
+
+
 @router.post("/api/ap/read-invoice")
 async def ap_read_invoice(request: Request, entity: str = Form(""), document: UploadFile | None = File(None)):
     """Read the invoice so the form can be prefilled. An aid only."""
@@ -201,6 +238,7 @@ async def ap_create(
     invoice_date: str = Form(""), due_date: str = Form(""), fund_type: str = Form(""),
     business_purpose: str = Form(""), contract_on_file: str = Form(""),
     vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
+    wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
     document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
@@ -209,17 +247,23 @@ async def ap_create(
     db = _db()
     try:
         line_list = json.loads(lines or "[]")
-        assert isinstance(line_list, list)
+        tag_list = json.loads(tags or "[]")
+        assert isinstance(line_list, list) and isinstance(tag_list, list)
     except (ValueError, AssertionError):
         return JSONResponse({"errors": ["Bill lines could not be read"]}, status_code=422)
 
-    doc = None
+    doc, src = None, None
     if document is not None and document.filename:
         doc = {"data": await document.read(), "name": document.filename,
                "mime": (document.content_type or "").lower()}
+    if resubmit_of:
+        src = _resubmittable(db, resubmit_of, user)
+        if doc is None and src.get("document_data"):
+            doc = {"data": base64.b64decode(src["document_data"]), "name": src.get("document_name") or "invoice",
+                   "mime": src.get("document_mime") or "application/pdf"}
 
     org = ORGS.get((entity or "").upper())
-    vendors, accounts = [], []
+    vendors, accounts, taxes, tag_defs = [], [], [], []
     if org:
         try:
             vendors = await fetch_vendors(org["id"])
@@ -227,14 +271,18 @@ async def ap_create(
         except Exception as e:
             return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]},
                                 status_code=502)
+        if any(l.get("tax_id") for l in line_list if isinstance(l, dict)) or tag_list:
+            taxes, tag_defs, warn = await _taxes_and_tags(org["id"])
+            if warn:
+                return JSONResponse({"errors": warn}, status_code=502)
 
     clean, errors = rules.validate_request(
         {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number,
          "invoice_date": invoice_date, "due_date": due_date, "fund_type": fund_type,
          "business_purpose": business_purpose, "contract_on_file": contract_on_file,
          "vendor_registration": vendor_registration, "exchange_rate": exchange_rate,
-         "lines": line_list},
-        vendors=vendors, accounts=accounts, today=date.today(), document=doc)
+         "lines": line_list, "wht_code": wht_code, "tags": tag_list},
+        vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
 
@@ -249,7 +297,7 @@ async def ap_create(
     if invoice_reader.enabled():
         try:
             invoice_read = await invoice_reader.read_invoice(doc["data"], doc["mime"])
-            check = invoice_reader.amount_check(clean["total_amount"], invoice_read.get("total_amount"),
+            check = invoice_reader.amount_check(clean["gross_amount"], invoice_read.get("total_amount"),
                                                 invoice_read.get("currency", ""), clean["currency"])
             if invoice_read.get("is_invoice") is False:
                 check = {"status": "mismatch", "message": "The attached file does not look like a vendor invoice"}
@@ -270,11 +318,16 @@ async def ap_create(
         "document_mime": doc["mime"], "document_hash": hashlib.sha256(doc["data"]).hexdigest(),
         "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
         "prepared_by_name": user.get("name") or user.get("email", ""),
+        "resubmitted_from": src["id"] if src else None,
     }
     created = db.from_("ap_requests").insert(row).execute().data or []
     if not created:
         return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
     req = created[0]
+    if src:
+        db.from_("ap_requests").update({"resubmitted_as": req["id"]}).eq("id", src["id"]).execute()
+        _audit(db, src["id"], "AP_RESUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
+               {"newReference": req["reference"]})
     _audit(db, req["id"], "AP_SUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
             "invoiceCheck": check})
@@ -329,8 +382,9 @@ def _check_html(check: dict | None) -> str:
 def _summary_html(req: dict) -> str:
     e = html.escape
     ccy = req["currency"]
-    lines = "".join(f"<tr><td>{e(l['account_name'])}</td><td>{e(l.get('description') or '')}</td>"
-                    f"<td class='r'>{ccy} {float(l['amount']):,.2f}</td></tr>" for l in req["lines"])
+    lines = "".join(f"<tr><td>{e(l['account_name'])}</td><td>{e(l.get('description') or '')}"
+                    + (f" <i>({e(l['tax_name'])})</i>" if l.get("tax_name") else "")
+                    + f"</td><td class='r'>{ccy} {float(l['amount']):,.2f}</td></tr>" for l in req["lines"])
     rate = (f"<tr><td class='k'>Exchange rate</td><td>{float(req['exchange_rate']):,.6f} → "
             f"{get_entity_currency(req['entity'])} {float(req['total_base']):,.2f}</td></tr>"
             if req.get("exchange_rate") else "")
@@ -340,13 +394,19 @@ def _summary_html(req: dict) -> str:
             f"<tr><td class='k'>Vendor</td><td>{e(req['vendor_name'])}</td></tr>"
             f"<tr><td class='k'>Invoice</td><td>{e(req['invoice_number'])} dated {str(req['invoice_date'])[:10]}, "
             f"due {str(req['due_date'])[:10]}</td></tr>"
-            f"<tr><td class='k'>Amount</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
+            + (f"<tr><td class='k'>Invoice total</td><td>{ccy} {float(req.get('gross_amount') or 0):,.2f} "
+               f"(tax {ccy} {float(req.get('tax_total') or 0):,.2f})</td></tr>" if req.get("tax_total") else "")
+            + (f"<tr><td class='k'>Withholding tax</td><td>{e(req.get('wht_label') or '')} − {ccy} "
+               f"{float(req['wht_amount']):,.2f}</td></tr>" if req.get("wht_amount") else "")
+            + f"<tr><td class='k'>Due to vendor</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
             + _check_html(req.get("amount_check")) +
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(req['fund_type'], req['fund_type']))}</td></tr>"
             f"<tr><td class='k'>Purpose</td><td>{e(req['business_purpose'])}</td></tr>"
             f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
             f"<tr><td class='k'>Registration form</td><td>{e(req.get('vendor_registration') or '')}</td></tr>"
             f"<tr><td class='k'>Prepared by</td><td>{e(req.get('prepared_by_name') or '')}</td></tr>"
+            + (f"<tr><td class='k'>Reporting tags</td><td>{e(' · '.join(t['tag_name'] + ': ' + t['option_name'] for t in req['tags']))}</td></tr>"
+               if req.get("tags") else "")
             + (f"<tr><td class='k'>Reviewed by</td><td>{e(req['reviewer_name'])}</td></tr>" if req.get("reviewer_name") else "")
             + f"</table><table><tr><th>Account</th><th>Description</th><th class='r'>Amount</th></tr>{lines}</table>")
 
@@ -483,9 +543,14 @@ async def post_bill(db, req: dict, by: str) -> dict:
         _audit(db, req["id"], "AP_ZOHO_BILL_FAILED", by, meta={"error": str(e)})
         return {"ok": False, "error": str(e)}
     bill_id, number = bill.get("bill_id", ""), bill.get("bill_number", "")
+    zoho_total = float(bill["total"]) if bill.get("total") not in (None, "") else float(req["total_amount"])
     db.from_("ap_requests").update({"status": rules.BILL_CREATED, "zoho_bill_id": bill_id,
                                     "zoho_bill_number": number, "zoho_bill_error": None,
-                                    "zoho_bill_at": now}).eq("id", req["id"]).execute()
+                                    "zoho_bill_total": zoho_total, "zoho_bill_at": now}).eq("id", req["id"]).execute()
+    if abs(zoho_total - float(req["total_amount"])) > 0.05:
+        _audit(db, req["id"], "AP_ZOHO_TOTAL_DIFFERS", by,
+               meta={"apex": float(req["total_amount"]), "zoho": zoho_total,
+                     "note": "Payments use Zoho's total (tax rounding)"})
     _audit(db, req["id"], "AP_ZOHO_BILL_CREATED", by, meta={"billId": bill_id, "billNumber": number,
                                                            "status": bill.get("status")})
     try:

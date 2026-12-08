@@ -331,7 +331,14 @@ def build_ap_request_pdf(req: dict, logs: list, payment: dict | None = None) -> 
     rows = [("Entity", req.get("entity_name") or req.get("entity", "")), ("Vendor", req.get("vendor_name", "")),
             ("Vendor invoice", f"{req.get('invoice_number', '')} dated {str(req.get('invoice_date', ''))[:10]}, "
                                f"due {str(req.get('due_date', ''))[:10]}"),
-            ("Amount", money(req.get("total_amount")))]
+            ("Due to vendor", money(req.get("total_amount")))]
+    if req.get("tax_total") or req.get("wht_amount"):
+        rows.insert(3, ("Invoice total", f"{money(req.get('gross_amount'))} (before tax {money(req.get('subtotal'))}, "
+                                         f"tax {money(req.get('tax_total'))})"))
+    if req.get("wht_amount"):
+        rows.append(("Withholding tax", f"{req.get('wht_label')} − {money(req['wht_amount'])} → {req.get('wht_account_name')}"))
+    if req.get("tags"):
+        rows.append(("Reporting tags", " · ".join(f"{t['tag_name']}: {t['option_name']}" for t in req["tags"])))
     if req.get("exchange_rate"):
         rows.append(("Base currency", f"rate {req['exchange_rate']} → {float(req.get('total_base') or 0):,.2f}"))
     if check:
@@ -342,9 +349,10 @@ def build_ap_request_pdf(req: dict, logs: list, payment: dict | None = None) -> 
              ("Invoice file", f"{req.get('document_name', '')} · SHA-256 {(req.get('document_hash') or '')[:32]}…"),
              ("Status", req.get("status", ""))]
     story += [_kv_table([(k, esc(str(v))) for k, v in rows]), Paragraph("LINES", s["h3"])]
-    story.append(_grid([["Account", "Description", "Amount"]] +
+    story.append(_grid([["Account", "Description", "Tax", "Amount"]] +
                        [[esc(l.get("account_name", "")), Paragraph(esc(l.get("description") or ""), s["small"]),
-                         money(l.get("amount"))] for l in req.get("lines") or []], [55*mm, 85*mm, 34*mm]))
+                         Paragraph(esc(f"{l['tax_name']} {money(l.get('tax_amount'))}" if l.get("tax_name") else "—"), s["small"]),
+                         money(l.get("amount"))] for l in req.get("lines") or []], [50*mm, 62*mm, 32*mm, 30*mm]))
     story.append(Paragraph("APPROVAL AND POSTING", s["h3"]))
     appr = [("Prepared by", f"{req.get('prepared_by_name', '')} ({req.get('prepared_by_email', '')}) · "
                             f"{str(req.get('created_at') or '')[:19]}")]

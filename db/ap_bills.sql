@@ -23,8 +23,18 @@ create table if not exists ap_requests (
     contract_on_file        text,                       -- yes | no | na
     vendor_registration     text,                       -- yes | no | not_required
     lines                   jsonb not null,             -- [{account_id, account_name, description, amount}]
-    total_amount            numeric(16,2) not null,     -- in the vendor's currency
-    total_base              numeric(16,2) not null,     -- in the entity's base currency
+    subtotal                numeric(16,2),              -- lines before tax
+    tax_total               numeric(16,2),              -- input tax (Zoho taxes on the lines)
+    gross_amount            numeric(16,2),              -- subtotal + tax = the invoice total
+    wht_code                text,                       -- withholding tax (config.AP_WHT_TYPES)
+    wht_label               text,
+    wht_rate                numeric(6,3),
+    wht_amount              numeric(16,2),
+    wht_account_id          text,
+    wht_account_name        text,
+    tags                    jsonb,                      -- Zoho reporting tags on every line
+    total_amount            numeric(16,2) not null,     -- due to the vendor: gross − WHT (vendor's currency)
+    total_base              numeric(16,2) not null,     -- gross in the entity's base currency (approval limits)
     needs_final             boolean not null,           -- amount-based: final approver required?
 
     document_data           text,                       -- base64
@@ -43,10 +53,13 @@ create table if not exists ap_requests (
     approved_at             timestamptz,
     rejected_at             timestamptz,
     rejection_reason        text,
+    resubmitted_from        uuid,                       -- the rejected / cancelled request this replaces
+    resubmitted_as          uuid,
 
     zoho_bill_id            text,
     zoho_bill_number        text,
     zoho_bill_error         text,
+    zoho_bill_total         numeric(16,2),              -- Zoho's bill total (payments use it)
     zoho_bill_at            timestamptz,
 
     -- Phase 2: payment

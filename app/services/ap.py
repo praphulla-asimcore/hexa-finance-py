@@ -17,8 +17,8 @@ refused before it is saved.
 import re
 from datetime import date
 
-from app.config import (AP_FINAL_APPROVAL_LIMIT, AP_FUND_TYPES, APPROVERS, ORGS,
-                        REVIEWER_BY_ENTITY, get_entity_currency)
+from app.config import (AP_FINAL_APPROVAL_LIMIT, AP_FUND_TYPES, AP_WHT_TYPES, APPROVERS, ORGS,
+                        REVIEWER_BY_ENTITY, get_entity_country, get_entity_currency)
 
 # Zoho account types a bill line may debit: expenses, cost of sales, fixed
 # assets and prepayments / deposits.
@@ -69,6 +69,16 @@ def first_approver(entity: str) -> tuple[str, dict]:
     return ("reviewer", rv) if rv else ("final", APPROVERS["final"])
 
 
+def wht_types(entity: str) -> list:
+    return AP_WHT_TYPES.get(get_entity_country(entity), [])
+
+
+def wht_account(wht: dict, accounts: list) -> dict | None:
+    """The first of the WHT type's account names that exists in Zoho."""
+    by_name = {a["name"].strip().lower(): a for a in accounts}
+    return next((by_name[n.lower()] for n in wht["accounts"] if n.lower() in by_name), None)
+
+
 def _parse_date(value, label: str, errors: list) -> date | None:
     try:
         return date.fromisoformat(str(value or "").strip())
@@ -78,9 +88,14 @@ def _parse_date(value, label: str, errors: list) -> date | None:
 
 
 def validate_request(form: dict, *, vendors: list, accounts: list, today: date,
-                     document: dict | None) -> tuple[dict | None, list]:
+                     document: dict | None, taxes: list = (), tags: list = ()) -> tuple[dict | None, list]:
     """form (strings, lines as a list of dicts) + the entity's live Zoho
-    vendors and accounts → (clean request fields, errors)."""
+    vendors, accounts, taxes [{id, name, rate}] and reporting tags
+    [{tag_id, tag_name, options: [{id, name}]}] → (clean request fields, errors).
+
+    Amounts: subtotal (lines) + input tax = gross (what the invoice shows);
+    gross − withholding tax = total_amount, the amount due to the vendor
+    (the Zoho bill total and what is paid). Approval limits use gross."""
     errors: list = []
     entity = str(form.get("entity") or "").strip().upper()
     org = ORGS.get(entity)
@@ -120,9 +135,14 @@ def validate_request(form: dict, *, vendors: list, accounts: list, today: date,
         errors.append("Say whether the vendor registration form is on file (Yes / No / Not required)")
 
     by_id = {a["id"]: a for a in accounts if a.get("type") in BILL_ACCOUNT_TYPES}
+    tax_by_id = {str(t["id"]): t for t in taxes}
     lines = []
     for i, ln in enumerate(form.get("lines") or [], 1):
         acct = by_id.get(str(ln.get("account_id") or ""))
+        tax_id = str(ln.get("tax_id") or "")
+        tax = tax_by_id.get(tax_id) if tax_id else None
+        if tax_id and not tax:
+            errors.append(f"Line {i}: that tax is not set up in the entity's Zoho")
         desc = " ".join(str(ln.get("description") or "").split())
         try:
             amount = _r2(str(ln.get("amount") or "").replace(",", ""))
@@ -135,11 +155,42 @@ def validate_request(form: dict, *, vendors: list, accounts: list, today: date,
         if amount <= 0:
             errors.append(f"Line {i}: amount must be more than zero")
         if acct and amount > 0:
-            lines.append({"account_id": acct["id"], "account_name": acct["name"],
-                          "description": desc, "amount": amount})
+            line = {"account_id": acct["id"], "account_name": acct["name"], "description": desc, "amount": amount}
+            if tax:
+                line.update(tax_id=str(tax["id"]), tax_name=tax["name"], tax_rate=float(tax["rate"]),
+                            tax_amount=_r2(amount * float(tax["rate"]) / 100))
+            lines.append(line)
     if not lines and not any(e.startswith("Line ") for e in errors):
         errors.append("Add at least one bill line")
-    total = _r2(sum(l["amount"] for l in lines))
+    subtotal = _r2(sum(l["amount"] for l in lines))
+    tax_total = _r2(sum(l.get("tax_amount", 0) for l in lines))
+    gross = _r2(subtotal + tax_total)
+
+    wht_code = str(form.get("wht_code") or "").strip()
+    wht, wht_amount, wht_acct = None, 0.0, None
+    if wht_code:
+        wht = next((w for w in wht_types(entity) if w["code"] == wht_code), None)
+        if not wht:
+            errors.append("That withholding tax is not set up for this entity's country")
+        else:
+            wht_amount = _r2(subtotal * wht["rate"] / 100)
+            wht_acct = wht_account(wht, accounts)
+            if not wht_acct:
+                errors.append(f"No withholding tax account in Zoho — expected one named {' or '.join(wht['accounts'])}")
+    total = _r2(gross - wht_amount)
+
+    chosen_tags = []
+    tag_by_id = {str(t["tag_id"]): t for t in tags}
+    for t in form.get("tags") or []:
+        tid, oid = str(t.get("tag_id") or ""), str(t.get("option_id") or "")
+        if not oid:
+            continue
+        tag = tag_by_id.get(tid)
+        opt = next((o for o in (tag or {}).get("options", []) if str(o["id"]) == oid), None)
+        if not opt:
+            errors.append("A reporting tag choice is not in the entity's Zoho")
+            continue
+        chosen_tags.append({"tag_id": tid, "tag_name": tag["tag_name"], "option_id": oid, "option_name": opt["name"]})
 
     rate = None
     if vendor and currency != base_ccy:
@@ -149,7 +200,7 @@ def validate_request(form: dict, *, vendors: list, accounts: list, today: date,
             rate = 0.0
         if not rate or rate <= 0:
             errors.append(f"The vendor bills in {currency}: enter the exchange rate to {base_ccy}")
-    total_base = _r2(total * rate) if rate else total
+    gross_base = _r2(gross * rate) if rate else gross
 
     if not document or not document.get("data"):
         errors.append("Attach the vendor invoice (PDF, JPG or PNG)")
@@ -169,8 +220,13 @@ def validate_request(form: dict, *, vendors: list, accounts: list, today: date,
         "invoice_date": inv_date.isoformat(), "due_date": due.isoformat(),
         "fund_type": fund_type, "business_purpose": purpose,
         "contract_on_file": contract, "vendor_registration": registration,
-        "lines": lines, "total_amount": total, "total_base": total_base,
-        "needs_final": needs_final_approval(entity, total_base),
+        "lines": lines, "subtotal": subtotal, "tax_total": tax_total, "gross_amount": gross,
+        "wht_code": wht["code"] if wht else None, "wht_label": wht["label"] if wht else None,
+        "wht_rate": wht["rate"] if wht else None, "wht_amount": wht_amount,
+        "wht_account_id": wht_acct["id"] if wht_acct else None,
+        "wht_account_name": wht_acct["name"] if wht_acct else None,
+        "tags": chosen_tags, "total_amount": total, "total_base": gross_base,
+        "needs_final": needs_final_approval(entity, gross_base),
     }, []
 
 
@@ -194,17 +250,40 @@ def bill_payload(req: dict) -> dict:
     number as Bill#, the AP reference as Ref#."""
     approvals = " → ".join(n for n in (req.get("prepared_by_name"), req.get("reviewer_name"),
                                        req.get("final_approver_name")) if n)
+    tags = [{"tag_id": t["tag_id"], "tag_option_id": t["option_id"]} for t in req.get("tags") or []]
     payload = {
         "vendor_id": req["vendor_id"],
         "bill_number": req["invoice_number"],
         "reference_number": req["reference"],
         "date": str(req["invoice_date"])[:10],
         "due_date": str(req["due_date"])[:10],
-        "line_items": [{"account_id": l["account_id"], "description": l.get("description") or "",
-                        "rate": l["amount"], "quantity": 1} for l in req["lines"]],
+        "line_items": [_bill_line(l, tags) for l in req["lines"]],
         "notes": (f"{req['reference']} – {AP_FUND_TYPES.get(req.get('fund_type'), req.get('fund_type'))} – "
                   f"{req.get('business_purpose', '')}\nApproved in APEX: {approvals}")[:1000],
     }
+    if req.get("wht_amount"):
+        payload["line_items"].append(_bill_line(
+            {"account_id": req["wht_account_id"], "amount": -float(req["wht_amount"]),
+             "description": f"{req.get('wht_label') or req.get('wht_code')} withheld on "
+                            f"{float(req.get('subtotal') or 0):,.2f}"}, tags))
     if req.get("exchange_rate"):
         payload["exchange_rate"] = float(req["exchange_rate"])
     return payload
+
+
+def _bill_line(line: dict, tags: list) -> dict:
+    item = {"account_id": line["account_id"], "description": line.get("description") or "",
+            "rate": line["amount"], "quantity": 1}
+    if line.get("tax_id"):
+        item["tax_id"] = line["tax_id"]
+    if tags:
+        item["tags"] = tags
+    return item
+
+
+def payable_balance(req: dict) -> float:
+    """What is still owed on the bill: Zoho's bill total (else ours) less
+    what APEX has paid or applied."""
+    total = req.get("zoho_bill_total")
+    total = float(total) if total not in (None, "") else float(req.get("total_amount") or 0)
+    return _r2(total - float(req.get("amount_paid") or 0))

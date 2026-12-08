@@ -12,7 +12,7 @@
 
     <div style="margin-bottom:14px"><label class="label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input class="input" type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" required style="max-width:420px">
+        <input class="input" type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" {% if not prefill %}required{% endif %} style="max-width:420px">
         <button type="button" class="btn btn-secondary btn-sm" id="ap-read" onclick="apRead()">Read invoice and prefill</button>
         <span id="ap-read-msg" style="font-size:13px;color:var(--text-muted)"></span>
       </div></div>
@@ -40,6 +40,8 @@
       <div><label class="label">Vendor registration form</label>
         <select class="input" name="vendor_registration" required><option value="">Choose…</option>
           <option value="yes">Yes</option><option value="no">No</option><option value="not_required">Not required</option></select></div>
+      <div><label class="label">Withholding tax</label>
+        <select class="input" name="wht_code" id="ap-wht" onchange="apTotals()"><option value="">None</option></select></div>
       <div id="ap-rate-box" style="display:none"><label class="label" id="ap-rate-label">Exchange rate</label>
         <input class="input" name="exchange_rate" id="ap-rate" inputmode="decimal" oninput="apTotals()"></div>
     </div>
@@ -47,21 +49,28 @@
     <div style="margin-top:14px"><label class="label">Business purpose (at least 30 characters)</label>
       <textarea class="input" name="business_purpose" rows="2" required minlength="30"></textarea></div>
 
+    <div id="ap-tags" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:14px"></div>
+    <div id="ap-setup-warn" style="display:none;font-size:12px;color:#b45309;margin-top:6px"></div>
+
     <h3 style="margin:18px 0 8px">Bill lines</h3>
     <table class="bene-table" id="ap-lines">
-      <thead><tr><th style="width:38%">Expense account</th><th>Description</th><th style="width:160px;text-align:right">Amount (<span id="ap-ccy">—</span>)</th><th style="width:40px"></th></tr></thead>
+      <thead><tr><th style="width:32%">Expense account</th><th>Description</th><th style="width:170px">Tax</th><th style="width:150px;text-align:right">Amount before tax (<span id="ap-ccy">—</span>)</th><th style="width:40px"></th></tr></thead>
       <tbody></tbody>
       <tfoot><tr><td><button type="button" class="btn btn-secondary btn-sm" onclick="apAddLine()">Add line</button></td>
-        <td style="text-align:right"><b>Total</b></td><td style="text-align:right"><b id="ap-total">0.00</b><div id="ap-total-base" style="font-size:12px;color:var(--text-muted)"></div></td><td></td></tr></tfoot>
+        <td colspan="2" style="text-align:right;font-size:13px;line-height:1.7">Subtotal<br>Tax<br><b>Invoice total</b><br><span id="ap-wht-lab">Withholding tax</span><br><b>Due to vendor</b></td>
+        <td style="text-align:right;font-size:13px;line-height:1.7"><span id="ap-sub">0.00</span><br><span id="ap-tax">0.00</span><br><b id="ap-gross">0.00</b><br><span id="ap-whtamt">0.00</span><br><b id="ap-total">0.00</b>
+          <div id="ap-total-base" style="font-size:12px;color:var(--text-muted)"></div></td><td></td></tr></tfoot>
     </table>
 
 
+    {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">
+    <p style="font-size:13px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }} — leave the file empty to reuse its invoice ({{ prefill.document_name }}).</p>{% endif %}
     <div style="margin-top:18px"><button class="btn btn-primary" id="ap-submit" type="submit">Submit for approval</button></div>
   </form>
 </div>
 <script>
 (function () {
-  window.apState = {vendors: [], accounts: [], base: ''};
+  window.apState = {vendors: [], accounts: [], base: '', taxes: [], tags: [], wht: []};
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
@@ -71,10 +80,19 @@
     vSel.disabled = true; vSel.innerHTML = '<option value="">Loading from Zoho…</option>';
     document.querySelector('#ap-lines tbody').innerHTML = '';
     if (!entity) { vSel.innerHTML = '<option value="">Choose the entity first</option>'; return; }
-    const [vr, ar] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity)]);
-    const vj = await vr.json(), aj = await ar.json();
+    const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
+                                            fetch('/api/ap/setup?entity=' + entity)]);
+    const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {taxes: [], tags: [], wht: [], warnings: ['Taxes and tags unavailable']};
     if (!vr.ok || !ar.ok) { apErrors([vj.error || aj.error || 'Could not read Zoho']); vSel.innerHTML = ''; return; }
     apState.vendors = vj.vendors; apState.accounts = aj.accounts; apState.base = aj.baseCurrency;
+    apState.taxes = sj.taxes; apState.tags = sj.tags; apState.wht = sj.wht;
+    document.getElementById('ap-wht').innerHTML = '<option value="">None</option>' +
+      sj.wht.map(w => `<option value="${esc(w.code)}">${esc(w.label)}</option>`).join('');
+    document.getElementById('ap-tags').innerHTML = sj.tags.map(t => `<div><label class="label">${esc(t.tag_name)}</label>
+      <select class="input ap-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
+      `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></div>`).join('');
+    const w = document.getElementById('ap-setup-warn');
+    w.style.display = (sj.warnings || []).length ? '' : 'none'; w.textContent = (sj.warnings || []).join(' · ');
     vSel.innerHTML = '<option value="">Choose…</option>' + apState.vendors.map(v =>
       `<option value="${esc(v.id)}">${esc(v.name)}${v.currency ? ' (' + esc(v.currency) + ')' : ''}</option>`).join('');
     vSel.disabled = false;
@@ -127,8 +145,11 @@
     const opts = '<option value="">Choose…</option>' + apState.accounts.map(a =>
       `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
     const tr = document.createElement('tr');
+    const taxOpts = '<option value="">No tax</option>' + apState.taxes.map(t =>
+      `<option value="${esc(t.id)}" data-rate="${t.rate}">${esc(t.name)} (${t.rate}%)</option>`).join('');
     tr.innerHTML = `<td><select class="input ap-acct">${opts}</select></td>
       <td><input class="input ap-desc"></td>
+      <td><select class="input ap-tax" onchange="apTotals()">${taxOpts}</select></td>
       <td><input class="input ap-amt" inputmode="decimal" style="text-align:right" oninput="apTotals()"></td>
       <td><button type="button" class="btn btn-secondary btn-sm" onclick="this.closest('tr').remove();apTotals()">×</button></td>`;
     document.querySelector('#ap-lines tbody').appendChild(tr);
@@ -139,11 +160,22 @@
       account_id: tr.querySelector('.ap-acct').value,
       description: tr.querySelector('.ap-desc').value,
       amount: tr.querySelector('.ap-amt').value,
+      tax_id: tr.querySelector('.ap-tax').value,
+      _rate: parseFloat(tr.querySelector('.ap-tax').selectedOptions[0]?.dataset.rate || 0),
     }));
   }
 
+  const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
   window.apTotals = function () {
-    const total = lines().reduce((s, l) => s + (parseFloat(String(l.amount).replace(/,/g, '')) || 0), 0);
+    let sub = 0, tax = 0;
+    for (const l of lines()) { const a = parseFloat(String(l.amount).replace(/,/g, '')) || 0; sub += a; tax += r2(a * l._rate / 100); }
+    const w = apState.wht.find(x => x.code === document.getElementById('ap-wht').value);
+    const wht = w ? r2(sub * w.rate / 100) : 0, gross = r2(sub + tax), total = r2(gross - wht);
+    document.getElementById('ap-sub').textContent = fmt(sub);
+    document.getElementById('ap-tax').textContent = fmt(tax);
+    document.getElementById('ap-gross').textContent = fmt(gross);
+    document.getElementById('ap-whtamt').textContent = wht ? '− ' + fmt(wht) : '0.00';
+    document.getElementById('ap-wht-lab').textContent = w ? w.label : 'Withholding tax';
     document.getElementById('ap-total').textContent = fmt(total);
     const rate = parseFloat(document.getElementById('ap-rate').value.replace(/,/g, ''));
     const boxShown = document.getElementById('ap-rate-box').style.display !== 'none';
@@ -161,7 +193,8 @@
     ev.preventDefault();
     const form = document.getElementById('ap-form'), btn = document.getElementById('ap-submit');
     const fd = new FormData(form);
-    fd.set('lines', JSON.stringify(lines()));
+    fd.set('lines', JSON.stringify(lines().map(({_rate, ...l}) => l)));
+    fd.set('tags', JSON.stringify([...document.querySelectorAll('.ap-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const r = await fetch('/api/ap/requests', {method: 'POST', body: fd});
@@ -172,5 +205,26 @@
     } finally { btn.disabled = false; btn.textContent = 'Submit for approval'; }
     return false;
   };
+  {% if prefill %}
+  (async function () {
+    const p = {{ prefill | tojson }};
+    const form = document.getElementById('ap-form');
+    document.getElementById('ap-entity').value = p.entity;
+    await apLoadEntity();
+    document.getElementById('ap-vendor').value = p.vendor_id; apVendorChanged();
+    for (const k of ['invoice_number','invoice_date','due_date','fund_type','business_purpose','contract_on_file','vendor_registration'])
+      if (form[k]) form[k].value = (p[k] || '').toString().slice(0, k.endsWith('date') ? 10 : undefined);
+    if (p.exchange_rate) form.exchange_rate.value = p.exchange_rate;
+    if (p.wht_code) document.getElementById('ap-wht').value = p.wht_code;
+    for (const t of p.tags || []) { const sel = document.querySelector(`.ap-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
+    document.querySelector('#ap-lines tbody').innerHTML = '';
+    for (const l of p.lines) {
+      apAddLine(); const tr = document.querySelector('#ap-lines tbody tr:last-child');
+      tr.querySelector('.ap-acct').value = l.account_id; tr.querySelector('.ap-desc').value = l.description || '';
+      tr.querySelector('.ap-amt').value = l.amount; tr.querySelector('.ap-tax').value = l.tax_id || '';
+    }
+    apTotals();
+  })();
+  {% endif %}
 })();
 </script>
