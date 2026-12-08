@@ -41,7 +41,7 @@ _EARNING_FIELDS: dict = {
     "FOREX_TRANSLATION": "forexIncome",            # booked as Travel Allowance (finance)
 }
 _DEDUCTION_FIELDS: dict = {
-    "TAX_ADJUSTMENT": "taxAdjustment",             # → TDS Payable- Staff
+    "TAX_ADJUSTMENT": "taxAdjustment",             # → Staff Receivable
     "ADVANCE_RECOVERY": "advanceDeduction",        # → Employee Advance
     "UNPAID_LEAVE_DEDUCTION": "unpaidLeave",       # these three reduce the salary cost
     "ABSENCE_DEDUCTION": "absences",

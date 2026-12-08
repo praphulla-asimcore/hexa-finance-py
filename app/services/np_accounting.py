@@ -15,12 +15,13 @@ share one shape; only the expense account differs:
     CR Salary and Wages Payable      Net Salary (GW: Net Payable After tax adjustment)
     CR SSF Contribution Payable      SSF Deduction
     CR SST Payable                   SST
-    CR TDS Payable- Staff            TDS + tax adjustment deduction
-                                     (finance's own GW entry books it there)
+    CR TDS Payable- Staff            TDS
     CR Staff Receivable              SST / TDS Arrears Prior Fiscal Year — already
                                      paid by HNPL and carried as a staff
                                      receivable, recovered through salary
                                      (finance, 2026-10-30)
+    CR Staff Receivable              Tax Adjustment Deduction (GW; finance,
+                                     2026-12-08 — was TDS Payable- Staff)
     CR Employee Advance              Advance Pay deduction (internal)
     CR CIT Payable / Provident Fund Payable   CIT / Deduction PF (not in the
                                      finance sheet; HNPL's own payable accounts)
@@ -136,7 +137,8 @@ def np_journal_lines(emp: dict, internal: bool) -> tuple[list, str | None]:
     cr = [("payable", _r2(emp.get("netSalary")), "Net Salary"),
           ("ssf", _r2(emp.get("ssfDeduction")), "SSF Deduction"),
           ("sst", _r2(emp.get("sst")), "SST"),
-          ("tds", _r2(_r2(emp.get("tds")) + _r2(emp.get("taxAdjustment"))), "TDS"),
+          ("tds", _r2(emp.get("tds")), "TDS"),
+          ("staff_receivable", _r2(emp.get("taxAdjustment")), "Tax Adjustment Deduction"),
           ("staff_receivable", _r2(emp.get("sstArrears")), "SST Arrears Prior Fiscal Year"),
           ("staff_receivable", _r2(emp.get("tdsArrears")), "TDS Arrears Prior Fiscal Year"),
           ("advance", _r2(emp.get("advanceDeduction")), "Advance Pay deduction"),

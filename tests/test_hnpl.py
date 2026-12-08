@@ -81,14 +81,15 @@ def test_sbc_accrual_lines():
         ("payable", "credit", 35600), ("ssf", "credit", 12400)]
 
 
-def test_gw_accrual_splits_allowances_and_books_tax_adjustment_to_tds():
+def test_gw_accrual_splits_allowances_and_books_tax_adjustment_to_staff_receivable():
     lines, problem = npa.np_journal_lines(GW, internal=False)
     assert problem is None
     by_label = {l: (k, dc, a) for k, dc, a, l in lines}
     assert by_label["Salary"] == ("csi_expense", "debit", 253000)   # gross − SSF − travel − edu − unpaid
     assert by_label["Travel Allowance"] == ("csi_expense", "debit", 10000)
     assert by_label["Education Allowance"] == ("csi_expense", "debit", 15000)
-    assert by_label["TDS"] == ("tds", "credit", 45000)
+    assert by_label["TDS"] == ("tds", "credit", 40000)
+    assert by_label["Tax Adjustment Deduction"] == ("staff_receivable", "credit", 5000)
     assert by_label["SST"] == ("sst", "credit", 1000)
     assert _totals(lines) == (298000, 298000)
 
@@ -142,7 +143,7 @@ def test_resolve_accounts_by_name(unpinned):
 ZOHO_ACCOUNTS = [{"id": f"A{i}", "name": n} for i, n in enumerate([
     "Consultant Salaries and Benefits", "Staff Salaries & Wages", "Salary and Wages Payable",
     "SSF Contribution Payable", "SST Payable", "TDS Payable- Staff", "Employee Advance",
-    "Cash at Bank - SCB", "APC - Consultant Salaries and Benefits"])]
+    "Cash at Bank - SCB", "APC - Consultant Salaries and Benefits", "Staff Receivable"])]
 
 
 class _CaseDB:
@@ -194,7 +195,7 @@ def test_hnpl_csi_accrual_posts_one_balanced_journal_per_consultant(monkeypatch,
         assert round(dr, 2) == round(cr, 2)
         assert "tags" not in p["line_items"][0]
     gw_accounts = {l["account_id"] for l in posted[1]["line_items"]}
-    assert gw_accounts == {"A0", "A2", "A3", "A4", "A5"}
+    assert gw_accounts == {"A0", "A2", "A3", "A4", "A5", "A9"}   # A9: tax adjustment → Staff Receivable
     assert db.updates[-1]["zoho_journal_ids"] == ["J1", "J2"]
 
 
@@ -235,7 +236,8 @@ def test_pinned_hnpl_ids_post_without_reading_the_chart(monkeypatch):
         "Salary": "3424587000001025336", "Travel Allowance": "3424587000001025336",
         "Education Allowance": "3424587000001025336", "SSF Contribution": "3424587000001025336",
         "Net Salary": "3424587000000365013", "SSF Deduction": "3424587000001080011",
-        "SST": "3424587000000505073", "TDS": "3424587000000505065"}
+        "SST": "3424587000000505073", "TDS": "3424587000000505065",
+        "Tax Adjustment Deduction": "3424587000001705201"}
 
 
 def test_hnpl_has_no_revenue_accrual():

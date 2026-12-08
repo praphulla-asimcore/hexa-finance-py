@@ -453,7 +453,7 @@ def _parse_employee_np(row, col_map) -> dict | None:
         "totalDeduction":  _get(row, col_map, "Total Deduction"),
         # Split out for the HNPL accrual (APEX Required Accounting Entries
         # HNPL): GW books travel/education allowance on their own lines, the
-        # tax adjustment goes to TDS Payable, the advance to Employee Advance;
+        # tax adjustment goes to Staff Receivable, the advance to Employee Advance;
         # unpaid leave / absences / salary deduction reduce the salary cost.
         "travelAllowance":    _get(row, col_map, "Travel Allowance"),
         "educationAllowance": _get(row, col_map, "Education Allowance"),
