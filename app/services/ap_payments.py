@@ -104,13 +104,19 @@ def check_batch(bills: list, entity: str, payout_date: str = "", today=None, exi
     if existing and existing.get("status") != PENDING_APPROVAL:
         errors.append(f"The {entity} batch for {payout_date} ({existing['reference']}) is already approved — "
                       "choose another payout date")
+    from app.services import ap as rules
     for b in bills:
         if b.get("entity") != entity:
             errors.append(f"{b['reference']} belongs to {b.get('entity')}, not {entity}")
-        if b.get("status") != "bill_created" or not b.get("zoho_bill_id"):
+        if b.get("kind") == rules.KIND_ADVANCE:
+            if b.get("status") != rules.ADVANCE_APPROVED:
+                errors.append(f"{b['reference']} is not an approved advance")
+        elif b.get("status") != "bill_created" or not b.get("zoho_bill_id"):
             errors.append(f"{b['reference']} is not an Open Bill in Zoho")
         if b.get("payment_batch_id"):
             errors.append(f"{b['reference']} is already in payment batch {b.get('payment_batch_ref') or ''}".strip())
+        elif rules.pay_amount(b) <= 0:
+            errors.append(f"{b['reference']} has nothing left to pay")
     return errors
 
 
@@ -123,10 +129,12 @@ def payees(bills: list, banks: dict) -> list:
         g = groups.setdefault(key, {"vendorId": b["vendor_id"], "vendorName": b["vendor_name"],
                                     "currency": b["currency"], "amount": 0.0, "bills": [],
                                     "bank": banks.get(b["vendor_id"]) or merge_bank(None, None)})
-        amt = round(float(b["total_amount"]), 2)
+        from app.services.ap import pay_amount
+        amt = pay_amount(b)
         g["amount"] = round(g["amount"] + amt, 2)
-        g["bills"].append({"id": b["id"], "reference": b["reference"], "zohoBillId": b["zoho_bill_id"],
-                           "invoiceNumber": b["invoice_number"], "amount": amt})
+        g["bills"].append({"id": b["id"], "reference": b["reference"], "zohoBillId": b.get("zoho_bill_id"),
+                           "invoiceNumber": b["invoice_number"], "amount": amt,
+                           "kind": b.get("kind") or "bill"})
     return list(groups.values())
 
 
@@ -248,12 +256,14 @@ def build_files(entity: str, payee_list: list, pay_date: str, batch_ref: str, ru
 
 def vendor_payment_payload(p: dict, *, pay_date: str, paid_through: str, batch_ref: str,
                            exchange_rate=None) -> dict:
-    """Zoho vendor payment for one payee: applied in full to each of its bills."""
+    """Zoho vendor payment for one payee, applied to each of its bills for
+    the amount scheduled. Advances in it have no bill: their part of the
+    payment stays unused in Zoho, to be applied to the vendor's bill later."""
     payload = {
         "vendor_id": p["vendorId"], "payment_mode": "Bank Transfer", "amount": p["amount"],
         "date": pay_date, "paid_through_account_id": paid_through, "reference_number": batch_ref,
         "description": f"{batch_ref} – " + ", ".join(x["invoiceNumber"] for x in p["bills"]),
-        "bills": [{"bill_id": x["zohoBillId"], "amount_applied": x["amount"]} for x in p["bills"]],
+        "bills": [{"bill_id": x["zohoBillId"], "amount_applied": x["amount"]} for x in p["bills"] if x.get("zohoBillId")],
     }
     if exchange_rate:
         payload["exchange_rate"] = float(exchange_rate)
@@ -279,3 +289,8 @@ def ageing_bucket(due_date: str, today) -> str:
     if days <= 90:
         return "61–90 days"
     return "90+ days"
+
+
+def foreign_currencies(payee_list: list, base_ccy: str) -> list:
+    """Currencies in the batch that need the payment-date exchange rate."""
+    return sorted({p["currency"] for p in payee_list if p["currency"] != base_ccy})

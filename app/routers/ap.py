@@ -46,6 +46,7 @@ STATUS_LABELS = {
     rules.REJECTED: ("Rejected", "danger"),
     rules.CANCELLED: ("Cancelled", "neutral"),
     rules.PAID: ("Paid", "success"),
+    rules.ADVANCE_APPROVED: ("Advance approved — to pay", "info"),
 }
 
 
@@ -142,7 +143,7 @@ async def ap_detail(request: Request, request_id: str):
         raise HTTPException(404, "AP request not found")
     log = db.from_("ap_audit_log").select("*").eq("request_id", request_id).order("created_at").execute().data or []
     req = {k: v for k, v in req.items() if k != "document_data"}
-    return _render(request, "detail", {"user": user, "req": req, "log": log,
+    return _render(request, "detail", {"user": user, "req": req, "log": log, "balance": rules.payable_balance(req),
                                        "base_currency": get_entity_currency(req["entity"])})
 
 
@@ -239,6 +240,7 @@ async def ap_create(
     business_purpose: str = Form(""), contract_on_file: str = Form(""),
     vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
     wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
+    kind: str = Form("bill"), amount: str = Form(""),
     document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
@@ -271,18 +273,25 @@ async def ap_create(
         except Exception as e:
             return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]},
                                 status_code=502)
-        if any(l.get("tax_id") for l in line_list if isinstance(l, dict)) or tag_list:
+        if kind != rules.KIND_ADVANCE and (any(l.get("tax_id") for l in line_list if isinstance(l, dict)) or tag_list):
             taxes, tag_defs, warn = await _taxes_and_tags(org["id"])
             if warn:
                 return JSONResponse({"errors": warn}, status_code=502)
 
-    clean, errors = rules.validate_request(
-        {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number,
-         "invoice_date": invoice_date, "due_date": due_date, "fund_type": fund_type,
-         "business_purpose": business_purpose, "contract_on_file": contract_on_file,
-         "vendor_registration": vendor_registration, "exchange_rate": exchange_rate,
-         "lines": line_list, "wht_code": wht_code, "tags": tag_list},
-        vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
+    if kind == rules.KIND_ADVANCE:
+        clean, errors = rules.validate_advance(
+            {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number, "due_date": due_date,
+             "amount": amount, "fund_type": fund_type, "business_purpose": business_purpose,
+             "contract_on_file": contract_on_file, "vendor_registration": vendor_registration,
+             "exchange_rate": exchange_rate}, vendors=vendors, today=date.today(), document=doc)
+    else:
+        clean, errors = rules.validate_request(
+            {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number,
+             "invoice_date": invoice_date, "due_date": due_date, "fund_type": fund_type,
+             "business_purpose": business_purpose, "contract_on_file": contract_on_file,
+             "vendor_registration": vendor_registration, "exchange_rate": exchange_rate,
+             "lines": line_list, "wht_code": wht_code, "tags": tag_list},
+            vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
 
@@ -305,7 +314,9 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
         return None, (f"This vendor invoice is already in APEX as {dup['reference']}", 409)
 
     invoice_read, check = None, None
-    if recurring:
+    if clean.get("kind") == rules.KIND_ADVANCE:
+        pass                                   # a quotation / PO, not an invoice to check
+    elif recurring:
         check = {"status": "recurring",
                  "message": f"Raised by recurring template from {recurring['source_reference']}; "
                             "the invoice file is the template's — attach this month's in Zoho if it differs"}
@@ -325,7 +336,7 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
 
     role, first = rules.first_approver(clean["entity"])
     row = {
-        **clean,
+        **clean, "kind": clean.get("kind") or rules.KIND_BILL,
         "invoice_read": invoice_read, "amount_check": check,
         "reference": rules.next_reference([r["reference"] for r in same_entity], clean["entity"], date.today().year),
         "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
@@ -535,6 +546,12 @@ async def ap_approval_action(request: Request, token: str, action: str = Form(""
         upd = {"final_approver_name": who, "approved_at": now}
     db.from_("ap_requests").update(upd).eq("id", req["id"]).execute()
     req = {**req, **upd}
+    if req.get("kind") == rules.KIND_ADVANCE:
+        db.from_("ap_requests").update({"status": rules.ADVANCE_APPROVED}).eq("id", req["id"]).execute()
+        _audit(db, req["id"], "AP_ADVANCE_APPROVED", who)
+        _notify_preparer(db, req, "Advance approved", "Finance can now schedule the advance for payment.")
+        return _page("Approved", "#16a34a", f"<p>{html.escape(req['reference'])} is approved. Finance will "
+                                            f"schedule the advance for payment.</p>")
     result = await post_bill(db, req, who)
     if result["ok"]:
         return _page("Approved", "#16a34a", f"<p>{html.escape(req['reference'])} is approved and Bill "

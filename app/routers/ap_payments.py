@@ -21,7 +21,8 @@ from app.services import ap as rules
 from app.services import ap_payments as pay
 from app.services.bank_files import next_rcgen_run_number
 from app.services.email import email_ap_outcome, email_ap_payment_approval
-from app.services.zoho import create_vendor_payment, fetch_accounts, fetch_contact, fetch_vendors
+from app.services.zoho import (apply_credits_to_bill, create_vendor_payment, fetch_accounts, fetch_contact,
+                               fetch_open_vendor_credits, fetch_unused_vendor_payments, fetch_vendors)
 
 logger = logging.getLogger("hexa.ap.payments")
 router = APIRouter()
@@ -141,22 +142,26 @@ async def vendor_bank_save(request: Request, entity: str, vendor_id: str):
 async def payments_page(request: Request, entity: str = ""):
     user = _finance(request)
     db = _db()
-    q = db.from_("ap_requests").select(
-        "id,reference,entity,vendor_id,vendor_name,invoice_number,due_date,currency,total_amount,total_base,"
-        "status,payment_batch_id,payment_batch_ref").eq("status", rules.BILL_CREATED)
-    if entity:
-        q = q.eq("entity", entity)
     today = date.today()
     unpaid = []
-    for r in q.execute().data or []:
-        unpaid.append({**r, "bucket": pay.ageing_bucket(r["due_date"], today)})
+    for status in sorted(rules.PAYABLE_STATUSES):
+        q = db.from_("ap_requests").select(
+            "id,reference,kind,entity,vendor_id,vendor_name,invoice_number,due_date,currency,total_amount,total_base,"
+            "exchange_rate,zoho_bill_total,amount_paid,scheduled_amount,status,payment_batch_id,payment_batch_ref"
+        ).eq("status", status)
+        if entity:
+            q = q.eq("entity", entity)
+        for r in q.execute().data or []:
+            bal = rules.payable_balance(r)
+            unpaid.append({**r, "balance": bal, "balance_base": round(bal * float(r.get("exchange_rate") or 1), 2),
+                           "bucket": pay.ageing_bucket(r["due_date"], today)})
     unpaid.sort(key=lambda r: (r["entity"], str(r["due_date"]), r["reference"]))
     summary: dict = {}
     for r in unpaid:
         s = summary.setdefault(r["entity"], {"currency": get_entity_currency(r["entity"]), "total": 0.0,
                                              "buckets": {}})
-        s["total"] = round(s["total"] + float(r["total_base"]), 2)
-        s["buckets"][r["bucket"]] = round(s["buckets"].get(r["bucket"], 0) + float(r["total_base"]), 2)
+        s["total"] = round(s["total"] + r["balance_base"], 2)
+        s["buckets"][r["bucket"]] = round(s["buckets"].get(r["bucket"], 0) + r["balance_base"], 2)
     bq = db.from_("ap_payment_batches").select(
         "id,reference,entity,payout_date,status,currency,total_amount,paid_through_name,created_at")
     if entity:
@@ -240,12 +245,21 @@ async def schedule(request: Request):
     payout_date = str(body.get("payout_date") or "")
     paid_through = str(body.get("paid_through_id") or "")
     ids = [str(i) for i in body.get("bill_ids") or []]
+    amounts = {str(k): v for k, v in (body.get("amounts") or {}).items() if str(v).strip()}
     org = _org(entity)
     db = _db()
     bills = [r for i in ids for r in db.from_("ap_requests").select("*").eq("id", i).execute().data or []]
     batches = db.from_("ap_payment_batches").select("*").eq("entity", entity).execute().data or []
     existing = pay.batch_for(batches, entity, payout_date)
     errors = pay.check_batch(bills, entity, payout_date, date.today(), existing)
+    part = {}
+    for b in bills:
+        if b["id"] in amounts:
+            amt, err = rules.check_part_amount(b, amounts[b["id"]])
+            if err:
+                errors.append(err)
+            elif amt < rules.payable_balance(b):
+                part[b["id"]] = amt
     if not existing and not paid_through:
         errors.append("Choose the Zoho bank account the payment is made from")
     if errors:
@@ -270,10 +284,11 @@ async def schedule(request: Request):
         _audit(db, None, "AP_BATCH_CREATED", by, user.get("id"), _ip(request), batch_id=batch["id"],
                meta={"entity": entity, "payoutDate": payout_date, "paidThrough": accts[paid_through]})
     for b in bills:
-        db.from_("ap_requests").update({"payment_batch_id": batch["id"],
-                                        "payment_batch_ref": batch["reference"]}).eq("id", b["id"]).execute()
+        db.from_("ap_requests").update({"payment_batch_id": batch["id"], "payment_batch_ref": batch["reference"],
+                                        "scheduled_amount": part.get(b["id"])}).eq("id", b["id"]).execute()
         _audit(db, b["id"], "AP_SCHEDULED_FOR_PAYMENT", by, user.get("id"), _ip(request),
-               meta={"batch": batch["reference"], "payoutDate": payout_date})
+               meta={"batch": batch["reference"], "payoutDate": payout_date,
+                     "amount": part.get(b["id"]) or rules.payable_balance(b), "part": b["id"] in part})
     _audit(db, None, "AP_BATCH_BILLS_ADDED", by, user.get("id"), _ip(request), batch_id=batch["id"],
            meta={"bills": [b["reference"] for b in bills]})
     batch = await _rebuild(db, batch, by)
@@ -291,8 +306,10 @@ async def batch_page(request: Request, batch_id: str):
     batch.pop("workbook_data", None)
     log = sorted(db.from_("ap_audit_log").select("*").eq("batch_id", batch_id).execute().data or [],
                  key=lambda e: str(e.get("created_at")))
+    bills = [{**b, "balance": rules.payable_balance(b)} for b in _batch_bills(db, batch_id)]
     return _render(request, "batch", {"user": user, "batch": batch, "log": log, "batch_labels": BATCH_LABELS,
-                                      "bills": _batch_bills(db, batch_id), "today": date.today().isoformat()})
+                                      "bills": bills, "today": date.today().isoformat(),
+                                      "foreign": pay.foreign_currencies(batch.get("payees") or [], batch["currency"])})
 
 
 def _file(data_b64: str, name: str) -> Response:
@@ -347,7 +364,8 @@ async def remove_bill(request: Request, batch_id: str, request_id: str):
         return JSONResponse({"error": "Bills can only be taken out while the batch awaits approval"}, status_code=409)
     if not any(b["id"] == request_id for b in _batch_bills(db, batch_id)):
         raise HTTPException(404, "That bill is not in this batch")
-    db.from_("ap_requests").update({"payment_batch_id": None, "payment_batch_ref": None}).eq("id", request_id).execute()
+    db.from_("ap_requests").update({"payment_batch_id": None, "payment_batch_ref": None,
+                                    "scheduled_amount": None}).eq("id", request_id).execute()
     by = _who(user)
     _audit(db, request_id, "AP_UNSCHEDULED", by, user.get("id"), _ip(request), meta={"batch": batch["reference"]})
     batch = await _rebuild(db, batch, by)
@@ -377,7 +395,8 @@ async def cancel_batch(request: Request, batch_id: str):
 def _release(db, batch_id: str) -> None:
     for b in _batch_bills(db, batch_id):
         if b["status"] != rules.PAID:
-            db.from_("ap_requests").update({"payment_batch_id": None, "payment_batch_ref": None}).eq("id", b["id"]).execute()
+            db.from_("ap_requests").update({"payment_batch_id": None, "payment_batch_ref": None,
+                                            "scheduled_amount": None}).eq("id", b["id"]).execute()
 
 
 # ─── Payment approval link ────────────────────────────────────────────────────
@@ -496,6 +515,19 @@ async def confirm_paid(request: Request, batch_id: str):
     except ValueError:
         return JSONResponse({"error": "Enter the date the bank paid (not in the future)"}, status_code=422)
 
+    fx = dict(batch.get("fx_rates") or {})
+    for ccy in pay.foreign_currencies(batch.get("payees") or [], batch["currency"]):
+        raw = str(form.get(f"fx_{ccy}") or "").replace(",", "").strip()
+        if raw:
+            try:
+                fx[ccy] = float(raw)
+                assert fx[ccy] > 0
+            except (ValueError, AssertionError):
+                return JSONResponse({"error": f"The {ccy} rate is not a positive number"}, status_code=422)
+        if not fx.get(ccy):
+            return JSONResponse({"error": f"Enter the {ccy} → {batch['currency']} rate on the payment date "
+                                          f"(Zoho books the exchange gain or loss from it)"}, status_code=422)
+
     by = _who(user)
     bills = {b["id"]: b for b in _batch_bills(db, batch_id)}
     results = {r["vendorId"] + "|" + r["currency"]: r for r in (batch.get("zoho_results") or [])}
@@ -503,7 +535,7 @@ async def confirm_paid(request: Request, batch_id: str):
         key = p["vendorId"] + "|" + p["currency"]
         if results.get(key, {}).get("ok"):
             continue
-        rate = next((bills[x["id"]].get("exchange_rate") for x in p["bills"] if x["id"] in bills), None)
+        rate = fx.get(p["currency"])
         payload = pay.vendor_payment_payload(p, pay_date=paid_at, paid_through=batch["paid_through_id"],
                                              batch_ref=batch["reference"] + (f" / {bank_ref}" if bank_ref else ""),
                                              exchange_rate=rate if p["currency"] != batch["currency"] else None)
@@ -512,10 +544,20 @@ async def confirm_paid(request: Request, batch_id: str):
             results[key] = {"vendorId": p["vendorId"], "currency": p["currency"], "vendorName": p["vendorName"],
                             "ok": True, "paymentId": vp.get("payment_id", "")}
             for x in p["bills"]:
-                db.from_("ap_requests").update({"status": rules.PAID, "paid_at": paid_at,
-                                                "zoho_payment_id": vp.get("payment_id", "")}).eq("id", x["id"]).execute()
-                _audit(db, x["id"], "AP_PAID", by, user.get("id"), _ip(request),
-                       meta={"batch": batch["reference"], "paidAt": paid_at, "zohoPaymentId": vp.get("payment_id")})
+                bill = bills.get(x["id"]) or (db.from_("ap_requests").select("*").eq("id", x["id"]).execute().data or [{}])[0]
+                upd = {**rules.settle(bill, x["amount"]), "paid_at": paid_at,
+                       "zoho_payment_id": vp.get("payment_id", "")}
+                if upd.get("status") != rules.PAID:
+                    if bill.get("kind") == rules.KIND_ADVANCE:
+                        upd["status"] = rules.PAID              # an advance is paid once, for what was scheduled
+                    else:                                       # part paid: back to unpaid for the rest
+                        upd.update(payment_batch_id=None, payment_batch_ref=None)
+                db.from_("ap_requests").update(upd).eq("id", x["id"]).execute()
+                _audit(db, x["id"], "AP_PAID" if upd.get("status") == rules.PAID else "AP_PART_PAID", by,
+                       user.get("id"), _ip(request),
+                       meta={"batch": batch["reference"], "paidAt": paid_at, "amount": x["amount"],
+                             "paidSoFar": upd["amount_paid"], "zohoPaymentId": vp.get("payment_id"),
+                             **({"rate": rate} if rate and p["currency"] != batch["currency"] else {})})
         except Exception as e:
             results[key] = {"vendorId": p["vendorId"], "currency": p["currency"], "vendorName": p["vendorName"],
                             "ok": False, "error": str(e)}
@@ -523,8 +565,71 @@ async def confirm_paid(request: Request, batch_id: str):
     db.from_("ap_payment_batches").update({
         "status": pay.PAID if all_ok else pay.PAID_PARTLY, "paid_at": paid_at,
         "bank_reference": bank_ref or batch.get("bank_reference"), "zoho_results": list(results.values()),
+        "fx_rates": fx or None,
     }).eq("id", batch_id).execute()
     _audit(db, None, "AP_BATCH_PAID" if all_ok else "AP_BATCH_PAID_ZOHO_ERRORS", by, user.get("id"), _ip(request),
            batch_id=batch_id, meta={"paidAt": paid_at, "bankReference": bank_ref,
-                                    "failed": [r for r in results.values() if not r["ok"]]})
+                                    "failed": [r for r in results.values() if not r["ok"]], "fxRates": fx})
     return JSONResponse({"ok": all_ok, "results": list(results.values())}, status_code=200 if all_ok else 502)
+
+
+# ─── Vendor credits and advances → a bill ─────────────────────────────────────
+
+async def _open_credits(req: dict) -> tuple[list, dict]:
+    credits = await fetch_open_vendor_credits(req["zoho_org_id"], req["vendor_id"])
+    advances = await fetch_unused_vendor_payments(req["zoho_org_id"], req["vendor_id"])
+    rows = ([{"kind": "credit", "id": c["id"], "number": c["number"], "date": c["date"], "currency": c["currency"],
+              "open": c["balance"], "label": "Vendor credit"} for c in credits]
+            + [{"kind": "advance", "id": a["id"], "number": a["number"], "date": a["date"], "currency": a["currency"],
+                "open": a["balance"], "label": "Advance (unused payment)"} for a in advances])
+    rows = [r for r in rows if not r["currency"] or r["currency"] == req["currency"]]
+    return rows, {(r["kind"], str(r["id"])): r["open"] for r in rows}
+
+
+@router.get("/api/ap/requests/{request_id}/credits")
+async def bill_credits(request: Request, request_id: str):
+    _finance(request)
+    db = _db()
+    req = (db.from_("ap_requests").select("*").eq("id", request_id).execute().data or [None])[0]
+    if not req:
+        raise HTTPException(404, "AP request not found")
+    try:
+        rows, _ = await _open_credits(req)
+    except Exception as e:
+        return JSONResponse({"error": f"Could not read the vendor's credits in Zoho: {e}"}, status_code=502)
+    return JSONResponse({"balance": rules.payable_balance(req), "currency": req["currency"], "credits": rows})
+
+
+@router.post("/api/ap/requests/{request_id}/apply-credits")
+async def apply_credits(request: Request, request_id: str):
+    """Apply the vendor's open credit notes and unused payments (advances) to
+    an Open Bill. Amounts are re-checked against Zoho first."""
+    user = _finance(request)
+    db = _db()
+    req = (db.from_("ap_requests").select("*").eq("id", request_id).execute().data or [None])[0]
+    if not req:
+        raise HTTPException(404, "AP request not found")
+    body = await request.json()
+    try:
+        _, available = await _open_credits(req)
+    except Exception as e:
+        return JSONResponse({"errors": [f"Could not read the vendor's credits in Zoho: {e}"]}, status_code=502)
+    clean, errors = rules.check_credit_application(req, body.get("credits") or [], available)
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
+    by = _who(user)
+    try:
+        await apply_credits_to_bill(req["zoho_org_id"], req["zoho_bill_id"],
+                                    vendor_credits=[(c["id"], c["amount"]) for c in clean if c["kind"] == "credit"],
+                                    payments=[(c["id"], c["amount"]) for c in clean if c["kind"] == "advance"])
+    except Exception as e:
+        _audit(db, req["id"], "AP_CREDITS_FAILED", by, user.get("id"), _ip(request), meta={"error": str(e)})
+        return JSONResponse({"errors": [f"Zoho refused: {e}"]}, status_code=502)
+    total = round(sum(c["amount"] for c in clean), 2)
+    upd = rules.settle(req, total)
+    upd.pop("scheduled_amount", None)
+    db.from_("ap_requests").update(upd).eq("id", req["id"]).execute()
+    _audit(db, req["id"], "AP_CREDITS_APPLIED", by, user.get("id"), _ip(request),
+           meta={"applied": clean, "total": total, "settledSoFar": upd["amount_paid"],
+                 "fullySettled": upd.get("status") == rules.PAID})
+    return JSONResponse({"ok": True, "applied": total, "balance": rules.payable_balance({**req, **upd})})

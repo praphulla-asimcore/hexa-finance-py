@@ -40,13 +40,15 @@
     </div>
     {% else %}<p style="color:var(--text-muted);font-size:13px">Choose an entity to schedule bills for payment.</p>{% endif %}
     <div style="overflow:auto"><table class="bene-table">
-      <thead><tr>{% if entity %}<th></th>{% endif %}<th>Reference</th><th>Entity</th><th>Vendor</th><th>Invoice</th><th>Due</th><th>Age</th><th style="text-align:right">Amount</th><th>Batch</th></tr></thead>
+      <thead><tr>{% if entity %}<th></th>{% endif %}<th>Reference</th><th>Entity</th><th>Vendor</th><th>Invoice</th><th>Due</th><th>Age</th><th style="text-align:right">Balance</th>{% if entity %}<th style="text-align:right">Pay now</th>{% endif %}<th>Batch</th></tr></thead>
       <tbody>{% for r in unpaid %}
         <tr>{% if entity %}<td>{% if not r.payment_batch_id %}<input type="checkbox" class="ap-pick" value="{{ r.id }}">{% endif %}</td>{% endif %}
-          <td><a href="#" hx-get="/ap/{{ r.id }}" hx-target="#main-content" hx-push-url="true">{{ r.reference }}</a></td>
+          <td><a href="#" hx-get="/ap/{{ r.id }}" hx-target="#main-content" hx-push-url="true">{{ r.reference }}</a>{% if r.kind == 'advance' %} <span class="badge badge-info">Advance</span>{% endif %}</td>
           <td>{{ r.entity }}</td><td>{{ r.vendor_name }}</td><td>{{ r.invoice_number }}</td><td>{{ (r.due_date|string)[:10] }}</td>
           <td><span class="badge badge-{% if r.bucket == 'Not due' %}neutral{% elif r.bucket == '1–30 days' %}warning{% else %}danger{% endif %}">{{ r.bucket }}</span></td>
-          <td style="text-align:right;white-space:nowrap">{{ r.currency }} {{ money(r.total_amount) }}</td>
+          <td style="text-align:right;white-space:nowrap">{{ r.currency }} {{ money(r.balance) }}
+            {% if r.amount_paid %}<div style="font-size:11px;color:var(--text-muted)">of {{ money(r.zoho_bill_total or r.total_amount) }}</div>{% endif %}</td>
+          {% if entity %}<td style="text-align:right">{% if not r.payment_batch_id and r.kind != 'advance' %}<input class="input ap-part" data-id="{{ r.id }}" inputmode="decimal" placeholder="{{ money(r.balance) }}" title="Leave empty to pay the balance; enter less to pay part" style="width:120px;text-align:right">{% elif r.scheduled_amount %}{{ money(r.scheduled_amount) }}{% endif %}</td>{% endif %}
           <td>{% if r.payment_batch_id %}<a href="#" hx-get="/ap/payments/{{ r.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ r.payment_batch_ref }}</a>{% else %}—{% endif %}</td></tr>
       {% endfor %}</tbody>
     </table></div>
@@ -80,7 +82,8 @@
 async function apSchedule() {
   const ids = [...document.querySelectorAll('.ap-pick:checked')].map(c => c.value);
   const body = {entity: '{{ entity }}', payout_date: document.getElementById('ap-payout').value,
-                paid_through_id: document.getElementById('ap-paid-through').value, bill_ids: ids};
+                paid_through_id: document.getElementById('ap-paid-through').value, bill_ids: ids,
+                amounts: Object.fromEntries([...document.querySelectorAll('.ap-part')].filter(i => ids.includes(i.dataset.id) && i.value.trim()).map(i => [i.dataset.id, i.value.trim()]))};
   const r = await fetch('/api/ap/payments/schedule', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
   const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
   const box = document.getElementById('ap-sched-errors');

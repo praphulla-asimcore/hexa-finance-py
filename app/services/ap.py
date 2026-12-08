@@ -38,7 +38,13 @@ BILL_FAILED = "bill_failed"
 REJECTED = "rejected"
 CANCELLED = "cancelled"
 PAID = "paid"
-OPEN_STATUSES = {PENDING_REVIEW, PENDING_FINAL, BILL_FAILED, BILL_CREATED, PAID}
+ADVANCE_APPROVED = "advance_approved"       # an approved advance: no Zoho bill, waiting to be paid
+OPEN_STATUSES = {PENDING_REVIEW, PENDING_FINAL, BILL_FAILED, BILL_CREATED, PAID, ADVANCE_APPROVED}
+PAYABLE_STATUSES = {BILL_CREATED, ADVANCE_APPROVED}
+
+# Request kinds
+KIND_BILL = "bill"
+KIND_ADVANCE = "advance"    # money paid to a vendor before its invoice (a Zoho vendor payment with no bill)
 
 
 def _r2(x) -> float:
@@ -359,3 +365,133 @@ def check_recurring(form: dict, today: date) -> tuple[dict | None, list]:
     start = f"{today.year + (today.month == 12):04d}-{nxt:02d}"     # from next month: this month's bill exists
     return {"day_of_month": day, "invoice_prefix": prefix, "end_date": end.isoformat() if end else None,
             "start_period": start}, []
+
+
+# ─── Advances and part payments ───────────────────────────────────────────────
+
+def validate_advance(form: dict, *, vendors: list, today: date, document: dict | None) -> tuple[dict | None, list]:
+    """An advance payment request: vendor, amount, the quotation / PO it is
+    for, the date it is needed by. Approved like a bill (same limits), then
+    paid as a Zoho vendor payment with no bill; the unused amount is applied
+    to the vendor's bill later (Apply credits on the bill)."""
+    errors = []
+    entity = str(form.get("entity") or "").strip().upper()
+    org = ORGS.get(entity)
+    if not org:
+        errors.append("Choose an entity")
+    base_ccy = get_entity_currency(entity) if org else ""
+    vendor = next((v for v in vendors if v["id"] == str(form.get("vendor_id") or "")), None)
+    if not vendor:
+        errors.append("Choose a vendor from the entity's Zoho vendor list")
+    currency = (vendor or {}).get("currency") or base_ccy
+    ref = " ".join(str(form.get("invoice_number") or "").split())
+    if not invoice_key(ref):
+        errors.append("Quotation / PO number is required")
+    needed = _parse_date(form.get("due_date"), "Needed-by date", errors)
+    try:
+        amount = _r2(str(form.get("amount") or "").replace(",", ""))
+    except ValueError:
+        amount = 0.0
+    if amount <= 0:
+        errors.append("Advance amount must be more than zero")
+    fund_type = str(form.get("fund_type") or "").strip().lower()
+    if fund_type not in AP_FUND_TYPES:
+        errors.append("Choose a fund type")
+    purpose = " ".join(str(form.get("business_purpose") or "").split())
+    if len(purpose) < MIN_PURPOSE_CHARS:
+        errors.append(f"Business purpose must be at least {MIN_PURPOSE_CHARS} characters")
+    contract = str(form.get("contract_on_file") or "").strip().lower()
+    if contract not in CONTRACT_CHOICES:
+        errors.append("Say whether a vendor contract is on file (Yes / No / N/A)")
+    registration = str(form.get("vendor_registration") or "").strip().lower()
+    if registration not in REGISTRATION_CHOICES:
+        errors.append("Say whether the vendor registration form is on file (Yes / No / Not required)")
+    rate = None
+    if vendor and currency != base_ccy:
+        try:
+            rate = float(str(form.get("exchange_rate") or "").replace(",", ""))
+        except ValueError:
+            rate = 0.0
+        if not rate or rate <= 0:
+            errors.append(f"The vendor is paid in {currency}: enter the exchange rate to {base_ccy}")
+    if not document or not document.get("data"):
+        errors.append("Attach the quotation, PO or proforma invoice (PDF, JPG or PNG)")
+    elif document.get("mime") not in DOC_TYPES:
+        errors.append("The document must be a PDF, JPG or PNG")
+    elif len(document["data"]) > MAX_DOC_BYTES:
+        errors.append("The document is larger than 10 MB")
+    if errors:
+        return None, errors
+    base = _r2(amount * rate) if rate else amount
+    return {
+        "kind": KIND_ADVANCE, "entity": entity, "entity_name": org["name"], "zoho_org_id": org["id"],
+        "vendor_id": vendor["id"], "vendor_name": vendor["name"], "currency": currency, "exchange_rate": rate,
+        "invoice_number": ref, "invoice_number_key": invoice_key(ref),
+        "invoice_date": today.isoformat(), "due_date": needed.isoformat(),
+        "fund_type": fund_type, "business_purpose": purpose, "contract_on_file": contract,
+        "vendor_registration": registration,
+        "lines": [{"account_id": "", "account_name": "Vendor advance", "description": f"Advance against {ref}",
+                   "amount": amount}],
+        "subtotal": amount, "tax_total": 0.0, "gross_amount": amount, "wht_amount": 0.0, "tags": [],
+        "total_amount": amount, "total_base": base, "needs_final": needs_final_approval(entity, base),
+    }, []
+
+
+def pay_amount(req: dict) -> float:
+    """What a batch pays on this bill: the scheduled part, else the balance."""
+    s = req.get("scheduled_amount")
+    return _r2(s) if s not in (None, "") else payable_balance(req)
+
+
+def check_part_amount(req: dict, value) -> tuple[float | None, str]:
+    """Clean a part-payment amount for a bill → (amount, error)."""
+    bal = payable_balance(req)
+    try:
+        amt = _r2(str(value).replace(",", ""))
+    except ValueError:
+        return None, f"{req['reference']}: amount is not a number"
+    if amt <= 0:
+        return None, f"{req['reference']}: amount must be more than zero"
+    if amt > bal:
+        return None, f"{req['reference']}: amount is more than the balance {req['currency']} {bal:,.2f}"
+    return amt, ""
+
+
+def settle(req: dict, amount: float) -> dict:
+    """The bill's update after ``amount`` is paid or applied to it."""
+    paid = _r2(float(req.get("amount_paid") or 0) + amount)
+    total = payable_balance({**req, "amount_paid": 0})
+    upd = {"amount_paid": paid, "scheduled_amount": None}
+    if total - paid <= 0.005:
+        upd["status"] = PAID
+    return upd
+
+
+def check_credit_application(req: dict, picks: list, available: dict) -> tuple[list, list]:
+    """Clean credits to apply to a bill. ``picks`` = [{id, kind, amount}],
+    ``available`` = {(kind, id): open amount} from Zoho. → (clean, errors)."""
+    errors, clean = [], []
+    if req.get("kind") == KIND_ADVANCE or req.get("status") != BILL_CREATED or not req.get("zoho_bill_id"):
+        return [], ["Credits can only be applied to an Open Bill in Zoho"]
+    if req.get("payment_batch_id"):
+        return [], [f"Take the bill out of payment batch {req.get('payment_batch_ref') or ''} first".strip()]
+    for p in picks:
+        key = (str(p.get("kind")), str(p.get("id")))
+        try:
+            amt = _r2(str(p.get("amount") or 0).replace(",", ""))
+        except ValueError:
+            amt = 0.0
+        if amt <= 0:
+            continue
+        if key not in available:
+            errors.append("A credit or advance is no longer open in Zoho — reload")
+        elif amt > available[key] + 0.005:
+            errors.append(f"Only {available[key]:,.2f} is left on that {'credit note' if key[0] == 'credit' else 'advance'}")
+        else:
+            clean.append({"kind": key[0], "id": key[1], "amount": amt})
+    total = _r2(sum(c["amount"] for c in clean))
+    if not clean and not errors:
+        errors.append("Enter an amount to apply")
+    if total > payable_balance(req) + 0.005:
+        errors.append(f"That is more than the bill's balance {req['currency']} {payable_balance(req):,.2f}")
+    return clean, errors

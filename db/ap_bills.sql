@@ -8,7 +8,7 @@ create table if not exists ap_requests (
     entity                  text not null,
     entity_name             text,
     zoho_org_id             text not null,
-    status                  text not null,              -- pending_review | pending_final | bill_failed | bill_created | rejected | cancelled
+    status                  text not null,              -- pending_review | pending_final | bill_failed | bill_created | advance_approved | paid | rejected | cancelled
 
     vendor_id               text not null,              -- Zoho contact_id
     vendor_name             text not null,
@@ -68,7 +68,11 @@ create table if not exists ap_requests (
     paid_at                 date,
     zoho_payment_id         text,
 
-    recurring_id            uuid,                       -- ap_recurring.id when raised by a template
+    recurring_id            uuid,
+
+    kind                    text not null default 'bill',   -- bill | advance (vendor payment with no bill)
+    amount_paid             numeric(16,2) not null default 0, -- paid, or settled with credits / advances
+    scheduled_amount        numeric(16,2),              -- part payment in the current batch (null = the balance)                       -- ap_recurring.id when raised by a template
 
     created_at              timestamptz not null default now()
 );
@@ -134,6 +138,7 @@ create table if not exists ap_payment_batches (
     bank_reference          text,
     zoho_results            jsonb,                      -- [{vendorId, ok, paymentId | error}]
     reminded_at             timestamptz,                -- last "past payout date" reminder
+    fx_rates                jsonb,                      -- {CCY: rate on the payment date} for foreign payees
     created_at              timestamptz not null default now()
 );
 create index if not exists idx_ap_batches_entity_date on ap_payment_batches (entity, payout_date);

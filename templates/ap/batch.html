@@ -34,6 +34,8 @@
     <form onsubmit="return apPaid(event)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
       <div><label class="label">Date the bank paid</label><input class="input" type="date" name="paid_date" max="{{ today }}" value="{{ (batch.paid_at|string)[:10] if batch.paid_at else '' }}" required></div>
       <div><label class="label">Bank reference (optional)</label><input class="input" name="bank_reference" value="{{ batch.bank_reference or '' }}"></div>
+      {% for ccy in foreign %}<div><label class="label">Rate on payment date: 1 {{ ccy }} = ? {{ batch.currency }}</label>
+        <input class="input" name="fx_{{ ccy }}" inputmode="decimal" value="{{ (batch.fx_rates or {}).get(ccy, '') }}" required></div>{% endfor %}
       <button class="btn btn-primary">Record payments in Zoho</button>
     </form>
   </div>
@@ -48,7 +50,7 @@
         <tr><td>{{ p.vendorName }}</td><td>{{ p.bank.bank_name or p.bank.bank_code }}</td><td>{{ p.bank.account_number }}{% if p.bank.source %} <span style="font-size:11px;color:var(--text-muted)">({{ p.bank.source }})</span>{% endif %}</td>
           <td style="text-align:right;white-space:nowrap">{{ p.currency }} {{ money(p.amount) }}</td>
           <td>{% if p.reason %}<span class="badge badge-warning">Manual</span> <span style="font-size:12px">{{ p.reason }}</span>{% else %}<span class="badge badge-success">Bank file</span>{% endif %}</td>
-          <td style="font-size:12px">{% for x in p.bills %}{{ x.reference }} ({{ x.invoiceNumber }}){% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+          <td style="font-size:12px">{% for x in p.bills %}{{ x.reference }} ({{ x.invoiceNumber }}{% if x.kind == 'advance' %}, advance{% endif %}) {{ money(x.amount) }}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
           <td style="font-size:12px">{% if zr %}{% if zr[0].ok %}<span class="badge badge-success">{{ zr[0].paymentId }}</span>{% else %}<span style="color:#b91c1c">{{ zr[0].error }}</span>{% endif %}{% else %}—{% endif %}</td></tr>
       {% endfor %}</tbody>
     </table>
@@ -58,7 +60,7 @@
   <div class="card" style="margin-bottom:16px">
     <h3 style="margin:0 0 8px">Bills in this batch</h3>
     <table class="bene-table">{% for b in bills %}
-      <tr><td>{{ b.reference }}</td><td>{{ b.vendor_name }}</td><td>{{ b.invoice_number }}</td><td style="text-align:right">{{ b.currency }} {{ money(b.total_amount) }}</td>
+      <tr><td>{{ b.reference }}</td><td>{{ b.vendor_name }}</td><td>{{ b.invoice_number }}</td><td style="text-align:right">{{ b.currency }} {{ money(b.scheduled_amount or b.balance) }}{% if b.scheduled_amount %} <span style="font-size:11px;color:var(--text-muted)">(part)</span>{% endif %}</td>
         <td><button class="btn btn-secondary btn-sm" onclick="apBatch('/api/ap/payments/{{ batch.id }}/remove-bill/{{ b.id }}', 'Take {{ b.reference }} out of this batch? The approver gets a fresh link.')">Take out</button></td></tr>
     {% endfor %}</table>
   </div>

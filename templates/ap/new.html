@@ -10,7 +10,12 @@
   <form id="ap-form" class="card" onsubmit="return apSubmit(event)">
     <div id="ap-errors" style="display:none;border:1px solid #fca5a5;background:#fef2f2;padding:10px 14px;border-radius:8px;margin-bottom:14px"></div>
 
-    <div style="margin-bottom:14px"><label class="label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
+    <div style="display:flex;gap:18px;margin-bottom:14px;font-size:14px">
+      <label><input type="radio" name="kind" value="bill" checked onchange="apKind()"> Vendor invoice (bill)</label>
+      <label><input type="radio" name="kind" value="advance" onchange="apKind()"> Advance payment (before the invoice)</label>
+    </div>
+
+    <div style="margin-bottom:14px"><label class="label" id="ap-doc-label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <input class="input" type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" {% if not prefill %}required{% endif %} style="max-width:420px">
         <button type="button" class="btn btn-secondary btn-sm" id="ap-read" onclick="apRead()">Read invoice and prefill</button>
@@ -27,9 +32,11 @@
         <select class="input" name="vendor_id" id="ap-vendor" onchange="apVendorChanged()" required disabled>
           <option value="">Choose the entity first</option>
         </select></div>
-      <div><label class="label">Vendor invoice number</label><input class="input" name="invoice_number" required></div>
-      <div><label class="label">Invoice date</label><input class="input" type="date" name="invoice_date" required></div>
-      <div><label class="label">Due date</label><input class="input" type="date" name="due_date" required></div>
+      <div><label class="label" id="ap-inv-label">Vendor invoice number</label><input class="input" name="invoice_number" required></div>
+      <div class="ap-bill-only"><label class="label">Invoice date</label><input class="input" type="date" name="invoice_date" required></div>
+      <div><label class="label" id="ap-due-label">Due date</label><input class="input" type="date" name="due_date" required></div>
+      <div class="ap-adv-only" style="display:none"><label class="label">Advance amount (<span class="ap-ccy2">—</span>)</label>
+        <input class="input" name="amount" id="ap-adv-amt" inputmode="decimal"></div>
       <div><label class="label">Fund type</label>
         <select class="input" name="fund_type" required><option value="">Choose…</option>
           {% for k, v in fund_types.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
@@ -40,7 +47,7 @@
       <div><label class="label">Vendor registration form</label>
         <select class="input" name="vendor_registration" required><option value="">Choose…</option>
           <option value="yes">Yes</option><option value="no">No</option><option value="not_required">Not required</option></select></div>
-      <div><label class="label">Withholding tax</label>
+      <div class="ap-bill-only"><label class="label">Withholding tax</label>
         <select class="input" name="wht_code" id="ap-wht" onchange="apTotals()"><option value="">None</option></select></div>
       <div id="ap-rate-box" style="display:none"><label class="label" id="ap-rate-label">Exchange rate</label>
         <input class="input" name="exchange_rate" id="ap-rate" inputmode="decimal" oninput="apTotals()"></div>
@@ -49,6 +56,7 @@
     <div style="margin-top:14px"><label class="label">Business purpose (at least 30 characters)</label>
       <textarea class="input" name="business_purpose" rows="2" required minlength="30"></textarea></div>
 
+    <div class="ap-bill-only">
     <div id="ap-tags" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:14px"></div>
     <div id="ap-setup-warn" style="display:none;font-size:12px;color:#b45309;margin-top:6px"></div>
 
@@ -61,6 +69,7 @@
         <td style="text-align:right;font-size:13px;line-height:1.7"><span id="ap-sub">0.00</span><br><span id="ap-tax">0.00</span><br><b id="ap-gross">0.00</b><br><span id="ap-whtamt">0.00</span><br><b id="ap-total">0.00</b>
           <div id="ap-total-base" style="font-size:12px;color:var(--text-muted)"></div></td><td></td></tr></tfoot>
     </table>
+    </div>
 
 
     {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">
@@ -99,10 +108,24 @@
     apVendorChanged(); apAddLine();
   };
 
+  window.apKind = function () {
+    const adv = document.querySelector('input[name="kind"]:checked').value === 'advance';
+    document.querySelectorAll('.ap-bill-only').forEach(e => e.style.display = adv ? 'none' : '');
+    document.querySelectorAll('.ap-adv-only').forEach(e => e.style.display = adv ? '' : 'none');
+    document.getElementById('ap-read').style.display = adv ? 'none' : '';
+    const form = document.getElementById('ap-form');
+    form.invoice_date.required = !adv; document.getElementById('ap-adv-amt').required = adv;
+    document.getElementById('ap-inv-label').textContent = adv ? 'Quotation / PO number' : 'Vendor invoice number';
+    document.getElementById('ap-due-label').textContent = adv ? 'Needed by' : 'Due date';
+    document.getElementById('ap-doc-label').textContent = adv ? 'Quotation, PO or proforma invoice (PDF, JPG or PNG, up to 10 MB)'
+                                                              : 'Vendor invoice (PDF, JPG or PNG, up to 10 MB)';
+  };
+
   window.apVendorChanged = function () {
     const v = apState.vendors.find(x => x.id === document.getElementById('ap-vendor').value);
     const ccy = (v && v.currency) || apState.base;
     document.getElementById('ap-ccy').textContent = ccy || '—';
+    document.querySelectorAll('.ap-ccy2').forEach(e => e.textContent = ccy || '—');
     const foreign = v && ccy !== apState.base;
     document.getElementById('ap-rate-box').style.display = foreign ? '' : 'none';
     document.getElementById('ap-rate-label').textContent = `Exchange rate (1 ${ccy} = ? ${apState.base})`;
@@ -209,6 +232,8 @@
   (async function () {
     const p = {{ prefill | tojson }};
     const form = document.getElementById('ap-form');
+    if (p.kind === 'advance') { document.querySelector('input[name="kind"][value="advance"]').checked = true; apKind();
+                                form.amount.value = p.total_amount; }
     document.getElementById('ap-entity').value = p.entity;
     await apLoadEntity();
     document.getElementById('ap-vendor').value = p.vendor_id; apVendorChanged();

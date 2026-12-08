@@ -26,7 +26,11 @@
 
   <div class="card" style="margin-bottom:16px">
     <table class="bene-table">
+      {% if req.kind == 'advance' %}
+      <tr><td style="width:200px;color:var(--text-muted)">Advance</td><td><span class="badge badge-info">Advance payment</span> against {{ req.invoice_number }}, needed by {{ (req.due_date or '')[:10] }} — paid as a Zoho vendor payment with no bill; apply it to the vendor's bill when the invoice comes</td></tr>
+      {% else %}
       <tr><td style="width:200px;color:var(--text-muted)">Vendor invoice</td><td>{{ req.invoice_number }} dated {{ (req.invoice_date or '')[:10] }}, due {{ (req.due_date or '')[:10] }}</td></tr>
+      {% endif %}
       {% if req.tax_total or req.wht_amount %}
       <tr><td style="color:var(--text-muted)">Invoice total</td><td>{{ money(req.currency, req.gross_amount) }} (before tax {{ money(req.currency, req.subtotal) }}, tax {{ money(req.currency, req.tax_total or 0) }})</td></tr>
       {% if req.wht_amount %}<tr><td style="color:var(--text-muted)">Withholding tax</td><td>{{ req.wht_label }} − {{ money(req.currency, req.wht_amount) }} → {{ req.wht_account_name }}</td></tr>{% endif %}
@@ -34,6 +38,7 @@
       {% if req.tags %}<tr><td style="color:var(--text-muted)">Reporting tags</td><td>{% for t in req.tags %}{{ t.tag_name }}: {{ t.option_name }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Due to vendor</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
         {% if req.exchange_rate %} · rate {{ req.exchange_rate }} → {{ money(base_currency, req.total_base) }}{% endif %}</td></tr>
+      {% if req.amount_paid %}<tr><td style="color:var(--text-muted)">Paid or settled</td><td>{{ money(req.currency, req.amount_paid) }} · balance <b>{{ money(req.currency, balance) }}</b></td></tr>{% endif %}
       {% if req.amount_check %}{% set ck = req.amount_check %}
       <tr><td style="color:var(--text-muted)">Invoice check</td><td><span class="badge badge-{% if ck.status == 'match' %}success{% elif ck.status == 'mismatch' %}danger{% else %}warning{% endif %}">{{ ck.status }}</span> {{ ck.message }}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(req.fund_type, req.fund_type) }}</td></tr>
@@ -54,7 +59,7 @@
   </div>
 
   <div class="card" style="margin-bottom:16px">
-    <h3 style="margin:0 0 8px">Bill lines</h3>
+    <h3 style="margin:0 0 8px">{% if req.kind == 'advance' %}Amount{% else %}Bill lines{% endif %}</h3>
     <table class="bene-table">
       <thead><tr><th>Account</th><th>Description</th><th>Tax</th><th style="text-align:right">Amount</th></tr></thead>
       <tbody>{% for l in req.lines %}
@@ -67,7 +72,15 @@
   <button class="btn btn-danger btn-sm" style="margin-bottom:16px" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
   {% endif %}
 
-  {% if req.status in ['bill_created','paid'] and (user.role in ['admin','preparer','approver'] or req.prepared_by_id|string == user.id|string) %}
+  {% if req.status == 'bill_created' and req.kind != 'advance' and not req.payment_batch_id and user.role in ['admin','preparer','approver'] %}
+  <details class="card" style="margin-bottom:16px" ontoggle="if (this.open) apLoadCredits()">
+    <summary style="cursor:pointer;font-weight:600">Apply vendor credits or advances</summary>
+    <p style="color:var(--text-muted);font-size:13px">Open credit notes and unused payments (advances) of {{ req.vendor_name }} in Zoho, in {{ req.currency }}. Applying them lowers what is left to pay on this bill.</p>
+    <div id="ap-credits">Loading…</div>
+  </details>
+  {% endif %}
+
+  {% if req.status in ['bill_created','paid'] and req.kind != 'advance' and (user.role in ['admin','preparer','approver'] or req.prepared_by_id|string == user.id|string) %}
   <details class="card" style="margin-bottom:16px">
     <summary style="cursor:pointer;font-weight:600">Repeat monthly</summary>
     <p style="color:var(--text-muted);font-size:13px">APEX raises this bill again each month (same vendor, lines, tax, tags and invoice file) with invoice number <i>prefix</i>-YYYY-MM, starting next month. Each one still needs approval.</p>
@@ -91,6 +104,25 @@
   </div>
 </div>
 <script>
+async function apLoadCredits() {
+  const box = document.getElementById('ap-credits');
+  const r = await fetch('/api/ap/requests/{{ req.id }}/credits'); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { box.textContent = j.error || j.detail || 'Failed'; return; }
+  if (!j.credits.length) { box.textContent = 'No open credits or advances for this vendor.'; return; }
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  box.innerHTML = `<table class="bene-table"><thead><tr><th>Type</th><th>Number</th><th>Date</th><th style="text-align:right">Open</th><th style="text-align:right">Apply</th></tr></thead><tbody>` +
+    j.credits.map(c => `<tr><td>${esc(c.label)}</td><td>${esc(c.number)}</td><td>${esc(c.date)}</td><td style="text-align:right">${c.open.toFixed(2)}</td>
+      <td style="text-align:right"><input class="input ap-cr" data-kind="${esc(c.kind)}" data-id="${esc(c.id)}" inputmode="decimal" style="width:120px;text-align:right"></td></tr>`).join('') +
+    `</tbody></table><p style="font-size:13px">Bill balance: ${j.currency} ${j.balance.toFixed(2)}</p><button class="btn btn-primary btn-sm" onclick="apApplyCredits()">Apply in Zoho</button>`;
+}
+async function apApplyCredits() {
+  const credits = [...document.querySelectorAll('.ap-cr')].filter(i => i.value.trim()).map(i => ({kind: i.dataset.kind, id: i.dataset.id, amount: i.value.trim()}));
+  if (!confirm('Apply these credits to the bill in Zoho?')) return;
+  const r = await fetch('/api/ap/requests/{{ req.id }}/apply-credits', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({credits})});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert((j.errors || [j.detail || 'Failed']).join('\n')); return; }
+  htmx.ajax('GET', '/ap/{{ req.id }}', {target: '#main-content'});
+}
 async function apRepeat(ev) {
   ev.preventDefault();
   const body = Object.fromEntries(new FormData(ev.target));
