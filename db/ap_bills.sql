@@ -1,0 +1,80 @@
+-- AP (vendor bills) module: overhead / vendor invoices approved in APEX and
+-- created as Open Bills in Zoho Books (app/routers/ap.py, app/services/ap.py).
+-- Kept apart from payroll_cases so AP can never touch a payroll run.
+
+create table if not exists ap_requests (
+    id                      uuid primary key default gen_random_uuid(),
+    reference               text not null unique,       -- AP-HSSB-2026-0001
+    entity                  text not null,
+    entity_name             text,
+    zoho_org_id             text not null,
+    status                  text not null,              -- pending_review | pending_final | bill_failed | bill_created | rejected | cancelled
+
+    vendor_id               text not null,              -- Zoho contact_id
+    vendor_name             text not null,
+    currency                text not null,              -- the vendor's Zoho currency
+    exchange_rate           numeric(18,8),              -- to the entity's base currency; null = same currency
+    invoice_number          text not null,
+    invoice_number_key      text not null,              -- normalised, for the duplicate check
+    invoice_date            date not null,
+    due_date                date not null,
+    fund_type               text not null,              -- eor | operational | project | ipo | statutory
+    business_purpose        text not null,
+    contract_on_file        text,                       -- yes | no | na
+    vendor_registration     text,                       -- yes | no | not_required
+    lines                   jsonb not null,             -- [{account_id, account_name, description, amount}]
+    total_amount            numeric(16,2) not null,     -- in the vendor's currency
+    total_base              numeric(16,2) not null,     -- in the entity's base currency
+    needs_final             boolean not null,           -- amount-based: final approver required?
+
+    document_data           text,                       -- base64
+    document_name           text,
+    document_mime           text,
+    document_hash           text,
+
+    prepared_by_id          text,
+    prepared_by_email       text,
+    prepared_by_name        text,
+    reviewer_name           text,
+    reviewed_at             timestamptz,
+    final_approver_name     text,
+    approved_at             timestamptz,
+    rejected_at             timestamptz,
+    rejection_reason        text,
+
+    zoho_bill_id            text,
+    zoho_bill_number        text,
+    zoho_bill_error         text,
+    zoho_bill_at            timestamptz,
+
+    created_at              timestamptz not null default now()
+);
+create index if not exists idx_ap_requests_entity on ap_requests (entity, created_at);
+create index if not exists idx_ap_requests_status on ap_requests (status);
+create index if not exists idx_ap_requests_dup on ap_requests (entity, vendor_id, invoice_number_key);
+
+create table if not exists ap_approval_tokens (
+    id              uuid primary key default gen_random_uuid(),
+    request_id      uuid not null references ap_requests (id) on delete cascade,
+    token           text not null unique,
+    approver_email  text,
+    approver_name   text,
+    approver_role   text,                               -- reviewer | final
+    status          text not null default 'pending',    -- pending | approved | rejected | superseded
+    action_at       timestamptz,
+    created_at      timestamptz not null default now()
+);
+create index if not exists idx_ap_tokens_request on ap_approval_tokens (request_id);
+
+-- Append-only, like payroll_audit_log.
+create table if not exists ap_audit_log (
+    id              uuid primary key default gen_random_uuid(),
+    request_id      uuid references ap_requests (id) on delete cascade,
+    event_type      text not null,
+    performed_by    text,
+    user_id         text,
+    ip_address      text,
+    metadata        jsonb,
+    created_at      timestamptz not null default now()
+);
+create index if not exists idx_ap_audit_request on ap_audit_log (request_id, created_at);

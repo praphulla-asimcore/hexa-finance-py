@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.config import PUBLIC_DIR, TEMPLATES_DIR
 from app.deps import try_get_user
-from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest
+from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap
 from app.jobs import aria_sync, hexaflow_events_sync
 
 # Surface app logs (email send/fail, approval-token errors) in the Vercel
@@ -29,8 +29,28 @@ app.include_router(admin.router)
 app.include_router(journal_history.router)
 app.include_router(statutory.router)
 app.include_router(ingest.router)
+app.include_router(ap.router)
 app.include_router(aria_sync.router)
 app.include_router(hexaflow_events_sync.router)
+
+# AP preparers (people across the company who raise vendor bills) see the AP
+# module only — never payroll, CSI or consultant data.
+_AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/login", "/logout", "/accept-invite", "/api/auth/",
+                      "/css/", "/hexa-logo.png", "/api/health")
+
+
+@app.middleware("http")
+async def _ap_preparer_scope(request: Request, call_next):
+    user = try_get_user(request)
+    path = request.url.path
+    if (user and user.get("role") == "ap_preparer"
+            and not any(path == p or path.startswith(p if p.endswith("/") else p + "/") or path == p
+                        for p in _AP_PREPARER_PATHS)):
+        if path.startswith("/api/"):
+            return Response(status_code=403, content="AP preparers can only use the Vendor Bills module")
+        return RedirectResponse("/ap", status_code=302)
+    return await call_next(request)
+
 
 # --- Static assets served via Python (reliable in Vercel serverless) ---
 

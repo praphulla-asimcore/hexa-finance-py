@@ -1,0 +1,77 @@
+{% macro money(ccy, n) %}{{ ccy }} {{ "{:,.2f}".format(n|float) }}{% endmacro %}
+{% set lab = status_labels.get(req.status, (req.status, 'neutral')) %}
+<div class="pf-screen fade-in" id="ap-detail">
+  <div class="pf-list-header">
+    <div>
+      <h1 class="screen-title">{{ req.reference }} <span class="badge badge-{{ lab[1] }}" style="vertical-align:middle">{{ lab[0] }}</span></h1>
+      <p class="screen-subtitle">{{ req.vendor_name }} · {{ req.entity_name or req.entity }}</p>
+    </div>
+    <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
+  </div>
+
+  {% if req.status == 'bill_failed' %}
+  <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px">
+    <b>Approved, but Zoho refused the bill:</b> {{ req.zoho_bill_error }}
+    {% if user.role in ['admin','preparer','approver'] %}
+    <div style="margin-top:10px">
+      <button class="btn btn-primary btn-sm" onclick="apAction('/api/ap/requests/{{ req.id }}/retry-bill', 'Retry creating the bill in Zoho?')">Retry Zoho bill</button>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if req.status == 'rejected' %}
+  <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ req.rejection_reason }}</div>
+  {% endif %}
+
+  <div class="card" style="margin-bottom:16px">
+    <table class="bene-table">
+      <tr><td style="width:200px;color:var(--text-muted)">Vendor invoice</td><td>{{ req.invoice_number }} dated {{ (req.invoice_date or '')[:10] }}, due {{ (req.due_date or '')[:10] }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Amount</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
+        {% if req.exchange_rate %} · rate {{ req.exchange_rate }} → {{ money(base_currency, req.total_base) }}{% endif %}</td></tr>
+      <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(req.fund_type, req.fund_type) }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Business purpose</td><td>{{ req.business_purpose }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Contract on file</td><td>{{ req.contract_on_file }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Vendor registration form</td><td>{{ req.vendor_registration }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Approval route</td><td>
+        {% if req.needs_final %}Reviewer, then final approver{% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
+      <tr><td style="color:var(--text-muted)">Prepared by</td><td>{{ req.prepared_by_name }}</td></tr>
+      {% if req.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ req.reviewer_name }} · {{ (req.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if req.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ req.final_approver_name }} · {{ (req.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if req.zoho_bill_number %}<tr><td style="color:var(--text-muted)">Zoho Bill</td><td><b>{{ req.zoho_bill_number }}</b> (Open)</td></tr>{% endif %}
+      <tr><td style="color:var(--text-muted)">Invoice file</td><td><a href="/api/ap/requests/{{ req.id }}/invoice" target="_blank">{{ req.document_name }}</a></td></tr>
+    </table>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Bill lines</h3>
+    <table class="bene-table">
+      <thead><tr><th>Account</th><th>Description</th><th style="text-align:right">Amount</th></tr></thead>
+      <tbody>{% for l in req.lines %}
+        <tr><td>{{ l.account_name }}</td><td>{{ l.description }}</td><td style="text-align:right">{{ money(req.currency, l.amount) }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+
+  {% if req.status in ['pending_review','pending_final'] and (user.role == 'admin' or req.prepared_by_id|string == user.id|string) %}
+  <button class="btn btn-danger btn-sm" style="margin-bottom:16px" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
+  {% endif %}
+
+  <div class="card">
+    <h3 style="margin:0 0 8px">Audit trail</h3>
+    <table class="bene-table">
+      {% for e in log %}
+      <tr><td style="white-space:nowrap;width:170px">{{ (e.created_at or '')[:19].replace('T',' ') }}</td><td>{{ e.event_type }}</td><td>{{ e.performed_by }}</td>
+        <td style="color:var(--text-muted);font-size:12px">{% if e.metadata %}{{ e.metadata | tojson }}{% endif %}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+</div>
+<script>
+async function apAction(url, question) {
+  if (!confirm(question)) return;
+  const r = await fetch(url, {method: 'POST'});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(j.error || j.detail || 'Failed');
+  htmx.ajax('GET', '/ap/{{ req.id }}', {target: '#main-content'});
+}
+</script>

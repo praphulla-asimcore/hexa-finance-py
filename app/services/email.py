@@ -392,3 +392,43 @@ def email_arranger_exceptions(to_list: list, kase: dict) -> None:
           Update the flagged consultant records, then notify the preparer to re-upload.
         </p>
     """))
+
+
+# ─── AP (vendor bills) ──────────────────────────────────────────────────────
+
+def _ap_rows(req: dict) -> str:
+    import html as _h
+    ccy = req.get("currency", "")
+    return "".join([
+        _row("Reference", _h.escape(req.get("reference", ""))),
+        _row("Entity", _h.escape(req.get("entity_name") or req.get("entity", ""))),
+        _row("Vendor", _h.escape(req.get("vendor_name", ""))),
+        _row("Invoice", f"{_h.escape(req.get('invoice_number', ''))} · due {str(req.get('due_date', ''))[:10]}"),
+        _row("Amount", f"{ccy} {float(req.get('total_amount') or 0):,.2f}"),
+        _row("Purpose", _h.escape(req.get("business_purpose", ""))),
+        _row("Prepared by", _h.escape(req.get("prepared_by_name", ""))),
+        *([_row("Reviewed by", _h.escape(req["reviewer_name"]))] if req.get("reviewer_name") else []),
+    ])
+
+
+def email_ap_approval(to: str, name: str, role: str, req: dict, review_url: str) -> None:
+    """Ask an approver to review an AP request. The link opens the request;
+    approving or rejecting is a button press on that page."""
+    ccy = req.get("currency", "")
+    _send(to, f"[APEX AP] {req.get('reference')} — {role} approval: {req.get('vendor_name')} "
+              f"{ccy} {float(req.get('total_amount') or 0):,.2f}", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">Vendor bill for your approval</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">Hi {name}, this vendor invoice needs your approval as {role}.</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:20px">{_ap_rows(req)}</table>
+        <a href="{review_url}" style="display:inline-block;background:#6366f1;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Review and approve</a>
+    """))
+
+
+def email_ap_outcome(to: str, req: dict, title: str, body: str) -> None:
+    import html as _h
+    _send(to, f"[APEX AP] {req.get('reference')} — {title}", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">{_h.escape(title)}</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">{_h.escape(body)}</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse">{_ap_rows(req)}</table>
+        <p style="margin-top:20px"><a href="{APP_URL}/ap/{req.get('id')}">Open in APEX</a></p>
+    """))

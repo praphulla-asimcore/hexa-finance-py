@@ -1,0 +1,467 @@
+"""AP (vendor bills): request → amount-based approval → Open Bill in Zoho.
+
+Rules live in app/services/ap.py; this module is the pages, the approval
+links and the Zoho posting. AP data is in its own tables (db/ap_bills.sql),
+never in payroll_cases.
+
+Approval links work like the payroll check emails (one-time token per
+approver), except that opening a link only shows the request: the approver
+then presses Approve or Reject, so an email scanner that follows links can't
+approve anything.
+"""
+import base64
+import hashlib
+import html
+import json
+import logging
+import secrets
+from datetime import date, datetime, timezone
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.templating import Jinja2Templates
+
+from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, ORGS, TEMPLATES_DIR, get_entity_currency
+from app.deps import get_current_user
+from app.services import ap as rules
+from app.services.db import get_db
+from app.services.email import email_ap_approval, email_ap_outcome
+from app.services.zoho import attach_bill_document, create_bill, fetch_accounts, fetch_vendors
+
+logger = logging.getLogger("hexa.ap")
+router = APIRouter()
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+# Roles that may raise AP requests. ap_preparer sees only AP (main.py) and
+# only their own requests.
+AP_CREATE_ROLES = {"admin", "preparer", "approver", "reviewer", "ap_preparer"}
+
+STATUS_LABELS = {
+    rules.PENDING_REVIEW: ("Pending reviewer", "warning"),
+    rules.PENDING_FINAL: ("Pending final approver", "warning"),
+    rules.BILL_CREATED: ("Bill in Zoho", "success"),
+    rules.BILL_FAILED: ("Approved — Zoho bill failed", "danger"),
+    rules.REJECTED: ("Rejected", "danger"),
+    rules.CANCELLED: ("Cancelled", "neutral"),
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")
+
+
+def _audit(db, request_id: str, event: str, by: str, user_id=None, ip=None, meta=None) -> None:
+    try:
+        db.from_("ap_audit_log").insert({
+            "request_id": request_id, "event_type": event, "performed_by": by,
+            "user_id": str(user_id) if user_id else None, "ip_address": ip, "metadata": meta,
+        }).execute()
+    except Exception:
+        logger.exception("AP audit log write failed (%s, %s)", request_id, event)
+
+
+def _db():
+    db = get_db()
+    if not db:
+        raise HTTPException(503, "Database is not configured")
+    return db
+
+
+def _get_request(db, request_id: str) -> dict:
+    rows = db.from_("ap_requests").select("*").eq("id", request_id).limit(1).execute().data or []
+    if not rows:
+        raise HTTPException(404, "AP request not found")
+    return rows[0]
+
+
+def _can_see(user: dict, req: dict) -> bool:
+    return user.get("role") != "ap_preparer" or str(req.get("prepared_by_id")) == str(user.get("id"))
+
+
+def _render(request: Request, name: str, ctx: dict):
+    ctx = {"request": request, "section": "ap", "fund_types": AP_FUND_TYPES,
+           "status_labels": STATUS_LABELS, **ctx}
+    if request.headers.get("HX-Request"):
+        return templates.TemplateResponse(request, f"ap/{name}.html", ctx)
+    return templates.TemplateResponse(request, f"ap/{name}_page.html", ctx)
+
+
+# ─── Pages ────────────────────────────────────────────────────────────────────
+
+@router.get("/ap")
+async def ap_list(request: Request, status: str = ""):
+    user = get_current_user(request)
+    db = _db()
+    q = db.from_("ap_requests").select(
+        "id,reference,entity,vendor_name,currency,total_amount,invoice_number,due_date,status,"
+        "prepared_by_id,prepared_by_name,created_at,zoho_bill_number")
+    if status:
+        q = q.eq("status", status)
+    rows = q.order("created_at", desc=True).limit(300).execute().data or []
+    rows = [r for r in rows if _can_see(user, r)]
+    return _render(request, "list", {"user": user, "rows": rows, "status": status})
+
+
+@router.get("/ap/new")
+async def ap_new(request: Request):
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        raise HTTPException(403, "Your role can't raise AP requests")
+    return _render(request, "new", {"user": user, "orgs": ORGS})
+
+
+@router.get("/ap/{request_id}")
+async def ap_detail(request: Request, request_id: str):
+    user = get_current_user(request)
+    db = _db()
+    req = _get_request(db, request_id)
+    if not _can_see(user, req):
+        raise HTTPException(404, "AP request not found")
+    log = db.from_("ap_audit_log").select("*").eq("request_id", request_id).order("created_at").execute().data or []
+    req = {k: v for k, v in req.items() if k != "document_data"}
+    return _render(request, "detail", {"user": user, "req": req, "log": log,
+                                       "base_currency": get_entity_currency(req["entity"])})
+
+
+# ─── Zoho lookups for the form ────────────────────────────────────────────────
+
+def _org_id(entity: str) -> str:
+    org = ORGS.get((entity or "").upper())
+    if not org:
+        raise HTTPException(400, "Unknown entity")
+    return org["id"]
+
+
+@router.get("/api/ap/vendors")
+async def ap_vendors(request: Request, entity: str):
+    get_current_user(request)
+    try:
+        return JSONResponse({"vendors": await fetch_vendors(_org_id(entity))})
+    except HTTPException:
+        raise
+    except Exception as e:
+        return JSONResponse({"error": f"Could not read vendors from Zoho: {e}"}, status_code=502)
+
+
+@router.get("/api/ap/accounts")
+async def ap_accounts(request: Request, entity: str):
+    get_current_user(request)
+    try:
+        accounts = await fetch_accounts(_org_id(entity))
+    except HTTPException:
+        raise
+    except Exception as e:
+        return JSONResponse({"error": f"Could not read the chart of accounts from Zoho: {e}"}, status_code=502)
+    usable = [a for a in accounts if a.get("type") in rules.BILL_ACCOUNT_TYPES]
+    return JSONResponse({"accounts": sorted(usable, key=lambda a: a["name"].lower()),
+                         "baseCurrency": get_entity_currency(entity)})
+
+
+# ─── Create ───────────────────────────────────────────────────────────────────
+
+@router.post("/api/ap/requests")
+async def ap_create(
+    request: Request,
+    entity: str = Form(""), vendor_id: str = Form(""), invoice_number: str = Form(""),
+    invoice_date: str = Form(""), due_date: str = Form(""), fund_type: str = Form(""),
+    business_purpose: str = Form(""), contract_on_file: str = Form(""),
+    vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
+    document: UploadFile | None = File(None),
+):
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        return JSONResponse({"errors": ["Your role can't raise AP requests"]}, status_code=403)
+    db = _db()
+    try:
+        line_list = json.loads(lines or "[]")
+        assert isinstance(line_list, list)
+    except (ValueError, AssertionError):
+        return JSONResponse({"errors": ["Bill lines could not be read"]}, status_code=422)
+
+    doc = None
+    if document is not None and document.filename:
+        doc = {"data": await document.read(), "name": document.filename,
+               "mime": (document.content_type or "").lower()}
+
+    org = ORGS.get((entity or "").upper())
+    vendors, accounts = [], []
+    if org:
+        try:
+            vendors = await fetch_vendors(org["id"])
+            accounts = await fetch_accounts(org["id"])
+        except Exception as e:
+            return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]},
+                                status_code=502)
+
+    clean, errors = rules.validate_request(
+        {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number,
+         "invoice_date": invoice_date, "due_date": due_date, "fund_type": fund_type,
+         "business_purpose": business_purpose, "contract_on_file": contract_on_file,
+         "vendor_registration": vendor_registration, "exchange_rate": exchange_rate,
+         "lines": line_list},
+        vendors=vendors, accounts=accounts, today=date.today(), document=doc)
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
+
+    same_entity = db.from_("ap_requests").select(
+        "reference,entity,vendor_id,invoice_number_key,status").eq("entity", clean["entity"]).execute().data or []
+    dup = rules.duplicate_of(same_entity, clean["entity"], clean["vendor_id"], clean["invoice_number_key"])
+    if dup:
+        return JSONResponse({"errors": [f"This vendor invoice is already in APEX as {dup['reference']}"]},
+                            status_code=409)
+
+    role, first = rules.first_approver(clean["entity"])
+    row = {
+        **clean,
+        "reference": rules.next_reference([r["reference"] for r in same_entity], clean["entity"], date.today().year),
+        "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
+        "document_data": base64.b64encode(doc["data"]).decode(), "document_name": doc["name"],
+        "document_mime": doc["mime"], "document_hash": hashlib.sha256(doc["data"]).hexdigest(),
+        "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
+        "prepared_by_name": user.get("name") or user.get("email", ""),
+    }
+    created = db.from_("ap_requests").insert(row).execute().data or []
+    if not created:
+        return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
+    req = created[0]
+    _audit(db, req["id"], "AP_SUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
+           {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"]})
+    await _send_for_approval(db, req, role, first, row["prepared_by_name"])
+    return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
+
+
+async def _send_for_approval(db, req: dict, role: str, who: dict, by: str) -> None:
+    token = secrets.token_hex(32)
+    db.from_("ap_approval_tokens").insert({
+        "request_id": req["id"], "token": token, "approver_email": who["email"],
+        "approver_name": who["name"], "approver_role": role, "status": "pending",
+    }).execute()
+    try:
+        email_ap_approval(who["email"], who["name"], "Reviewer" if role == "reviewer" else "Final Approver",
+                          req, f"{APP_URL}/ap/approve/{token}")
+        _audit(db, req["id"], "AP_APPROVAL_EMAIL_SENT", by, meta={"to": who["email"], "role": role})
+    except Exception as e:
+        logger.exception("AP approval email to %s failed for %s", who["email"], req["id"])
+        _audit(db, req["id"], "AP_APPROVAL_EMAIL_FAILED", by, meta={"to": who["email"], "role": role, "error": str(e)})
+
+
+# ─── Approval links ───────────────────────────────────────────────────────────
+
+def _page(title: str, color: str, body: str) -> HTMLResponse:
+    return HTMLResponse(f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{html.escape(title)}</title>
+<style>body{{font-family:Inter,sans-serif;padding:32px 16px;background:#f8fafc;color:#111}}
+.box{{max-width:620px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;box-shadow:0 4px 24px rgba(0,0,0,.08)}}
+h2{{color:{color};margin:0 0 12px}}table{{width:100%;border-collapse:collapse;font-size:14px;margin:12px 0}}
+td,th{{padding:6px 4px;border-bottom:1px solid #eef2f7;text-align:left;vertical-align:top}}td.k{{color:#64748b;width:170px}}
+.r{{text-align:right}}textarea{{width:100%;box-sizing:border-box;min-height:70px;padding:8px;border:1px solid #cbd5e1;border-radius:8px}}
+button{{padding:11px 26px;border:0;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;margin-right:8px}}
+.ok{{background:#16a34a;color:#fff}}.no{{background:#fff;color:#b91c1c;border:1.5px solid #fca5a5}}
+p{{color:#475569}}</style></head><body><div class="box"><h2>{html.escape(title)}</h2>{body}</div></body></html>""")
+
+
+def _token_row(db, token: str) -> dict | None:
+    rows = db.from_("ap_approval_tokens").select("*").eq("token", token).limit(1).execute().data or []
+    return rows[0] if rows else None
+
+
+def _summary_html(req: dict) -> str:
+    e = html.escape
+    ccy = req["currency"]
+    lines = "".join(f"<tr><td>{e(l['account_name'])}</td><td>{e(l.get('description') or '')}</td>"
+                    f"<td class='r'>{ccy} {float(l['amount']):,.2f}</td></tr>" for l in req["lines"])
+    rate = (f"<tr><td class='k'>Exchange rate</td><td>{float(req['exchange_rate']):,.6f} → "
+            f"{get_entity_currency(req['entity'])} {float(req['total_base']):,.2f}</td></tr>"
+            if req.get("exchange_rate") else "")
+    return (f"<table>"
+            f"<tr><td class='k'>Reference</td><td><b>{e(req['reference'])}</b></td></tr>"
+            f"<tr><td class='k'>Entity</td><td>{e(req.get('entity_name') or req['entity'])}</td></tr>"
+            f"<tr><td class='k'>Vendor</td><td>{e(req['vendor_name'])}</td></tr>"
+            f"<tr><td class='k'>Invoice</td><td>{e(req['invoice_number'])} dated {str(req['invoice_date'])[:10]}, "
+            f"due {str(req['due_date'])[:10]}</td></tr>"
+            f"<tr><td class='k'>Amount</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
+            f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(req['fund_type'], req['fund_type']))}</td></tr>"
+            f"<tr><td class='k'>Purpose</td><td>{e(req['business_purpose'])}</td></tr>"
+            f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
+            f"<tr><td class='k'>Registration form</td><td>{e(req.get('vendor_registration') or '')}</td></tr>"
+            f"<tr><td class='k'>Prepared by</td><td>{e(req.get('prepared_by_name') or '')}</td></tr>"
+            + (f"<tr><td class='k'>Reviewed by</td><td>{e(req['reviewer_name'])}</td></tr>" if req.get("reviewer_name") else "")
+            + f"</table><table><tr><th>Account</th><th>Description</th><th class='r'>Amount</th></tr>{lines}</table>")
+
+
+@router.get("/ap/approve/{token}")
+async def ap_approval_page(token: str):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        return _page("Link not valid", "#b91c1c", "<p>This approval link is invalid.</p>")
+    if tok["status"] != "pending":
+        return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
+    req = _get_request(db, tok["request_id"])
+    doc = f"<p><a href='{APP_URL}/ap/approve/{token}/invoice' target='_blank'>Open the vendor invoice</a></p>"
+    form = (f"<form method='post' action='/ap/approve/{token}'>"
+            f"<p>Comment (required to reject):</p><textarea name='comment'></textarea><p>"
+            f"<button class='ok' name='action' value='approve'>Approve</button>"
+            f"<button class='no' name='action' value='reject'>Reject</button></p></form>")
+    role = "Reviewer" if tok["approver_role"] == "reviewer" else "Final approver"
+    return _page(f"AP approval — {role}", "#111", _summary_html(req) + doc + form)
+
+
+@router.get("/ap/approve/{token}/invoice")
+async def ap_approval_invoice(token: str):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        raise HTTPException(404)
+    req = _get_request(db, tok["request_id"])
+    return _document_response(req)
+
+
+def _document_response(req: dict) -> Response:
+    if not req.get("document_data"):
+        raise HTTPException(404, "No invoice attached")
+    name = (req.get("document_name") or "invoice").replace('"', "")
+    return Response(base64.b64decode(req["document_data"]), media_type=req.get("document_mime") or "application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{name}"'})
+
+
+@router.get("/api/ap/requests/{request_id}/invoice")
+async def ap_invoice(request: Request, request_id: str):
+    user = get_current_user(request)
+    req = _get_request(_db(), request_id)
+    if not _can_see(user, req):
+        raise HTTPException(404)
+    return _document_response(req)
+
+
+@router.post("/ap/approve/{token}")
+async def ap_approval_action(request: Request, token: str, action: str = Form(""), comment: str = Form("")):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        return _page("Link not valid", "#b91c1c", "<p>This approval link is invalid.</p>")
+    if tok["status"] != "pending":
+        return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
+    req = _get_request(db, tok["request_id"])
+    expected = rules.PENDING_REVIEW if tok["approver_role"] == "reviewer" else rules.PENDING_FINAL
+    if req["status"] != expected:
+        return _page("Not awaiting you", "#6366f1",
+                     f"<p>{html.escape(req['reference'])} is no longer waiting for this approval "
+                     f"({html.escape(STATUS_LABELS.get(req['status'], (req['status'],))[0])}).</p>")
+    who, role, now, ip = tok["approver_name"], tok["approver_role"], _now(), _ip(request)
+    comment = " ".join((comment or "").split())
+
+    if action == "reject":
+        if not comment:
+            return _page("Comment needed", "#b91c1c", "<p>Go back and say why you are rejecting it.</p>")
+        db.from_("ap_approval_tokens").update({"status": "rejected", "action_at": now}).eq("id", tok["id"]).execute()
+        db.from_("ap_requests").update({"status": rules.REJECTED, "rejected_at": now,
+                                        "rejection_reason": f"{who}: {comment}"}).eq("id", req["id"]).execute()
+        _audit(db, req["id"], "AP_REJECTED", who, ip=ip, meta={"role": role, "comment": comment})
+        _notify_preparer(db, req, f"Rejected by {who}", f"Reason: {comment}")
+        return _page("Rejected", "#b91c1c", f"<p>{html.escape(req['reference'])} was rejected. The preparer has been told.</p>")
+    if action != "approve":
+        return _page("Choose an action", "#b91c1c", "<p>Press Approve or Reject.</p>")
+
+    db.from_("ap_approval_tokens").update({"status": "approved", "action_at": now}).eq("id", tok["id"]).execute()
+    _audit(db, req["id"], f"AP_{role.upper()}_APPROVED", who, ip=ip, meta={"comment": comment} if comment else None)
+
+    if role == "reviewer":
+        upd = {"reviewer_name": who, "reviewed_at": now}
+        if req.get("needs_final"):
+            db.from_("ap_requests").update({**upd, "status": rules.PENDING_FINAL}).eq("id", req["id"]).execute()
+            await _send_for_approval(db, {**req, **upd}, "final", APPROVERS["final"], who)
+            return _page("Approved", "#16a34a", f"<p>Thank you. {html.escape(req['reference'])} has gone to "
+                                                f"{html.escape(APPROVERS['final']['name'])} for final approval.</p>")
+        upd["approved_at"] = now            # within the limit: the reviewer's approval is final
+    else:
+        upd = {"final_approver_name": who, "approved_at": now}
+    db.from_("ap_requests").update(upd).eq("id", req["id"]).execute()
+    req = {**req, **upd}
+    result = await post_bill(db, req, who)
+    if result["ok"]:
+        return _page("Approved", "#16a34a", f"<p>{html.escape(req['reference'])} is approved and Bill "
+                                            f"{html.escape(result['bill_number'] or '')} was created in Zoho.</p>")
+    return _page("Approved — Zoho bill not created", "#b45309",
+                 f"<p>Your approval is recorded, but Zoho refused the bill: {html.escape(result['error'])}. "
+                 f"Finance can retry it from the request in APEX.</p>")
+
+
+# ─── Zoho bill ────────────────────────────────────────────────────────────────
+
+async def post_bill(db, req: dict, by: str) -> dict:
+    """Create the Open Bill for an approved request and attach the invoice.
+    Never creates a second bill for a request that already has one."""
+    if req.get("zoho_bill_id"):
+        return {"ok": True, "bill_id": req["zoho_bill_id"], "bill_number": req.get("zoho_bill_number")}
+    now = _now()
+    try:
+        bill = await create_bill(req["zoho_org_id"], rules.bill_payload(req))
+    except Exception as e:
+        db.from_("ap_requests").update({"status": rules.BILL_FAILED, "zoho_bill_error": str(e),
+                                        "zoho_bill_at": now}).eq("id", req["id"]).execute()
+        _audit(db, req["id"], "AP_ZOHO_BILL_FAILED", by, meta={"error": str(e)})
+        return {"ok": False, "error": str(e)}
+    bill_id, number = bill.get("bill_id", ""), bill.get("bill_number", "")
+    db.from_("ap_requests").update({"status": rules.BILL_CREATED, "zoho_bill_id": bill_id,
+                                    "zoho_bill_number": number, "zoho_bill_error": None,
+                                    "zoho_bill_at": now}).eq("id", req["id"]).execute()
+    _audit(db, req["id"], "AP_ZOHO_BILL_CREATED", by, meta={"billId": bill_id, "billNumber": number,
+                                                           "status": bill.get("status")})
+    try:
+        full = req if req.get("document_data") else _get_request(db, req["id"])
+        await attach_bill_document(req["zoho_org_id"], bill_id, base64.b64decode(full["document_data"]),
+                                   full.get("document_name") or "invoice.pdf", full.get("document_mime") or "application/pdf")
+        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACHED", by, meta={"billId": bill_id})
+    except Exception as e:
+        logger.exception("Attaching the invoice to bill %s failed", bill_id)
+        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACH_FAILED", by, meta={"billId": bill_id, "error": str(e)})
+    _notify_preparer(db, req, f"Approved — Zoho Bill {number} created",
+                     f"Bill {number} is open in Zoho for {req['vendor_name']}.")
+    return {"ok": True, "bill_id": bill_id, "bill_number": number}
+
+
+def _notify_preparer(db, req: dict, title: str, body: str) -> None:
+    to = req.get("prepared_by_email")
+    if not to:
+        return
+    try:
+        email_ap_outcome(to, req, title, body)
+    except Exception as e:
+        logger.exception("AP outcome email failed for %s", req["id"])
+        _audit(db, req["id"], "AP_OUTCOME_EMAIL_FAILED", "System", meta={"to": to, "error": str(e)})
+
+
+@router.post("/api/ap/requests/{request_id}/retry-bill")
+async def ap_retry_bill(request: Request, request_id: str):
+    user = get_current_user(request)
+    if user.get("role") not in {"admin", "preparer", "approver"}:
+        raise HTTPException(403, "Only finance can retry a Zoho bill")
+    db = _db()
+    req = _get_request(db, request_id)
+    if req["status"] != rules.BILL_FAILED:
+        return JSONResponse({"error": "Only an approved request whose Zoho bill failed can be retried"}, status_code=409)
+    result = await post_bill(db, req, user.get("name") or user.get("email", ""))
+    return JSONResponse(result, status_code=200 if result["ok"] else 502)
+
+
+@router.post("/api/ap/requests/{request_id}/cancel")
+async def ap_cancel(request: Request, request_id: str):
+    user = get_current_user(request)
+    db = _db()
+    req = _get_request(db, request_id)
+    if not _can_see(user, req) or (str(req.get("prepared_by_id")) != str(user.get("id")) and user.get("role") != "admin"):
+        raise HTTPException(403, "Only the preparer or an admin can cancel it")
+    if req["status"] not in (rules.PENDING_REVIEW, rules.PENDING_FINAL):
+        return JSONResponse({"error": "Only a request still waiting for approval can be cancelled"}, status_code=409)
+    db.from_("ap_requests").update({"status": rules.CANCELLED}).eq("id", request_id).execute()
+    for t in db.from_("ap_approval_tokens").select("id,status").eq("request_id", request_id).execute().data or []:
+        if t["status"] == "pending":
+            db.from_("ap_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
+    _audit(db, request_id, "AP_CANCELLED", user.get("name") or user.get("email", ""), user.get("id"), _ip(request))
+    return JSONResponse({"ok": True})

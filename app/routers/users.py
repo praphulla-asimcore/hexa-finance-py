@@ -10,7 +10,7 @@ from app.config import APP_URL
 
 router = APIRouter(prefix="/api/users")
 
-VALID_ROLES = {"preparer", "reviewer", "approver", "arranger", "admin"}
+VALID_ROLES = {"preparer", "reviewer", "approver", "arranger", "admin", "ap_preparer"}
 
 
 def _require_admin(request: Request) -> dict:

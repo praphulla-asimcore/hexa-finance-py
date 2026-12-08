@@ -40,6 +40,7 @@ SQL_FILES = [
     "rcgen_counter.sql",
     "add_invoiced_column.sql",
     "add_country_scope_to_users.sql",
+    "ap_bills.sql",
 ]
 
 

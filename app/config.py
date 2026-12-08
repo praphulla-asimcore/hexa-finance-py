@@ -147,3 +147,19 @@ REVIEWER_BY_ENTITY: dict = {
     "HNPL": None,   # 2026-10-28: Ujjwal removed; Praphulla (final) then Director only
     "PTHIT": None,  # 2026-12-07: Ikhram removed for now; Praphulla (final) only — reviewer may be added later
 }
+
+
+# ─── AP (vendor bills) ──────────────────────────────────────────────────────
+# Amount-based approval: the reviewer (REVIEWER_BY_ENTITY, else
+# APPROVERS["reviewer"]) approves every AP request; the final approver
+# (APPROVERS["final"]) is needed only when the bill, in the entity's base
+# currency, is ABOVE the entity's limit here. An entity with no limit set —
+# or with no reviewer — always goes to the final approver, so nothing skips
+# final approval until finance sets a limit.
+AP_FINAL_APPROVAL_LIMIT: dict = {
+    # "HSSB": 5000.00,   # MYR — example; set per entity once finance confirms
+}
+AP_FUND_TYPES: dict = {
+    "eor": "EOR", "operational": "Operational", "project": "Project",
+    "ipo": "IPO", "statutory": "Statutory",
+}

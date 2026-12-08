@@ -308,6 +308,62 @@ async def attach_journal_document(org_id: str, journal_id: str, file_bytes: byte
     return data
 
 
+async def fetch_vendors(org_id: str) -> list[dict]:
+    """Active vendors of the org: [{id, name, currency}] (AP module)."""
+    token = await get_access_token()
+    out: list = []
+    page = 1
+    async with httpx.AsyncClient(timeout=30) as client:
+        while True:
+            resp = await client.get(
+                f"{_zoho_base()}/contacts",
+                headers={"Authorization": f"Zoho-oauthtoken {token}"},
+                params={"organization_id": org_id, "contact_type": "vendor", "filter_by": "Status.Active",
+                        "per_page": 200, "page": page},
+            )
+            data = resp.json()
+            if data.get("code") != 0:
+                raise RuntimeError(f"Zoho vendors error [{data.get('code')}]: {data.get('message')}")
+            for c in data.get("contacts", []):
+                out.append({"id": c["contact_id"], "name": (c.get("contact_name") or "").strip(),
+                            "currency": (c.get("currency_code") or "").upper()})
+            if not data.get("page_context", {}).get("has_more_page"):
+                break
+            page += 1
+    return sorted(out, key=lambda v: v["name"].lower())
+
+
+async def create_bill(org_id: str, payload: dict) -> dict:
+    """Create a Bill (AP module). Zoho creates it Open unless told otherwise."""
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(
+            f"{_zoho_base()}/bills",
+            headers={"Authorization": f"Zoho-oauthtoken {token}", "Content-Type": "application/json"},
+            params={"organization_id": str(org_id).strip()},
+            json=payload,
+        )
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho Bill error [{data.get('code')}]: {data.get('message')}")
+    return data.get("bill", {})
+
+
+async def attach_bill_document(org_id: str, bill_id: str, file_bytes: bytes, filename: str, mime_type: str) -> dict:
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.post(
+            f"{_zoho_base()}/bills/{bill_id}/attachment",
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            params={"organization_id": str(org_id).strip()},
+            files={"attachment": (filename, file_bytes, mime_type)},
+        )
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho bill attach error [{data.get('code')}]: {data.get('message')}")
+    return data
+
+
 def clear_token_cache() -> None:
     global _cached_token, _token_expiry
     _cached_token = ""
