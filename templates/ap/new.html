@@ -10,6 +10,13 @@
   <form id="ap-form" class="card" onsubmit="return apSubmit(event)">
     <div id="ap-errors" style="display:none;border:1px solid #fca5a5;background:#fef2f2;padding:10px 14px;border-radius:8px;margin-bottom:14px"></div>
 
+    <div style="margin-bottom:14px"><label class="label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input class="input" type="file" name="document" id="ap-doc" accept=".pdf,.jpg,.jpeg,.png" required style="max-width:420px">
+        <button type="button" class="btn btn-secondary btn-sm" id="ap-read" onclick="apRead()">Read invoice and prefill</button>
+        <span id="ap-read-msg" style="font-size:13px;color:var(--text-muted)"></span>
+      </div></div>
+
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
       <div><label class="label">Entity</label>
         <select class="input" name="entity" id="ap-entity" onchange="apLoadEntity()" required>
@@ -48,8 +55,6 @@
         <td style="text-align:right"><b>Total</b></td><td style="text-align:right"><b id="ap-total">0.00</b><div id="ap-total-base" style="font-size:12px;color:var(--text-muted)"></div></td><td></td></tr></tfoot>
     </table>
 
-    <div style="margin-top:14px"><label class="label">Vendor invoice (PDF, JPG or PNG, up to 10 MB)</label>
-      <input class="input" type="file" name="document" accept=".pdf,.jpg,.jpeg,.png" required></div>
 
     <div style="margin-top:18px"><button class="btn btn-primary" id="ap-submit" type="submit">Submit for approval</button></div>
   </form>
@@ -85,6 +90,37 @@
     document.getElementById('ap-rate-label').textContent = `Exchange rate (1 ${ccy} = ? ${apState.base})`;
     if (!foreign) document.getElementById('ap-rate').value = '';
     apTotals();
+  };
+
+  window.apRead = async function () {
+    const msg = document.getElementById('ap-read-msg'), f = document.getElementById('ap-doc').files[0];
+    if (!document.getElementById('ap-entity').value) { msg.textContent = 'Choose the entity first'; return; }
+    if (!f) { msg.textContent = 'Attach the invoice first'; return; }
+    const fd = new FormData(); fd.set('entity', document.getElementById('ap-entity').value); fd.set('document', f);
+    msg.textContent = 'Reading…'; document.getElementById('ap-read').disabled = true;
+    try {
+      const r = await fetch('/api/ap/read-invoice', {method: 'POST', body: fd}); const j = await r.json();
+      if (j.enabled === false) { msg.textContent = 'Invoice reading is not switched on'; return; }
+      if (!r.ok) { msg.textContent = j.error || 'Could not read the invoice'; return; }
+      const x = j.fields, form = document.getElementById('ap-form');
+      if (j.vendor) { document.getElementById('ap-vendor').value = j.vendor.id; apVendorChanged(); }
+      if (x.invoice_number) form.invoice_number.value = x.invoice_number;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(x.invoice_date)) form.invoice_date.value = x.invoice_date;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(x.due_date)) form.due_date.value = x.due_date;
+      const items = (x.line_items || []).filter(l => l.amount > 0);
+      const sum = items.reduce((s, l) => s + l.amount, 0);
+      const use = items.length && Math.abs(sum - x.total_amount) <= x.total_amount * 0.01 ? items
+                : [{description: 'Invoice ' + (x.invoice_number || ''), amount: x.total_amount}];
+      document.querySelector('#ap-lines tbody').innerHTML = '';
+      for (const l of use) {
+        apAddLine();
+        const tr = document.querySelector('#ap-lines tbody tr:last-child');
+        tr.querySelector('.ap-desc').value = l.description || ''; tr.querySelector('.ap-amt').value = l.amount || '';
+      }
+      apTotals();
+      msg.textContent = (j.vendor ? 'Prefilled' : `Prefilled — vendor "${x.vendor_name}" not matched in Zoho, choose it`) +
+        `. Invoice total ${x.currency} ${Number(x.total_amount).toLocaleString()}. Check every field and choose the accounts.`;
+    } finally { document.getElementById('ap-read').disabled = false; }
   };
 
   window.apAddLine = function () {

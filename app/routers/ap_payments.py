@@ -311,6 +311,18 @@ async def batch_workbook(request: Request, batch_id: str):
     return _file(b["workbook_data"], b["workbook_name"])
 
 
+@router.get("/api/ap/payments/{batch_id}/audit.pdf")
+async def batch_audit_pdf(request: Request, batch_id: str):
+    from app.services.pdf import build_ap_batch_pdf
+    _finance(request)
+    db = _db()
+    b = _batch(db, batch_id)
+    logs = sorted(db.from_("ap_audit_log").select("*").eq("batch_id", batch_id).execute().data or [],
+                  key=lambda e: str(e.get("created_at")))
+    return Response(build_ap_batch_pdf(b, logs), media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{b["reference"]}_audit.pdf"'})
+
+
 @router.get("/api/ap/payments/{batch_id}/upload-file")
 async def batch_upload_file(request: Request, batch_id: str):
     """The bank upload file — only once the payment is approved."""

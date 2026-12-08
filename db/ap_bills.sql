@@ -31,6 +31,8 @@ create table if not exists ap_requests (
     document_name           text,
     document_mime           text,
     document_hash           text,
+    invoice_read            jsonb,                      -- Phase 3: what Claude read from the invoice
+    amount_check            jsonb,                      -- {status: match | mismatch | unread, message, readTotal}
 
     prepared_by_id          text,
     prepared_by_email       text,

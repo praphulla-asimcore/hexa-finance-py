@@ -24,6 +24,7 @@ from fastapi.templating import Jinja2Templates
 from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, ORGS, TEMPLATES_DIR, get_entity_currency
 from app.deps import get_current_user
 from app.services import ap as rules
+from app.services import invoice_reader
 from app.services.db import get_db
 from app.services.email import email_ap_approval, email_ap_outcome
 from app.services.zoho import attach_bill_document, create_bill, fetch_accounts, fetch_vendors
@@ -164,6 +165,33 @@ async def ap_accounts(request: Request, entity: str):
                          "baseCurrency": get_entity_currency(entity)})
 
 
+@router.post("/api/ap/read-invoice")
+async def ap_read_invoice(request: Request, entity: str = Form(""), document: UploadFile | None = File(None)):
+    """Read the invoice so the form can be prefilled. An aid only."""
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        raise HTTPException(403)
+    if not invoice_reader.enabled():
+        return JSONResponse({"enabled": False})
+    if document is None or not document.filename:
+        return JSONResponse({"error": "Attach the invoice first"}, status_code=422)
+    data, mime = await document.read(), (document.content_type or "").lower()
+    if mime not in rules.DOC_TYPES or len(data) > rules.MAX_DOC_BYTES:
+        return JSONResponse({"error": "The invoice must be a PDF, JPG or PNG up to 10 MB"}, status_code=422)
+    try:
+        fields = await invoice_reader.read_invoice(data, mime)
+    except RuntimeError as e:
+        return JSONResponse({"enabled": True, "error": str(e)}, status_code=502)
+    match = None
+    org = ORGS.get((entity or "").upper())
+    if org:
+        try:
+            match = invoice_reader.match_vendor(fields.get("vendor_name", ""), await fetch_vendors(org["id"]))
+        except Exception:
+            logger.warning("Vendor list unavailable for invoice match (%s)", entity)
+    return JSONResponse({"enabled": True, "fields": fields, "vendor": match})
+
+
 # ─── Create ───────────────────────────────────────────────────────────────────
 
 @router.post("/api/ap/requests")
@@ -217,9 +245,25 @@ async def ap_create(
         return JSONResponse({"errors": [f"This vendor invoice is already in APEX as {dup['reference']}"]},
                             status_code=409)
 
+    invoice_read, check = None, None
+    if invoice_reader.enabled():
+        try:
+            invoice_read = await invoice_reader.read_invoice(doc["data"], doc["mime"])
+            check = invoice_reader.amount_check(clean["total_amount"], invoice_read.get("total_amount"),
+                                                invoice_read.get("currency", ""), clean["currency"])
+            if invoice_read.get("is_invoice") is False:
+                check = {"status": "mismatch", "message": "The attached file does not look like a vendor invoice"}
+            elif (invoice_read.get("invoice_number") and rules.invoice_key(invoice_read["invoice_number"])
+                  != clean["invoice_number_key"]):
+                check = {**check, "status": "mismatch",
+                         "message": f"{check['message']}; invoice number on the document is {invoice_read['invoice_number']}"}
+        except RuntimeError as e:
+            check = {"status": "unread", "message": str(e)}
+
     role, first = rules.first_approver(clean["entity"])
     row = {
         **clean,
+        "invoice_read": invoice_read, "amount_check": check,
         "reference": rules.next_reference([r["reference"] for r in same_entity], clean["entity"], date.today().year),
         "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
         "document_data": base64.b64encode(doc["data"]).decode(), "document_name": doc["name"],
@@ -232,7 +276,8 @@ async def ap_create(
         return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
     req = created[0]
     _audit(db, req["id"], "AP_SUBMITTED", row["prepared_by_name"], user.get("id"), _ip(request),
-           {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"]})
+           {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
+            "invoiceCheck": check})
     await _send_for_approval(db, req, role, first, row["prepared_by_name"])
     return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
 
@@ -273,6 +318,14 @@ def _token_row(db, token: str) -> dict | None:
     return rows[0] if rows and rows[0].get("approver_role") != "payment" else None
 
 
+def _check_html(check: dict | None) -> str:
+    if not check:
+        return ""
+    color = {"match": "#16a34a", "mismatch": "#b91c1c"}.get(check.get("status"), "#b45309")
+    return (f"<tr><td class='k'>Invoice check</td><td style='color:{color};font-weight:600'>"
+            f"{html.escape(check.get('message') or '')}</td></tr>")
+
+
 def _summary_html(req: dict) -> str:
     e = html.escape
     ccy = req["currency"]
@@ -288,6 +341,7 @@ def _summary_html(req: dict) -> str:
             f"<tr><td class='k'>Invoice</td><td>{e(req['invoice_number'])} dated {str(req['invoice_date'])[:10]}, "
             f"due {str(req['due_date'])[:10]}</td></tr>"
             f"<tr><td class='k'>Amount</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
+            + _check_html(req.get("amount_check")) +
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(req['fund_type'], req['fund_type']))}</td></tr>"
             f"<tr><td class='k'>Purpose</td><td>{e(req['business_purpose'])}</td></tr>"
             f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
@@ -340,6 +394,24 @@ async def ap_invoice(request: Request, request_id: str):
     if not _can_see(user, req):
         raise HTTPException(404)
     return _document_response(req)
+
+
+@router.get("/api/ap/requests/{request_id}/audit.pdf")
+async def ap_audit_pdf(request: Request, request_id: str):
+    from app.services.pdf import build_ap_request_pdf
+    user = get_current_user(request)
+    db = _db()
+    req = _get_request(db, request_id)
+    if not _can_see(user, req):
+        raise HTTPException(404)
+    logs = sorted(db.from_("ap_audit_log").select("*").eq("request_id", request_id).execute().data or [],
+                  key=lambda e: str(e.get("created_at")))
+    batch = None
+    if req.get("payment_batch_id"):
+        batch = (db.from_("ap_payment_batches").select("*").eq("id", req["payment_batch_id"]).execute().data or [None])[0]
+    pdf = build_ap_request_pdf(req, logs, batch)
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{req["reference"]}_audit.pdf"'})
 
 
 @router.post("/ap/approve/{token}")

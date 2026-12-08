@@ -285,3 +285,121 @@ def build_audit_package_pdf(kase: dict, logs: list[dict]) -> bytes:
 
     doc.build(story)
     return buf.getvalue()
+
+
+# ─── AP (vendor bills) ────────────────────────────────────────────────────────
+
+def _grid(rows: list, widths: list) -> Table:
+    t = Table(rows, colWidths=widths, repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BRAND), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, STRIPE]),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.3, BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    return t
+
+
+def _log_rows(logs: list) -> list:
+    import json as _json
+    cell = ParagraphStyle("c", fontSize=6.5, textColor=MUTED)
+    out = [["Date-Time (UTC)", "Event", "By", "Detail"]]
+    for lg in logs:
+        meta = lg.get("metadata")
+        out.append([str(lg.get("created_at") or "")[:19].replace("T", " "), lg.get("event_type", ""),
+                    lg.get("performed_by") or "System",
+                    Paragraph(_json.dumps(meta, default=str)[:400] if meta else "", cell)])
+    return out
+
+
+def build_ap_request_pdf(req: dict, logs: list, payment: dict | None = None) -> bytes:
+    """One vendor bill: what was approved, by whom, the Zoho bill, payment and
+    the full audit trail."""
+    from xml.sax.saxutils import escape as esc
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18*mm, rightMargin=18*mm, topMargin=18*mm, bottomMargin=18*mm)
+    s = _styles()
+    ccy = req.get("currency", "")
+    money = lambda n: f"{ccy} {float(n or 0):,.2f}"
+    check = req.get("amount_check") or {}
+    story = [Paragraph("Hexamatics Finance", s["h1"]),
+             Paragraph(f"Vendor Bill Audit Record — {esc(req.get('reference', ''))}", s["h2"]),
+             Paragraph(f"Generated {datetime.utcnow().isoformat()[:19]} UTC  ·  Read-only", s["meta"]),
+             Spacer(1, 6), Paragraph("BILL", s["h3"])]
+    rows = [("Entity", req.get("entity_name") or req.get("entity", "")), ("Vendor", req.get("vendor_name", "")),
+            ("Vendor invoice", f"{req.get('invoice_number', '')} dated {str(req.get('invoice_date', ''))[:10]}, "
+                               f"due {str(req.get('due_date', ''))[:10]}"),
+            ("Amount", money(req.get("total_amount")))]
+    if req.get("exchange_rate"):
+        rows.append(("Base currency", f"rate {req['exchange_rate']} → {float(req.get('total_base') or 0):,.2f}"))
+    if check:
+        rows.append(("Invoice check", f"{check.get('status', '')}: {check.get('message', '')}"))
+    rows += [("Fund type", req.get("fund_type", "")), ("Business purpose", req.get("business_purpose", "")),
+             ("Contract on file", req.get("contract_on_file", "")),
+             ("Vendor registration form", req.get("vendor_registration", "")),
+             ("Invoice file", f"{req.get('document_name', '')} · SHA-256 {(req.get('document_hash') or '')[:32]}…"),
+             ("Status", req.get("status", ""))]
+    story += [_kv_table([(k, esc(str(v))) for k, v in rows]), Paragraph("LINES", s["h3"])]
+    story.append(_grid([["Account", "Description", "Amount"]] +
+                       [[esc(l.get("account_name", "")), Paragraph(esc(l.get("description") or ""), s["small"]),
+                         money(l.get("amount"))] for l in req.get("lines") or []], [55*mm, 85*mm, 34*mm]))
+    story.append(Paragraph("APPROVAL AND POSTING", s["h3"]))
+    appr = [("Prepared by", f"{req.get('prepared_by_name', '')} ({req.get('prepared_by_email', '')}) · "
+                            f"{str(req.get('created_at') or '')[:19]}")]
+    if req.get("reviewer_name"):
+        appr.append(("Reviewer approval", f"{req['reviewer_name']} · {str(req.get('reviewed_at') or '')[:19]}"))
+    if req.get("final_approver_name"):
+        appr.append(("Final approval", f"{req['final_approver_name']} · {str(req.get('approved_at') or '')[:19]}"))
+    if req.get("rejection_reason"):
+        appr.append(("Rejected", req["rejection_reason"]))
+    if req.get("zoho_bill_id"):
+        appr.append(("Zoho Bill", f"{req.get('zoho_bill_number', '')} (id {req['zoho_bill_id']}) · "
+                                  f"{str(req.get('zoho_bill_at') or '')[:19]}"))
+    if payment:
+        appr.append(("Payment batch", f"{payment.get('reference', '')} · payout {str(payment.get('payout_date'))[:10]}"
+                                      f" · approved by {payment.get('approved_by') or '—'}"))
+    if req.get("paid_at"):
+        appr.append(("Paid", f"{str(req['paid_at'])[:10]} · Zoho payment {req.get('zoho_payment_id') or '—'}"))
+    story += [_kv_table([(k, esc(str(v))) for k, v in appr]), PageBreak(),
+              Paragraph("Audit Trail", s["h2"]), Paragraph(f"{len(logs)} events", s["meta"]), Spacer(1, 4),
+              _grid(_log_rows(logs), [30*mm, 42*mm, 34*mm, 68*mm])]
+    doc.build(story)
+    return buf.getvalue()
+
+
+def build_ap_batch_pdf(batch: dict, logs: list) -> bytes:
+    """One payment batch: payees, approval, bank file, Zoho payments, audit trail."""
+    from xml.sax.saxutils import escape as esc
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18*mm, rightMargin=18*mm, topMargin=18*mm, bottomMargin=18*mm)
+    s = _styles()
+    story = [Paragraph("Hexamatics Finance", s["h1"]),
+             Paragraph(f"Vendor Payment Audit Record — {esc(batch.get('reference', ''))}", s["h2"]),
+             Paragraph(f"Generated {datetime.utcnow().isoformat()[:19]} UTC  ·  Read-only", s["meta"]),
+             Spacer(1, 6), Paragraph("BATCH", s["h3"]),
+             _kv_table([(k, esc(str(v))) for k, v in [
+                 ("Entity", batch.get("entity", "")), ("Payout date", str(batch.get("payout_date"))[:10]),
+                 ("Paid from", batch.get("paid_through_name") or ""),
+                 ("Total", f"{batch.get('currency', '')} {float(batch.get('total_amount') or 0):,.2f}"),
+                 ("Status", batch.get("status", "")), ("Created by", batch.get("created_by_name") or ""),
+                 ("Approved by", f"{batch.get('approved_by') or '—'} · {str(batch.get('approved_at') or '')[:19]}"),
+                 ("Bank file", f"{batch.get('upload_name') or '— (manual)'} · run {batch.get('run_number') or '—'}"),
+                 ("Paid", f"{str(batch.get('paid_at') or '—')[:10]} · bank ref {batch.get('bank_reference') or '—'}"),
+             ]]), Paragraph("PAYEES", s["h3"])]
+    zr = {(r["vendorId"], r["currency"]): r for r in batch.get("zoho_results") or []}
+    rows = [["Vendor", "Bank / account", "Amount", "Via", "Bills", "Zoho payment"]]
+    for p in batch.get("payees") or []:
+        r = zr.get((p["vendorId"], p["currency"]))
+        rows.append([Paragraph(esc(p["vendorName"]), s["small"]),
+                     Paragraph(esc(f"{p['bank'].get('bank_name') or ''} {p['bank'].get('account_number') or ''}"), s["small"]),
+                     f"{p['currency']} {float(p['amount']):,.2f}",
+                     Paragraph(esc(p.get("reason") or "Bank file"), s["small"]),
+                     Paragraph(esc(", ".join(f"{x['reference']} ({x['invoiceNumber']})" for x in p["bills"])), s["small"]),
+                     Paragraph(esc((r.get("paymentId") if r.get("ok") else f"FAILED: {r.get('error')}") if r else "—"), s["small"])])
+    story += [_grid(rows, [30*mm, 32*mm, 24*mm, 30*mm, 34*mm, 24*mm]), PageBreak(),
+              Paragraph("Audit Trail", s["h2"]), Paragraph(f"{len(logs)} events", s["meta"]), Spacer(1, 4),
+              _grid(_log_rows(logs), [30*mm, 42*mm, 34*mm, 68*mm])]
+    doc.build(story)
+    return buf.getvalue()

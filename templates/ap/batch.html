@@ -13,6 +13,7 @@
   <div class="card" style="margin-bottom:16px">
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
       <a class="btn btn-secondary btn-sm" href="/api/ap/payments/{{ batch.id }}/workbook">Payment workbook</a>
+      <a class="btn btn-secondary btn-sm" href="/api/ap/payments/{{ batch.id }}/audit.pdf" target="_blank">Audit PDF</a>
       {% if batch.upload_name %}
         {% if batch.status in ['approved','paid','paid_zoho_errors'] %}
         <a class="btn btn-primary btn-sm" href="/api/ap/payments/{{ batch.id }}/upload-file">Bank file: {{ batch.upload_name }}</a>

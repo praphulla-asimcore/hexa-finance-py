@@ -6,7 +6,8 @@
       <h1 class="screen-title">{{ req.reference }} <span class="badge badge-{{ lab[1] }}" style="vertical-align:middle">{{ lab[0] }}</span></h1>
       <p class="screen-subtitle">{{ req.vendor_name }} · {{ req.entity_name or req.entity }}</p>
     </div>
-    <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
+    <div style="display:flex;gap:8px"><a class="btn btn-secondary" href="/api/ap/requests/{{ req.id }}/audit.pdf" target="_blank">Audit PDF</a>
+    <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button></div>
   </div>
 
   {% if req.status == 'bill_failed' %}
@@ -28,6 +29,8 @@
       <tr><td style="width:200px;color:var(--text-muted)">Vendor invoice</td><td>{{ req.invoice_number }} dated {{ (req.invoice_date or '')[:10] }}, due {{ (req.due_date or '')[:10] }}</td></tr>
       <tr><td style="color:var(--text-muted)">Amount</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
         {% if req.exchange_rate %} · rate {{ req.exchange_rate }} → {{ money(base_currency, req.total_base) }}{% endif %}</td></tr>
+      {% if req.amount_check %}{% set ck = req.amount_check %}
+      <tr><td style="color:var(--text-muted)">Invoice check</td><td><span class="badge badge-{% if ck.status == 'match' %}success{% elif ck.status == 'mismatch' %}danger{% else %}warning{% endif %}">{{ ck.status }}</span> {{ ck.message }}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(req.fund_type, req.fund_type) }}</td></tr>
       <tr><td style="color:var(--text-muted)">Business purpose</td><td>{{ req.business_purpose }}</td></tr>
       <tr><td style="color:var(--text-muted)">Contract on file</td><td>{{ req.contract_on_file }}</td></tr>

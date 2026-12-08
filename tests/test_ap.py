@@ -181,6 +181,8 @@ def env(monkeypatch):
     sent, bills, attached = [], [], []
     monkeypatch.setattr(ap_router, "get_db", lambda: db)
     monkeypatch.setattr(rules, "AP_FINAL_APPROVAL_LIMIT", {"HCSSB": 10000})
+    from app.services import invoice_reader
+    monkeypatch.setattr(invoice_reader, "enabled", lambda: False)     # never call Claude from tests
 
     async def vendors(_org):
         return VENDORS

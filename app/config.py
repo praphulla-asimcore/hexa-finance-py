@@ -9,6 +9,8 @@ JWT_SECRET: str = os.getenv("JWT_SECRET", "hexa-jwt-secret-change-in-prod")
 APP_URL: str = os.getenv("APP_URL", "https://hexajrfe.hexamatics.finance")
 EMAIL_FROM: str = os.getenv("EMAIL_FROM", "noreply@hexamatics.finance")
 RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "")
+# AP invoice reading (prefill + amount cross-check). Empty → the feature is off.
+ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
 SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
 SUPABASE_SERVICE_KEY: str = os.getenv("SUPABASE_SERVICE_KEY", "")
 # Postgres database (Neon, via the Vercel integration, since 2026-10-27; the
