@@ -1,0 +1,519 @@
+"""Purchase requests: PR → amount-based approval → Purchase Order in Zoho.
+
+Rules live in app/services/ap_pr.py. Approval works like vendor bills
+(app/routers/ap.py): a one-time link per approver that only shows the PR, and
+an Approve / Reject button press. On final approval APEX creates the PO in
+Zoho (issued: marked Open, quotations attached); with no vendor on the PR,
+finance chooses one and issues the PO from the PR page.
+
+Bills are raised against the PO from the normal bill form (pr_id); the
+check against the PO and the lighter approval are in ap.py / ap_pr rules.
+"""
+import base64
+import hashlib
+import html
+import json
+import logging
+import secrets
+from datetime import date, datetime, timezone
+
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.templating import Jinja2Templates
+
+from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, AP_PR_QUOTE_BANDS, ORGS, TEMPLATES_DIR, get_entity_currency
+from app.deps import get_current_user
+from app.routers.ap import AP_CREATE_ROLES, _db, _ip, _org_id, _page, _taxes_and_tags
+from app.services import ap as bills
+from app.services import ap_pr as rules
+from app.services.email import email_pr_approval, email_pr_outcome
+from app.services.zoho import (attach_purchase_order_document, create_purchase_order, fetch_accounts,
+                               fetch_vendors, mark_purchase_order_open)
+
+logger = logging.getLogger("hexa.ap_pr")
+router = APIRouter()
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+FINANCE_ROLES = {"admin", "preparer", "approver"}
+LIST_COLS = ("id,reference,entity,title,vendor_name,currency,total_amount,needed_by,status,"
+             "prepared_by_id,prepared_by_name,created_at,zoho_po_number")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _who(user: dict) -> str:
+    return user.get("name") or user.get("email", "")
+
+
+def _audit(db, pr_id: str, event: str, by: str, user_id=None, ip=None, meta=None) -> None:
+    try:
+        db.from_("ap_audit_log").insert({
+            "request_id": None, "pr_id": pr_id, "event_type": event, "performed_by": by,
+            "user_id": str(user_id) if user_id else None, "ip_address": ip, "metadata": meta,
+        }).execute()
+    except Exception:
+        logger.exception("PR audit log write failed (%s, %s)", pr_id, event)
+
+
+def _get_pr(db, pr_id: str) -> dict:
+    rows = db.from_("ap_purchase_requests").select("*").eq("id", pr_id).limit(1).execute().data or []
+    if not rows:
+        raise HTTPException(404, "Purchase request not found")
+    return rows[0]
+
+
+def _can_see(user: dict, pr: dict) -> bool:
+    return user.get("role") != "ap_preparer" or str(pr.get("prepared_by_id")) == str(user.get("id"))
+
+
+def _public(pr: dict) -> dict:
+    """The PR without file contents (for pages and JSON)."""
+    out = {k: v for k, v in pr.items() if k != "documents"}
+    out["documents"] = [{k: v for k, v in d.items() if k != "data"} for d in pr.get("documents") or []]
+    return out
+
+
+def _bills_for(db, pr_id: str) -> list:
+    return db.from_("ap_requests").select(
+        "id,reference,kind,invoice_number,status,gross_amount,total_amount,currency,zoho_bill_number,pr_id,"
+        "po_match,created_at").eq("pr_id", pr_id).order("created_at").execute().data or []
+
+
+def _render(request: Request, name: str, ctx: dict):
+    ctx = {"request": request, "section": "ap", "fund_types": AP_FUND_TYPES,
+           "pr_labels": rules.STATUS_LABELS, **ctx}
+    if request.headers.get("HX-Request"):
+        return templates.TemplateResponse(request, f"ap/{name}.html", ctx)
+    return templates.TemplateResponse(request, f"ap/{name}_page.html", ctx)
+
+
+# ─── Pages ────────────────────────────────────────────────────────────────────
+
+@router.get("/ap/pr")
+async def pr_list(request: Request, status: str = ""):
+    user = get_current_user(request)
+    db = _db()
+    q = db.from_("ap_purchase_requests").select(LIST_COLS)
+    if status:
+        q = q.eq("status", status)
+    rows = [r for r in (q.order("created_at", desc=True).limit(300).execute().data or []) if _can_see(user, r)]
+    return _render(request, "pr_list", {"user": user, "rows": rows, "status": status})
+
+
+@router.get("/ap/pr/new")
+async def pr_new(request: Request):
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        raise HTTPException(403, "Your role can't raise purchase requests")
+    bands = sorted(((float(a), int(n)) for a, n in AP_PR_QUOTE_BANDS), key=lambda b: b[0])
+    currencies = sorted({get_entity_currency(c) for c in ORGS} | {"USD", "EUR", "GBP", "SGD", "MYR", "AUD"})
+    return _render(request, "pr_new", {"user": user, "orgs": ORGS, "quote_bands": bands,
+                                       "base_by_entity": {c: get_entity_currency(c) for c in ORGS},
+                                       "currencies": currencies})
+
+
+@router.get("/ap/pr/{pr_id}")
+async def pr_detail(request: Request, pr_id: str):
+    user = get_current_user(request)
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    if not _can_see(user, pr):
+        raise HTTPException(404, "Purchase request not found")
+    log = db.from_("ap_audit_log").select("*").eq("pr_id", pr_id).order("created_at").execute().data or []
+    linked = _bills_for(db, pr_id)
+    billed = rules.billed_against(pr_id, linked)
+    return _render(request, "pr_detail", {
+        "user": user, "pr": _public(pr), "log": log, "bills": linked, "billed": billed,
+        "left": rules.remaining(pr, billed), "base_currency": get_entity_currency(pr["entity"]),
+        "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels()})
+
+
+def _bill_labels() -> dict:
+    from app.routers.ap import STATUS_LABELS
+    return STATUS_LABELS
+
+
+# ─── Create ───────────────────────────────────────────────────────────────────
+
+@router.post("/api/ap/pr")
+async def pr_create(request: Request):
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        return JSONResponse({"errors": ["Your role can't raise purchase requests"]}, status_code=403)
+    form = await request.form()
+    try:
+        lines = json.loads(form.get("lines") or "[]")
+        tags = json.loads(form.get("tags") or "[]")
+        assert isinstance(lines, list) and isinstance(tags, list)
+    except (ValueError, AssertionError):
+        return JSONResponse({"errors": ["The items could not be read"]}, status_code=422)
+    docs = []
+    for f in form.getlist("documents"):
+        if getattr(f, "filename", None):
+            docs.append({"data": await f.read(), "name": f.filename, "mime": (f.content_type or "").lower()})
+
+    entity = str(form.get("entity") or "").upper()
+    org = ORGS.get(entity)
+    vendors, accounts, taxes, tag_defs = [], [], [], []
+    if org:
+        try:
+            vendors = await fetch_vendors(org["id"]) if form.get("vendor_id") else []
+            accounts = await fetch_accounts(org["id"])
+        except Exception as e:
+            return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]}, status_code=502)
+        if any(isinstance(l, dict) and l.get("tax_id") for l in lines) or tags:
+            taxes, tag_defs, warn = await _taxes_and_tags(org["id"])
+            if warn:
+                return JSONResponse({"errors": warn}, status_code=502)
+
+    clean, errors = rules.validate_pr(
+        {k: form.get(k) for k in ("entity", "title", "vendor_id", "currency", "needed_by", "fund_type",
+                                  "business_purpose", "exchange_rate", "single_source_reason")}
+        | {"lines": lines, "tags": tags},
+        vendors=vendors, accounts=accounts, today=date.today(), documents=docs, taxes=taxes, tags=tag_defs)
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
+
+    db = _db()
+    refs = [r["reference"] for r in db.from_("ap_purchase_requests").select("reference").eq(
+        "entity", clean["entity"]).execute().data or []]
+    role, first = bills.first_approver(clean["entity"])
+    row = {
+        **clean,
+        "reference": rules.next_reference(refs, clean["entity"], date.today().year),
+        "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
+        "documents": [{"name": d["name"], "mime": d["mime"], "size": len(d["data"]),
+                       "hash": hashlib.sha256(d["data"]).hexdigest(),
+                       "data": base64.b64encode(d["data"]).decode()} for d in docs],
+        "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
+        "prepared_by_name": _who(user),
+    }
+    created = db.from_("ap_purchase_requests").insert(row).execute().data or []
+    if not created:
+        return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
+    pr = created[0]
+    _audit(db, pr["id"], "PR_SUBMITTED", _who(user), user.get("id"), _ip(request),
+           {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
+            "quotes": len(docs), "quotesRequired": clean["quotes_required"]})
+    await _send_for_approval(db, pr, role, first, _who(user))
+    return JSONResponse({"ok": True, "id": pr["id"], "reference": pr["reference"]})
+
+
+async def _send_for_approval(db, pr: dict, role: str, who: dict, by: str) -> None:
+    token = secrets.token_hex(32)
+    db.from_("ap_pr_approval_tokens").insert({
+        "pr_id": pr["id"], "token": token, "approver_email": who["email"], "approver_name": who["name"],
+        "approver_role": role, "status": "pending"}).execute()
+    try:
+        email_pr_approval(who["email"], who["name"], "Reviewer" if role == "reviewer" else "Final Approver",
+                          pr, f"{APP_URL}/ap/pr-approve/{token}")
+        _audit(db, pr["id"], "PR_APPROVAL_EMAIL_SENT", by, meta={"to": who["email"], "role": role})
+    except Exception as e:
+        logger.exception("PR approval email to %s failed for %s", who["email"], pr["id"])
+        _audit(db, pr["id"], "PR_APPROVAL_EMAIL_FAILED", by, meta={"to": who["email"], "role": role, "error": str(e)})
+
+
+def _notify(db, pr: dict, title: str, body: str) -> None:
+    if not pr.get("prepared_by_email"):
+        return
+    try:
+        email_pr_outcome(pr["prepared_by_email"], pr, title, body)
+    except Exception as e:
+        logger.exception("PR outcome email failed for %s", pr["id"])
+        _audit(db, pr["id"], "PR_OUTCOME_EMAIL_FAILED", "System", meta={"error": str(e)})
+
+
+# ─── Documents ────────────────────────────────────────────────────────────────
+
+def _doc_response(pr: dict, index: int) -> Response:
+    docs = pr.get("documents") or []
+    if not 0 <= index < len(docs):
+        raise HTTPException(404, "No such file")
+    d = docs[index]
+    name = (d.get("name") or "quotation").replace('"', "")
+    return Response(base64.b64decode(d["data"]), media_type=d.get("mime") or "application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{name}"'})
+
+
+@router.get("/api/ap/pr/{pr_id}/documents/{index}")
+async def pr_document(request: Request, pr_id: str, index: int):
+    user = get_current_user(request)
+    pr = _get_pr(_db(), pr_id)
+    if not _can_see(user, pr):
+        raise HTTPException(404)
+    return _doc_response(pr, index)
+
+
+# ─── Approval links ───────────────────────────────────────────────────────────
+
+def _token_row(db, token: str) -> dict | None:
+    rows = db.from_("ap_pr_approval_tokens").select("*").eq("token", token).limit(1).execute().data or []
+    return rows[0] if rows else None
+
+
+def _summary_html(pr: dict, doc_base: str) -> str:
+    e = html.escape
+    ccy = pr["currency"]
+    lines = "".join(
+        f"<tr><td>{e(l['account_name'])}</td><td>{e(l['description'])}"
+        + (f" <i>({e(l['tax_name'])})</i>" if l.get("tax_name") else "")
+        + f"</td><td class='r'>{float(l['quantity']):g} × {float(l['rate']):,.2f}</td>"
+          f"<td class='r'>{ccy} {float(l['amount']):,.2f}</td></tr>" for l in pr["lines"])
+    rate = (f"<tr><td class='k'>Exchange rate</td><td>{float(pr['exchange_rate']):,.6f} → "
+            f"{get_entity_currency(pr['entity'])} {float(pr['total_base']):,.2f}</td></tr>" if pr.get("exchange_rate") else "")
+    docs = "".join(f"<li><a href='{doc_base}/{i}' target='_blank'>{e(d.get('name') or 'file')}</a></li>"
+                   for i, d in enumerate(pr.get("documents") or []))
+    quotes = (f"{len(pr.get('documents') or [])} attached"
+              + (f" (policy: {pr['quotes_required']})" if pr.get("quotes_required") else ""))
+    return (f"<table>"
+            f"<tr><td class='k'>Reference</td><td><b>{e(pr['reference'])}</b></td></tr>"
+            f"<tr><td class='k'>Entity</td><td>{e(pr.get('entity_name') or pr['entity'])}</td></tr>"
+            f"<tr><td class='k'>What</td><td><b>{e(pr['title'])}</b></td></tr>"
+            f"<tr><td class='k'>Vendor</td><td>{e(pr.get('vendor_name') or 'Not chosen yet — finance chooses when issuing the PO')}</td></tr>"
+            f"<tr><td class='k'>Needed by</td><td>{str(pr['needed_by'])[:10]}</td></tr>"
+            + (f"<tr><td class='k'>Tax</td><td>{ccy} {float(pr['tax_total']):,.2f}</td></tr>" if pr.get("tax_total") else "")
+            + f"<tr><td class='k'>Estimated total</td><td><b>{ccy} {float(pr['total_amount']):,.2f}</b></td></tr>{rate}"
+            f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(pr['fund_type'], pr['fund_type']))}</td></tr>"
+            f"<tr><td class='k'>Justification</td><td>{e(pr['business_purpose'])}</td></tr>"
+            f"<tr><td class='k'>Quotations</td><td>{quotes}<ul style='margin:4px 0 0 16px;padding:0'>{docs}</ul></td></tr>"
+            + (f"<tr><td class='k'>Single-source reason</td><td style='color:#b45309'>{e(pr['single_source_reason'])}</td></tr>"
+               if pr.get("single_source_reason") else "")
+            + (f"<tr><td class='k'>Reporting tags</td><td>{e(' · '.join(t['tag_name'] + ': ' + t['option_name'] for t in pr['tags']))}</td></tr>"
+               if pr.get("tags") else "")
+            + f"<tr><td class='k'>Requested by</td><td>{e(pr.get('prepared_by_name') or '')}</td></tr>"
+            + (f"<tr><td class='k'>Reviewed by</td><td>{e(pr['reviewer_name'])}</td></tr>" if pr.get("reviewer_name") else "")
+            + f"</table><table><tr><th>Account</th><th>Item</th><th class='r'>Qty × price</th><th class='r'>Amount</th></tr>{lines}</table>")
+
+
+@router.get("/ap/pr-approve/{token}")
+async def pr_approval_page(token: str):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        return _page("Link not valid", "#b91c1c", "<p>This approval link is invalid.</p>")
+    if tok["status"] != "pending":
+        return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
+    pr = _get_pr(db, tok["pr_id"])
+    form = (f"<form method='post' action='/ap/pr-approve/{token}'>"
+            f"<p>Comment (required to reject):</p><textarea name='comment'></textarea><p>"
+            f"<button class='ok' name='action' value='approve'>Approve</button>"
+            f"<button class='no' name='action' value='reject'>Reject</button></p></form>")
+    role = "Reviewer" if tok["approver_role"] == "reviewer" else "Final approver"
+    return _page(f"Purchase request — {role}", "#111", _summary_html(pr, f"/ap/pr-approve/{token}/documents") + form)
+
+
+@router.get("/ap/pr-approve/{token}/documents/{index}")
+async def pr_approval_document(token: str, index: int):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        raise HTTPException(404)
+    return _doc_response(_get_pr(db, tok["pr_id"]), index)
+
+
+@router.post("/ap/pr-approve/{token}")
+async def pr_approval_action(request: Request, token: str, action: str = Form(""), comment: str = Form("")):
+    db = _db()
+    tok = _token_row(db, token)
+    if not tok:
+        return _page("Link not valid", "#b91c1c", "<p>This approval link is invalid.</p>")
+    if tok["status"] != "pending":
+        return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
+    pr = _get_pr(db, tok["pr_id"])
+    expected = rules.PENDING_REVIEW if tok["approver_role"] == "reviewer" else rules.PENDING_FINAL
+    if pr["status"] != expected:
+        return _page("Not awaiting you", "#6366f1",
+                     f"<p>{html.escape(pr['reference'])} is no longer waiting for this approval "
+                     f"({html.escape(rules.STATUS_LABELS.get(pr['status'], (pr['status'],))[0])}).</p>")
+    who, role, now, ip = tok["approver_name"], tok["approver_role"], _now(), _ip(request)
+    comment = " ".join((comment or "").split())
+
+    if action == "reject":
+        if not comment:
+            return _page("Comment needed", "#b91c1c", "<p>Go back and say why you are rejecting it.</p>")
+        db.from_("ap_pr_approval_tokens").update({"status": "rejected", "action_at": now}).eq("id", tok["id"]).execute()
+        db.from_("ap_purchase_requests").update({"status": rules.REJECTED, "rejected_at": now,
+                                                 "rejection_reason": f"{who}: {comment}"}).eq("id", pr["id"]).execute()
+        _audit(db, pr["id"], "PR_REJECTED", who, ip=ip, meta={"role": role, "comment": comment})
+        _notify(db, pr, f"Rejected by {who}", f"Reason: {comment}")
+        return _page("Rejected", "#b91c1c", f"<p>{html.escape(pr['reference'])} was rejected. The requester has been told.</p>")
+    if action != "approve":
+        return _page("Choose an action", "#b91c1c", "<p>Press Approve or Reject.</p>")
+
+    db.from_("ap_pr_approval_tokens").update({"status": "approved", "action_at": now}).eq("id", tok["id"]).execute()
+    _audit(db, pr["id"], f"PR_{role.upper()}_APPROVED", who, ip=ip, meta={"comment": comment} if comment else None)
+    if role == "reviewer":
+        upd = {"reviewer_name": who, "reviewed_at": now}
+        if pr.get("needs_final"):
+            db.from_("ap_purchase_requests").update({**upd, "status": rules.PENDING_FINAL}).eq("id", pr["id"]).execute()
+            await _send_for_approval(db, {**pr, **upd}, "final", APPROVERS["final"], who)
+            return _page("Approved", "#16a34a", f"<p>Thank you. {html.escape(pr['reference'])} has gone to "
+                                                f"{html.escape(APPROVERS['final']['name'])} for final approval.</p>")
+        upd["approved_at"] = now
+    else:
+        upd = {"final_approver_name": who, "approved_at": now}
+    db.from_("ap_purchase_requests").update({**upd, "status": rules.APPROVED}).eq("id", pr["id"]).execute()
+    pr = {**pr, **upd, "status": rules.APPROVED}
+    if not pr.get("vendor_id"):
+        _notify(db, pr, "Approved — PO to be issued",
+                "The purchase is approved. Finance will choose the vendor and issue the purchase order.")
+        return _page("Approved", "#16a34a", f"<p>{html.escape(pr['reference'])} is approved. Finance will choose "
+                                            f"the vendor and issue the purchase order.</p>")
+    result = await issue_po(db, pr, who)
+    if result["ok"]:
+        return _page("Approved", "#16a34a", f"<p>{html.escape(pr['reference'])} is approved and Purchase Order "
+                                            f"{html.escape(result['po_number'] or '')} was created in Zoho.</p>")
+    return _page("Approved — Zoho PO not created", "#b45309",
+                 f"<p>Your approval is recorded, but Zoho refused the purchase order: {html.escape(result['error'])}. "
+                 f"Finance can retry it from the request in APEX.</p>")
+
+
+# ─── Purchase order ───────────────────────────────────────────────────────────
+
+async def issue_po(db, pr: dict, by: str) -> dict:
+    """Create the PO in Zoho for an approved PR, issue it (Open) and attach
+    the quotations. Never creates a second PO for a PR that has one."""
+    if pr.get("zoho_po_id"):
+        return {"ok": True, "po_id": pr["zoho_po_id"], "po_number": pr.get("zoho_po_number")}
+    now = _now()
+    try:
+        po = await create_purchase_order(pr["zoho_org_id"], rules.po_payload(pr, pr["vendor_id"], date.today()))
+    except Exception as e:
+        db.from_("ap_purchase_requests").update({"status": rules.PO_FAILED, "zoho_po_error": str(e)}).eq(
+            "id", pr["id"]).execute()
+        _audit(db, pr["id"], "PR_ZOHO_PO_FAILED", by, meta={"error": str(e)})
+        return {"ok": False, "error": str(e)}
+    po_id, number = po.get("purchaseorder_id", ""), po.get("purchaseorder_number", "")
+    db.from_("ap_purchase_requests").update({
+        "status": rules.PO_ISSUED, "zoho_po_id": po_id, "zoho_po_number": number, "zoho_po_error": None,
+        "po_issued_at": now, "po_issued_by": by}).eq("id", pr["id"]).execute()
+    _audit(db, pr["id"], "PR_ZOHO_PO_CREATED", by, meta={"poId": po_id, "poNumber": number})
+    try:
+        await mark_purchase_order_open(pr["zoho_org_id"], po_id)
+        _audit(db, pr["id"], "PR_ZOHO_PO_ISSUED", by, meta={"poId": po_id})
+    except Exception as e:
+        logger.exception("Marking PO %s open failed", po_id)
+        _audit(db, pr["id"], "PR_ZOHO_PO_OPEN_FAILED", by,
+               meta={"poId": po_id, "error": str(e), "note": "PO is a draft in Zoho: mark it as issued there"})
+    full = pr if pr.get("documents") and all(d.get("data") for d in pr["documents"]) else _get_pr(db, pr["id"])
+    for d in full.get("documents") or []:
+        try:
+            await attach_purchase_order_document(pr["zoho_org_id"], po_id, base64.b64decode(d["data"]),
+                                                 d.get("name") or "quotation.pdf", d.get("mime") or "application/pdf")
+            _audit(db, pr["id"], "PR_ZOHO_QUOTE_ATTACHED", by, meta={"poId": po_id, "file": d.get("name")})
+        except Exception as e:
+            logger.exception("Attaching %s to PO %s failed", d.get("name"), po_id)
+            _audit(db, pr["id"], "PR_ZOHO_QUOTE_ATTACH_FAILED", by, meta={"poId": po_id, "file": d.get("name"),
+                                                                           "error": str(e)})
+    _notify(db, pr, f"Approved — Purchase Order {number} issued",
+            f"PO {number} is open in Zoho for {pr.get('vendor_name')}. Raise the vendor's invoice against it in APEX.")
+    return {"ok": True, "po_id": po_id, "po_number": number}
+
+
+@router.post("/api/ap/pr/{pr_id}/issue-po")
+async def pr_issue_po(request: Request, pr_id: str, vendor_id: str = Form(""), exchange_rate: str = Form("")):
+    """Finance: choose the vendor (if the PR has none) and issue the PO, or
+    retry a PO Zoho refused."""
+    user = get_current_user(request)
+    if user.get("role") not in FINANCE_ROLES:
+        raise HTTPException(403, "Only finance can issue purchase orders")
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    if pr["status"] not in (rules.APPROVED, rules.PO_FAILED):
+        return JSONResponse({"error": "Only an approved PR without a PO can have one issued"}, status_code=409)
+    if not pr.get("vendor_id"):
+        try:
+            vendors = await fetch_vendors(pr["zoho_org_id"])
+        except Exception as e:
+            return JSONResponse({"error": f"Could not read vendors from Zoho: {e}"}, status_code=502)
+        vendor = next((v for v in vendors if v["id"] == vendor_id), None)
+        if not vendor:
+            return JSONResponse({"error": "Choose a vendor from the entity's Zoho vendor list"}, status_code=422)
+        vccy = vendor.get("currency") or get_entity_currency(pr["entity"])
+        if vccy != pr["currency"]:
+            return JSONResponse({"error": f"{vendor['name']} bills in {vccy}, but the PR was approved in "
+                                          f"{pr['currency']}: choose a {pr['currency']} vendor, or raise a new PR"},
+                                status_code=422)
+        db.from_("ap_purchase_requests").update({"vendor_id": vendor["id"], "vendor_name": vendor["name"]}).eq(
+            "id", pr_id).execute()
+        _audit(db, pr_id, "PR_VENDOR_CHOSEN", _who(user), user.get("id"), _ip(request),
+               {"vendorId": vendor["id"], "vendorName": vendor["name"]})
+        pr = {**pr, "vendor_id": vendor["id"], "vendor_name": vendor["name"]}
+    result = await issue_po(db, pr, _who(user))
+    return JSONResponse(result, status_code=200 if result["ok"] else 502)
+
+
+@router.post("/api/ap/pr/{pr_id}/cancel")
+async def pr_cancel(request: Request, pr_id: str):
+    user = get_current_user(request)
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    if not _can_see(user, pr) or (str(pr.get("prepared_by_id")) != str(user.get("id")) and user.get("role") != "admin"):
+        raise HTTPException(403, "Only the requester or an admin can cancel it")
+    if pr["status"] not in rules.PENDING | {rules.APPROVED, rules.PO_FAILED}:
+        return JSONResponse({"error": "Only a PR without a purchase order can be cancelled; close the PO instead"},
+                            status_code=409)
+    db.from_("ap_purchase_requests").update({"status": rules.CANCELLED}).eq("id", pr_id).execute()
+    for t in db.from_("ap_pr_approval_tokens").select("id,status").eq("pr_id", pr_id).execute().data or []:
+        if t["status"] == "pending":
+            db.from_("ap_pr_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
+    _audit(db, pr_id, "PR_CANCELLED", _who(user), user.get("id"), _ip(request))
+    return JSONResponse({"ok": True})
+
+
+@router.post("/api/ap/pr/{pr_id}/close")
+async def pr_close(request: Request, pr_id: str, reason: str = Form("")):
+    """Finance: no more bills against this PO (delivered short, or done)."""
+    user = get_current_user(request)
+    if user.get("role") not in FINANCE_ROLES:
+        raise HTTPException(403, "Only finance can close a purchase order")
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    if pr["status"] != rules.PO_ISSUED:
+        return JSONResponse({"error": "Only an open PO can be closed"}, status_code=409)
+    reason = " ".join((reason or "").split())
+    if len(reason) < 5:
+        return JSONResponse({"error": "Say why the PO is being closed"}, status_code=422)
+    db.from_("ap_purchase_requests").update({"status": rules.CLOSED, "closed_at": _now(), "closed_by": _who(user),
+                                             "close_reason": reason}).eq("id", pr_id).execute()
+    _audit(db, pr_id, "PR_CLOSED", _who(user), user.get("id"), _ip(request), {"reason": reason})
+    return JSONResponse({"ok": True})
+
+
+def close_if_fully_billed(db, pr_id: str, by: str) -> None:
+    """After a bill against the PO is created in Zoho: close the PR when the
+    bills in Zoho cover it."""
+    try:
+        pr = _get_pr(db, pr_id)
+        if pr["status"] != rules.PO_ISSUED:
+            return
+        in_zoho = [b for b in _bills_for(db, pr_id) if b["status"] in (bills.BILL_CREATED, bills.PAID)]
+        if rules.remaining(pr, rules.billed_against(pr_id, in_zoho)) <= 0:
+            db.from_("ap_purchase_requests").update({"status": rules.CLOSED, "closed_at": _now(), "closed_by": by,
+                                                     "close_reason": "Fully billed"}).eq("id", pr_id).execute()
+            _audit(db, pr_id, "PR_CLOSED", by, meta={"reason": "Fully billed"})
+    except Exception:
+        logger.exception("PR close check failed for %s", pr_id)
+
+
+# ─── For the bill form ────────────────────────────────────────────────────────
+
+@router.get("/api/ap/pr/open")
+async def pr_open_list(request: Request, entity: str):
+    """Open POs of the entity a bill can be raised against, with what is left.
+    Any AP preparer of the entity may bill any of its open POs."""
+    get_current_user(request)
+    _org_id(entity)
+    db = _db()
+    rows = db.from_("ap_purchase_requests").select(
+        "id,reference,entity,title,vendor_id,vendor_name,currency,exchange_rate,total_amount,lines,"
+        "zoho_po_number,status,prepared_by_id").eq("entity", entity.upper()).eq("status", rules.PO_ISSUED).execute().data or []
+    out = []
+    for pr in rows:
+        billed = rules.billed_against(pr["id"], _bills_for(db, pr["id"]))
+        out.append({k: pr[k] for k in ("id", "reference", "title", "vendor_id", "vendor_name", "currency",
+                                       "exchange_rate", "total_amount", "lines", "zoho_po_number")}
+                   | {"billed": billed, "remaining": rules.remaining(pr, billed)})
+    return JSONResponse({"pos": sorted(out, key=lambda p: p["reference"])})

@@ -193,3 +193,77 @@ create table if not exists ap_recurring (
     created_at          timestamptz not null default now()
 );
 create index if not exists idx_ap_recurring_active on ap_recurring (active);
+
+-- Purchase requests: approval to spend before buying; on approval APEX
+-- creates the Purchase Order in Zoho, and the vendor's bill is raised against it.
+create table if not exists ap_purchase_requests (
+    id                      uuid primary key default gen_random_uuid(),
+    reference               text not null unique,       -- PR-HSSB-2026-0001
+    entity                  text not null,
+    entity_name             text,
+    zoho_org_id             text not null,
+    status                  text not null,              -- pending_review | pending_final | approved | po_failed | po_issued | closed | rejected | cancelled
+    title                   text not null,              -- what is being bought
+    business_purpose        text not null,
+    fund_type               text not null,
+    needed_by               date not null,
+    vendor_id               text,                       -- Zoho contact_id; null until finance chooses one
+    vendor_name             text,
+    currency                text not null,
+    exchange_rate           numeric(18,8),
+    lines                   jsonb not null,             -- [{account_id, account_name, description, quantity, rate, amount, tax_*}]
+    tags                    jsonb,
+    subtotal                numeric(16,2),
+    tax_total               numeric(16,2),
+    total_amount            numeric(16,2) not null,     -- PR currency, incl. tax
+    total_base              numeric(16,2) not null,     -- entity base currency (approval limits)
+    needs_final             boolean not null,
+    quotes_required         int not null default 0,
+    single_source_reason    text,
+    documents               jsonb,                      -- quotations [{name, mime, hash, size, data (base64)}]
+
+    prepared_by_id          text,
+    prepared_by_email       text,
+    prepared_by_name        text,
+    reviewer_name           text,
+    reviewed_at             timestamptz,
+    final_approver_name     text,
+    approved_at             timestamptz,
+    rejected_at             timestamptz,
+    rejection_reason        text,
+
+    zoho_po_id              text,
+    zoho_po_number          text,
+    zoho_po_error           text,
+    po_issued_at            timestamptz,
+    po_issued_by            text,
+    closed_at               timestamptz,
+    closed_by               text,
+    close_reason            text,
+    created_at              timestamptz not null default now()
+);
+create index if not exists idx_ap_pr_entity on ap_purchase_requests (entity, created_at);
+create index if not exists idx_ap_pr_status on ap_purchase_requests (status);
+
+create table if not exists ap_pr_approval_tokens (
+    id              uuid primary key default gen_random_uuid(),
+    pr_id           uuid not null references ap_purchase_requests (id) on delete cascade,
+    token           text not null unique,
+    approver_email  text,
+    approver_name   text,
+    approver_role   text,                               -- reviewer | final
+    status          text not null default 'pending',    -- pending | approved | rejected | superseded
+    action_at       timestamptz,
+    reminded_at     timestamptz,
+    created_at      timestamptz not null default now()
+);
+create index if not exists idx_ap_pr_tokens_pr on ap_pr_approval_tokens (pr_id);
+
+-- Bills raised against a PO, and the PR audit trail.
+alter table ap_requests add column if not exists pr_id uuid references ap_purchase_requests (id);
+alter table ap_requests add column if not exists pr_reference text;
+alter table ap_requests add column if not exists zoho_po_id text;
+alter table ap_requests add column if not exists po_match jsonb;        -- {status: matched | over, remaining, overBy, message}
+create index if not exists idx_ap_requests_pr on ap_requests (pr_id);
+alter table ap_audit_log add column if not exists pr_id uuid references ap_purchase_requests (id) on delete cascade;
+create index if not exists idx_ap_audit_pr on ap_audit_log (pr_id, created_at);

@@ -41,12 +41,15 @@
       {% if req.amount_paid %}<tr><td style="color:var(--text-muted)">Paid or settled</td><td>{{ money(req.currency, req.amount_paid) }} · balance <b>{{ money(req.currency, balance) }}</b></td></tr>{% endif %}
       {% if req.amount_check %}{% set ck = req.amount_check %}
       <tr><td style="color:var(--text-muted)">Invoice check</td><td><span class="badge badge-{% if ck.status == 'match' %}success{% elif ck.status == 'mismatch' %}danger{% else %}warning{% endif %}">{{ ck.status }}</span> {{ ck.message }}</td></tr>{% endif %}
+      {% if req.pr_id %}<tr><td style="color:var(--text-muted)">Purchase order</td><td>
+        <a href="#" hx-get="/ap/pr/{{ req.pr_id }}" hx-target="#main-content" hx-push-url="true">{{ req.pr_reference }}</a>
+        {% if req.po_match %} · <span class="badge badge-{% if req.po_match.status == 'matched' %}success{% else %}danger{% endif %}">{{ req.po_match.status }}</span> {{ req.po_match.message }}{% endif %}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(req.fund_type, req.fund_type) }}</td></tr>
       <tr><td style="color:var(--text-muted)">Business purpose</td><td>{{ req.business_purpose }}</td></tr>
       <tr><td style="color:var(--text-muted)">Contract on file</td><td>{{ req.contract_on_file }}</td></tr>
       <tr><td style="color:var(--text-muted)">Vendor registration form</td><td>{{ req.vendor_registration }}</td></tr>
       <tr><td style="color:var(--text-muted)">Approval route</td><td>
-        {% if req.needs_final %}Reviewer, then final approver{% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
+        {% if req.needs_final %}Reviewer, then final approver{% elif req.po_match and req.po_match.status == 'matched' %}Reviewer only (matched to an approved PO){% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
       <tr><td style="color:var(--text-muted)">Prepared by</td><td>{{ req.prepared_by_name }}</td></tr>
       {% if req.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ req.reviewer_name }} · {{ (req.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
       {% if req.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ req.final_approver_name }} · {{ (req.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}

@@ -24,6 +24,7 @@ from fastapi.templating import Jinja2Templates
 from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, ORGS, TEMPLATES_DIR, get_entity_currency
 from app.deps import get_current_user
 from app.services import ap as rules
+from app.services import ap_pr as pr_rules
 from app.services import invoice_reader
 from app.services.db import get_db
 from app.services.email import email_ap_approval, email_ap_outcome
@@ -113,7 +114,7 @@ async def ap_list(request: Request, status: str = ""):
 
 
 @router.get("/ap/new")
-async def ap_new(request: Request, from_: str = Query("", alias="from")):
+async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str = ""):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise AP requests")
@@ -121,7 +122,13 @@ async def ap_new(request: Request, from_: str = Query("", alias="from")):
     if from_:
         src = _resubmittable(_db(), from_, user)
         prefill = {k: v for k, v in src.items() if k not in ("document_data", "invoice_read")}
-    return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill})
+    pr_pick = None
+    if pr and not prefill:
+        rows = _db().from_("ap_purchase_requests").select("id,entity,vendor_id").eq("id", pr).limit(1).execute().data or []
+        pr_pick = rows[0] if rows else None
+    from app.config import AP_PO_TOLERANCE_PCT, AP_PR_REQUIRED_ABOVE
+    return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill, "pr_pick": pr_pick,
+                                    "pr_limits": AP_PR_REQUIRED_ABOVE, "po_tol": AP_PO_TOLERANCE_PCT})
 
 
 def _resubmittable(db, request_id: str, user: dict) -> dict:
@@ -240,7 +247,7 @@ async def ap_create(
     business_purpose: str = Form(""), contract_on_file: str = Form(""),
     vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
     wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
-    kind: str = Form("bill"), amount: str = Form(""),
+    kind: str = Form("bill"), amount: str = Form(""), pr_id: str = Form(""),
     document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
@@ -294,6 +301,9 @@ async def ap_create(
             vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
+    errors = _link_po(db, clean, pr_id.strip())
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
 
     preparer = {"id": str(user.get("id") or ""), "email": user.get("email", ""),
                 "name": user.get("name") or user.get("email", "")}
@@ -301,6 +311,30 @@ async def ap_create(
     if err:
         return JSONResponse({"errors": [err[0]]}, status_code=err[1])
     return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
+
+
+def _link_po(db, clean: dict, pr_id: str) -> list:
+    """Raise the bill (or advance) against a PO: check it against what is
+    left and set the lighter approval when it matches. Without a PO, refuse a
+    bill above the entity's PR-required amount."""
+    if not pr_id:
+        if clean.get("kind", rules.KIND_BILL) == rules.KIND_BILL and pr_rules.pr_required(clean["entity"], clean["total_base"]):
+            return ["A bill of this size must be raised against an approved purchase request: choose its PO, "
+                    "or raise a purchase request first"]
+        return []
+    rows = db.from_("ap_purchase_requests").select("*").eq("id", pr_id).limit(1).execute().data or []
+    if not rows:
+        return ["That purchase order is not in APEX"]
+    pr = rows[0]
+    linked = db.from_("ap_requests").select("pr_id,status,gross_amount,total_amount").eq("pr_id", pr_id).execute().data or []
+    match, errors = pr_rules.match_bill(pr, entity=clean["entity"], vendor_id=clean["vendor_id"],
+                                        currency=clean["currency"], gross=float(clean["gross_amount"]),
+                                        billed=pr_rules.billed_against(pr_id, linked))
+    if errors:
+        return errors
+    clean.update(pr_id=pr["id"], pr_reference=pr["reference"], zoho_po_id=pr.get("zoho_po_id"), po_match=match,
+                 needs_final=pr_rules.bill_needs_final(clean["entity"], clean["total_base"], match))
+    return []
 
 
 async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict | None = None, ip=None,
@@ -358,7 +392,7 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
     _audit(db, req["id"], "AP_RECURRING_RAISED" if recurring else "AP_SUBMITTED",
            "Recurring bills job" if recurring else preparer["name"], None if recurring else (preparer["id"] or None), ip,
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
-            "invoiceCheck": check, **({"template": recurring["id"], "preparer": preparer["name"]} if recurring else {})})
+            "invoiceCheck": check, **({"po": clean["pr_reference"], "poMatch": clean["po_match"]} if clean.get("pr_id") else {}), **({"template": recurring["id"], "preparer": preparer["name"]} if recurring else {})})
     await _send_for_approval(db, req, role, first, row["prepared_by_name"])
     return req, None
 
@@ -407,6 +441,15 @@ def _check_html(check: dict | None) -> str:
             f"{html.escape(check.get('message') or '')}</td></tr>")
 
 
+def _po_html(req: dict) -> str:
+    m = req.get("po_match")
+    if not req.get("pr_id") or not m:
+        return ""
+    color = "#16a34a" if m.get("status") == "matched" else "#b91c1c"
+    return (f"<tr><td class='k'>Purchase order</td><td><b>{html.escape(req.get('pr_reference') or '')}</b> · "
+            f"<span style='color:{color};font-weight:600'>{html.escape(m.get('message') or '')}</span></td></tr>")
+
+
 def _summary_html(req: dict) -> str:
     e = html.escape
     ccy = req["currency"]
@@ -427,7 +470,7 @@ def _summary_html(req: dict) -> str:
             + (f"<tr><td class='k'>Withholding tax</td><td>{e(req.get('wht_label') or '')} − {ccy} "
                f"{float(req['wht_amount']):,.2f}</td></tr>" if req.get("wht_amount") else "")
             + f"<tr><td class='k'>Due to vendor</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
-            + _check_html(req.get("amount_check")) +
+            + _check_html(req.get("amount_check")) + _po_html(req) +
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(req['fund_type'], req['fund_type']))}</td></tr>"
             f"<tr><td class='k'>Purpose</td><td>{e(req['business_purpose'])}</td></tr>"
             f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
@@ -570,7 +613,16 @@ async def post_bill(db, req: dict, by: str) -> dict:
         return {"ok": True, "bill_id": req["zoho_bill_id"], "bill_number": req.get("zoho_bill_number")}
     now = _now()
     try:
-        bill = await create_bill(req["zoho_org_id"], rules.bill_payload(req))
+        payload = rules.bill_payload(req)
+        try:
+            bill = await create_bill(req["zoho_org_id"], payload)
+        except Exception as e:
+            if "purchaseorder_ids" not in payload:
+                raise
+            # Zoho refused the link to the PO: create the bill without it, and say so.
+            _audit(db, req["id"], "AP_ZOHO_PO_LINK_FAILED", by, meta={"error": str(e), "po": req.get("pr_reference")})
+            payload.pop("purchaseorder_ids")
+            bill = await create_bill(req["zoho_org_id"], payload)
     except Exception as e:
         db.from_("ap_requests").update({"status": rules.BILL_FAILED, "zoho_bill_error": str(e),
                                         "zoho_bill_at": now}).eq("id", req["id"]).execute()
@@ -595,6 +647,9 @@ async def post_bill(db, req: dict, by: str) -> dict:
     except Exception as e:
         logger.exception("Attaching the invoice to bill %s failed", bill_id)
         _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACH_FAILED", by, meta={"billId": bill_id, "error": str(e)})
+    if req.get("pr_id"):
+        from app.routers.ap_pr import close_if_fully_billed
+        close_if_fully_billed(db, req["pr_id"], by)
     _notify_preparer(db, req, f"Approved — Zoho Bill {number} created",
                      f"Bill {number} is open in Zoho for {req['vendor_name']}.")
     return {"ok": True, "bill_id": bill_id, "bill_number": number}

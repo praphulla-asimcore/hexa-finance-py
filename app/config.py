@@ -202,6 +202,30 @@ AP_WHT_TYPES: dict = {
         {"code": "WHT_SG_17", "label": "WHT s.12(7) — non-resident services 17%", "rate": 17.0, "accounts": ["Withholding Tax Payable"]},
     ],
 }
+# ─── Purchase requests (PR → PO → bill) ─────────────────────────────────────
+# A PR is approved like a bill (same reviewer / final approver and the same
+# AP_FINAL_APPROVAL_LIMIT, on the PR's total in base currency); on approval
+# APEX creates the Purchase Order in Zoho. The vendor's bill is then raised
+# against the PO. All of these are placeholders until the GLOA is applied.
+#
+# A vendor bill above this amount (entity base currency, invoice total) must be
+# raised against an approved PR / PO. Entity missing → no PR required.
+AP_PR_REQUIRED_ABOVE: dict = {
+    # "HSSB": 10000.00,
+}
+# Quotations a PR needs, by amount (base currency): [(above, quotes)]. The
+# highest band the PR is above applies. Fewer quotations → the requester must
+# give a single-source reason, which the approvers see.
+AP_PR_QUOTE_BANDS: list = [
+    # (5000.00, 1), (20000.00, 3),
+]
+# A bill against a PO may exceed what is left on the PO by this much
+# (percent of the PO total) and still count as matched.
+AP_PO_TOLERANCE_PCT: float = 5.0
+# A matched bill (within tolerance) was already approved as a PR, so it needs
+# only the entity's reviewer, not the final approver. Over tolerance → the
+# normal amount-based approval, with the overrun shown to the approvers.
+AP_PO_MATCHED_REVIEWER_ONLY: bool = True
 AP_FUND_TYPES: dict = {
     "eor": "EOR", "operational": "Operational", "project": "Project",
     "ipo": "IPO", "statutory": "Statutory",

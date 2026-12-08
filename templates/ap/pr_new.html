@@ -1,0 +1,280 @@
+{% include "ap/_form_css.html" %}
+<style>
+  .apf-files{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+  .apf-files .apf-file{display:flex;cursor:pointer}
+  .apf-files .apf-file.on{border-color:var(--purple);box-shadow:0 0 0 3px rgba(156,39,176,.10)}
+  .apf-policy{font-size:12.5px;padding:10px 12px;border-radius:10px;background:var(--surface-2);color:var(--text-secondary);margin-top:12px}
+  .apf-policy.warn{background:var(--warning-bg);color:#92400E}
+</style>
+
+<div class="pf-screen fade-in apf">
+  <div class="apf-head">
+    <div>
+      <h1 class="screen-title">New purchase request</h1>
+      <p class="screen-subtitle">Ask for approval before buying. Once approved, APEX issues the Purchase Order in the entity's Zoho Books, and the vendor's invoice is later raised against it.</p>
+    </div>
+    <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
+  </div>
+
+  <form id="pr-form" onsubmit="return prSubmit(event)" novalidate>
+    <div id="pr-errors" class="apf-err"></div>
+    <div class="apf-layout">
+      <div>
+        <!-- 1. What and why -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">1</div><div><h3>What do you need, and why?</h3><p>Approvers decide on this, so be specific.</p></div></div>
+          <div class="apf-grid">
+            <div class="apf-field"><label>Entity</label>
+              <select name="entity" id="pr-entity" onchange="prLoadEntity()" required>
+                <option value="">Choose an entity…</option>
+                {% for code, o in orgs.items() %}<option value="{{ code }}">{{ o.name }} ({{ code }})</option>{% endfor %}
+              </select></div>
+            <div class="apf-field" style="grid-column:span 2"><label>What are you buying?</label>
+              <input type="text" name="title" maxlength="120" placeholder="e.g. 5 laptops for the new Jakarta payroll team"></div>
+            <div class="apf-field"><label>Needed by</label>
+              <input type="date" name="needed_by" id="pr-needed"></div>
+            <div class="apf-field"><label>Fund type</label>
+              <select name="fund_type"><option value="">Choose…</option>
+                {% for k, v in fund_types.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
+              </select></div>
+          </div>
+          <div class="apf-field" style="margin-top:16px"><label>Business justification <span class="apf-count" id="pr-purpose-count">0 / 30</span></label>
+            <textarea name="business_purpose" rows="3" placeholder="Why it is needed, who it is for, what happens without it"></textarea></div>
+        </section>
+
+        <!-- 2. Vendor -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">2</div><div><h3>Vendor <span style="font-weight:500;color:var(--text-muted);font-size:13px">(optional)</span></h3><p>Leave it empty if you don't know yet: finance chooses the vendor when issuing the PO.</p></div></div>
+          <div class="apf-grid">
+            <div class="apf-field"><label>Vendor <span id="pr-vendor-ccy"></span></label>
+              <input type="search" id="pr-vendor-search" list="pr-vendor-list" placeholder="Choose the entity first" autocomplete="off" disabled oninput="prVendorPicked()" onchange="prVendorPicked()">
+              <datalist id="pr-vendor-list"></datalist>
+              <input type="hidden" name="vendor_id" id="pr-vendor">
+              <div class="hint">Type part of the name and pick from the list</div></div>
+            <div class="apf-field" id="pr-ccy-box"><label>Currency</label>
+              <select name="currency" id="pr-ccy" onchange="prCcy()">
+                {% for c in currencies %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+              </select>
+              <div class="hint">The vendor's currency, once a vendor is chosen</div></div>
+            <div class="apf-field" id="pr-rate-box" style="display:none"><label id="pr-rate-label">Exchange rate</label>
+              <input type="text" name="exchange_rate" id="pr-rate" class="num" inputmode="decimal" placeholder="e.g. 4.4721" oninput="prTotals()">
+              <div class="hint">For the approval limit in the entity's currency</div></div>
+          </div>
+        </section>
+
+        <!-- 3. Items -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">3</div><div><h3>Items</h3><p>Estimated prices before tax, in <b class="pr-ccy-t">—</b>. These become the PO lines.</p></div></div>
+          <table class="apf-lines" id="pr-lines">
+            <thead><tr><th style="width:24%">Expense account</th><th>Item</th><th style="width:80px;text-align:right">Qty</th><th style="width:120px;text-align:right">Unit price</th><th style="width:140px">Tax</th><th style="width:110px;text-align:right">Amount</th><th style="width:36px"></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <button type="button" class="apf-add" onclick="prAddLine()">+ Add item</button>
+          <div id="pr-tags" class="apf-grid" style="margin-top:16px"></div>
+          <div id="pr-setup-warn" class="hint" style="display:none;color:#B45309;margin-top:8px"></div>
+        </section>
+
+        <!-- 4. Quotations -->
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">4</div><div><h3>Quotations</h3><p>Vendor quotations or proformas: PDF, JPG or PNG, up to 10 MB each, at most 5.</p></div></div>
+          <input type="file" id="pr-doc" accept=".pdf,.jpg,.jpeg,.png" multiple hidden>
+          <div class="apf-drop" id="pr-drop" onclick="document.getElementById('pr-doc').click()">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <b>Drop quotations here, or click to choose</b>
+            <span>You can add several files</span>
+          </div>
+          <div class="apf-files" id="pr-files"></div>
+          <div class="apf-policy" id="pr-policy"></div>
+          <div class="apf-field" id="pr-reason-box" style="margin-top:14px;display:none"><label>Why fewer quotations? <span class="apf-count" id="pr-reason-count">0 / 30</span></label>
+            <textarea name="single_source_reason" rows="2" placeholder="e.g. Sole authorised distributor in Indonesia; renewal of the existing licence"></textarea></div>
+        </section>
+      </div>
+
+      <aside class="apf-side">
+        <section class="apf-sec">
+          <div class="apf-sec-h" style="margin-bottom:12px"><div><h3>Quotation preview</h3></div></div>
+          <div class="apf-preview" id="pr-preview">No quotation attached yet</div>
+        </section>
+        <section class="apf-sec">
+          <div class="apf-sec-h" style="margin-bottom:10px"><div><h3>Summary</h3></div></div>
+          <table class="apf-sum">
+            <tr><td>Items</td><td id="pr-sub">0.00</td></tr>
+            <tr class="muted"><td>Tax</td><td id="pr-tax">0.00</td></tr>
+          </table>
+          <div class="apf-due"><span>Estimated total</span><b><small class="pr-ccy-t" style="font-size:13px;color:var(--text-muted);font-weight:600"></small> <span id="pr-total">0.00</span></b></div>
+          <div id="pr-total-base" style="font-size:12px;color:var(--text-muted);text-align:right;margin-top:4px"></div>
+          <ul class="apf-check" id="pr-check" style="margin-top:16px"></ul>
+          <button class="btn btn-primary apf-submit" id="pr-submit" type="submit">Submit for approval</button>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Approved like a vendor bill: the entity's reviewer, and the final approver above the entity's limit.</p>
+        </section>
+      </aside>
+    </div>
+  </form>
+</div>
+
+<script>
+(function () {
+  const S = {vendors: [], accounts: [], base: '', taxes: [], files: [], shown: -1};
+  const BASES = {{ base_by_entity | tojson }}, BANDS = {{ quote_bands | tojson }};
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  const num = v => parseFloat(String(v || '').replace(/,/g, '')) || 0;
+  const form = $('pr-form');
+  const vLabel = v => v.name + (v.currency ? ' · ' + v.currency : '');
+  const ccy = () => $('pr-ccy').value;
+  $('pr-needed').min = new Date().toISOString().slice(0, 10);
+
+  // ── Entity ──
+  window.prLoadEntity = async function () {
+    const e = $('pr-entity').value, vs = $('pr-vendor-search');
+    vs.disabled = true; vs.value = ''; $('pr-vendor').value = ''; $('pr-vendor-list').innerHTML = '';
+    document.querySelector('#pr-lines tbody').innerHTML = '';
+    if (!e) { vs.placeholder = 'Choose the entity first'; prVendorChanged(); return; }
+    S.base = BASES[e] || ''; $('pr-ccy').value = S.base;
+    vs.placeholder = 'Loading vendors from Zoho…';
+    const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + e), fetch('/api/ap/accounts?entity=' + e),
+                                            fetch('/api/ap/setup?entity=' + e)]);
+    const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {taxes: [], tags: [], warnings: ['Taxes and tags unavailable']};
+    if (!vr.ok || !ar.ok) { prErrors([vj.error || aj.error || 'Could not read Zoho']); vs.placeholder = 'Zoho unavailable'; return; }
+    S.vendors = vj.vendors; S.accounts = aj.accounts; S.taxes = sj.taxes;
+    $('pr-vendor-list').innerHTML = S.vendors.map(v => `<option value="${esc(vLabel(v))}">`).join('');
+    $('pr-tags').innerHTML = (sj.tags || []).map(t => `<div class="apf-field"><label>${esc(t.tag_name)}</label>
+      <select class="pr-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
+      `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></div>`).join('');
+    const w = $('pr-setup-warn'); w.style.display = (sj.warnings || []).length ? '' : 'none'; w.textContent = (sj.warnings || []).join(' · ');
+    vs.disabled = false; vs.placeholder = `Search ${S.vendors.length} vendors, or leave empty`;
+    prVendorChanged(); prAddLine();
+  };
+  window.prVendorPicked = function () {
+    const v = S.vendors.find(x => vLabel(x) === $('pr-vendor-search').value);
+    $('pr-vendor').value = v ? v.id : ''; prVendorChanged();
+  };
+  window.prVendorChanged = function () {
+    const v = S.vendors.find(x => x.id === $('pr-vendor').value);
+    if (v) $('pr-ccy').value = v.currency || S.base;
+    $('pr-ccy').disabled = !!v;
+    $('pr-vendor-ccy').innerHTML = v ? `<span class="apf-ccy">${esc(v.currency || S.base)}</span>` : '';
+    prCcy();
+  };
+  window.prCcy = function () {
+    const c = ccy(), foreign = S.base && c && c !== S.base;
+    document.querySelectorAll('.pr-ccy-t').forEach(e => e.textContent = c || '—');
+    $('pr-rate-box').style.display = foreign ? '' : 'none';
+    $('pr-rate-label').textContent = `Exchange rate: 1 ${c} = ? ${S.base}`;
+    if (!foreign) $('pr-rate').value = '';
+    prTotals();
+  };
+
+  // ── Items ──
+  window.prAddLine = function () {
+    const opts = '<option value="">Choose account…</option>' + S.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+    const taxOpts = '<option value="">No tax</option>' + S.taxes.map(t => `<option value="${esc(t.id)}" data-rate="${t.rate}">${esc(t.name)} (${t.rate}%)</option>`).join('');
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><select class="pr-acct">${opts}</select></td>
+      <td><input type="text" class="pr-desc" placeholder="Item and specification"></td>
+      <td><input type="text" class="pr-qty num" inputmode="decimal" value="1" oninput="prTotals()"></td>
+      <td><input type="text" class="pr-rate num" inputmode="decimal" placeholder="0.00" oninput="prTotals()"></td>
+      <td><select class="pr-tax" onchange="prTotals()">${taxOpts}</select></td>
+      <td class="num pr-amt" style="padding-top:11px;font-variant-numeric:tabular-nums">0.00</td>
+      <td><button type="button" class="apf-del" title="Remove" onclick="this.closest('tr').remove();prTotals()">×</button></td>`;
+    document.querySelector('#pr-lines tbody').appendChild(tr);
+    return tr;
+  };
+  const lines = () => [...document.querySelectorAll('#pr-lines tbody tr')].map(tr => ({
+    account_id: tr.querySelector('.pr-acct').value, description: tr.querySelector('.pr-desc').value,
+    quantity: tr.querySelector('.pr-qty').value, rate: tr.querySelector('.pr-rate').value,
+    tax_id: tr.querySelector('.pr-tax').value, _tr: tr,
+    _tax: parseFloat(tr.querySelector('.pr-tax').selectedOptions[0]?.dataset.rate || 0)}));
+
+  // ── Quotations ──
+  const drop = $('pr-drop'), fileIn = $('pr-doc');
+  ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', ev => prAddFiles(ev.dataTransfer.files));
+  fileIn.addEventListener('change', () => { prAddFiles(fileIn.files); fileIn.value = ''; });
+  function prAddFiles(list) {
+    for (const f of list) if (!S.files.some(x => x.name === f.name && x.size === f.size)) S.files.push(f);
+    prShowFiles(S.files.length - 1);
+  }
+  window.prRemoveFile = function (i, ev) { ev.stopPropagation(); S.files.splice(i, 1); prShowFiles(Math.min(S.shown, S.files.length - 1)); };
+  let url = null;
+  window.prShowFiles = function (show) {
+    S.shown = show;
+    $('pr-files').innerHTML = S.files.map((f, i) => {
+      const big = f.size > 10 * 1024 * 1024;
+      return `<div class="apf-file ${i === show ? 'on' : ''}" onclick="prShowFiles(${i})"><div class="ico">${esc((f.name.split('.').pop() || '').toUpperCase().slice(0, 4))}</div>
+        <div class="meta"><b>${esc(f.name)}</b><span style="${big ? 'color:var(--danger)' : ''}">${(f.size / 1024 / 1024).toFixed(2)} MB${big ? ' — too large, max 10 MB' : ''}</span></div>
+        <button type="button" class="apf-del" title="Remove" onclick="prRemoveFile(${i}, event)">×</button></div>`;
+    }).join('');
+    if (url) { URL.revokeObjectURL(url); url = null; }
+    const f = S.files[show];
+    if (!f) { $('pr-preview').innerHTML = 'No quotation attached yet'; }
+    else { url = URL.createObjectURL(f); $('pr-preview').innerHTML = f.type.startsWith('image/') ? `<img src="${url}" alt="">` : `<iframe src="${url}"></iframe>`; }
+    prTotals();
+  };
+
+  // ── Totals, policy, checklist ──
+  function totalBase(total) { const r = num($('pr-rate').value); return $('pr-rate-box').style.display !== 'none' ? (r > 0 ? total * r : null) : total; }
+  function quotesNeeded(base) { let n = 0; for (const [above, q] of BANDS) if (base !== null && base > above) n = Math.max(n, q); return n; }
+  window.prTotals = function () {
+    let sub = 0, tax = 0;
+    for (const l of lines()) { const a = r2(num(l.quantity) * num(l.rate)); l._tr.querySelector('.pr-amt').textContent = fmt(a); sub += a; tax += r2(a * l._tax / 100); }
+    const total = r2(sub + tax), base = totalBase(total);
+    $('pr-sub').textContent = fmt(sub); $('pr-tax').textContent = fmt(tax); $('pr-total').textContent = fmt(total);
+    $('pr-total-base').textContent = $('pr-rate-box').style.display !== 'none' && base ? `≈ ${S.base} ${fmt(base)}` : '';
+    const need = quotesNeeded(base), have = S.files.length, short = have < need;
+    const pol = $('pr-policy');
+    pol.className = 'apf-policy' + (short ? ' warn' : '');
+    pol.textContent = !BANDS.length ? 'No minimum number of quotations is set yet (to come with the GLOA). Attach what you have.'
+      : need ? `At this amount the policy asks for ${need} quotation${need > 1 ? 's' : ''}: ${have} attached.` + (short ? ' Attach more, or explain below.' : '')
+      : 'No quotation is required at this amount, but attach one if you have it.';
+    $('pr-reason-box').style.display = short ? '' : 'none';
+    prCheck(need);
+  };
+  function prCheck(need) {
+    const ls = lines().filter(l => l.account_id || l.description.trim() || num(l.rate));
+    const len = n => form[n].value.trim().replace(/\s+/g, ' ').length;
+    const p = len('business_purpose'), r = len('single_source_reason');
+    const c1 = $('pr-purpose-count'); c1.textContent = `${p} / 30`; c1.className = 'apf-count' + (p >= 30 ? ' ok' : '');
+    const c2 = $('pr-reason-count'); c2.textContent = `${r} / 30`; c2.className = 'apf-count' + (r >= 30 ? ' ok' : '');
+    const items = [
+      ['Entity', !!$('pr-entity').value],
+      ['What you are buying', len('title') >= 5],
+      ['Needed-by date and fund type', !!(form.needed_by.value && form.fund_type.value)],
+      ['Business justification (30+ characters)', p >= 30],
+      ['Items with account, description, quantity and price', ls.length > 0 && ls.every(l => l.account_id && l.description.trim() && num(l.quantity) > 0 && num(l.rate) > 0)],
+    ];
+    if ($('pr-rate-box').style.display !== 'none') items.push(['Exchange rate', num($('pr-rate').value) > 0]);
+    if (need) items.push([`Quotations (${need} needed)`, S.files.length >= need || r >= 30]);
+    $('pr-check').innerHTML = items.map(([t, ok]) => `<li class="${ok ? 'done' : ''}">${esc(t)}</li>`).join('');
+  }
+  form.addEventListener('input', () => prTotals()); form.addEventListener('change', () => prTotals());
+
+  window.prErrors = function (errs) {
+    const box = $('pr-errors');
+    box.style.display = errs.length ? 'block' : 'none';
+    box.innerHTML = errs.length ? '<b>Please fix:</b><ul style="margin:6px 0 0 18px">' + errs.map(e => `<li>${esc(e)}</li>`).join('') + '</ul>' : '';
+    if (errs.length) box.scrollIntoView({behavior: 'smooth', block: 'center'});
+  };
+  window.prSubmit = async function (ev) {
+    ev.preventDefault();
+    const btn = $('pr-submit'), fd = new FormData(form);
+    fd.set('currency', ccy());
+    fd.set('lines', JSON.stringify(lines().map(({_tr, _tax, ...l}) => l)));
+    fd.set('tags', JSON.stringify([...document.querySelectorAll('.pr-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
+    for (const f of S.files) fd.append('documents', f);
+    btn.disabled = true; btn.textContent = 'Submitting…';
+    try {
+      const r = await fetch('/api/ap/pr', {method: 'POST', body: fd});
+      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      if (!r.ok) { prErrors(j.errors || [j.error || 'Failed']); return false; }
+      htmx.ajax('GET', '/ap/pr/' + j.id, {target: '#main-content'});
+      history.pushState({}, '', '/ap/pr/' + j.id);
+    } finally { btn.disabled = false; btn.textContent = 'Submit for approval'; }
+    return false;
+  };
+  prTotals();
+})();
+</script>

@@ -274,6 +274,9 @@ def bill_payload(req: dict) -> dict:
                             f"{float(req.get('subtotal') or 0):,.2f}"}, tags))
     if req.get("exchange_rate"):
         payload["exchange_rate"] = float(req["exchange_rate"])
+    if req.get("zoho_po_id"):
+        payload["purchaseorder_ids"] = [req["zoho_po_id"]]
+        payload["notes"] = f"PO {req.get('pr_reference')} · {payload['notes']}"[:1000]
     return payload
 
 

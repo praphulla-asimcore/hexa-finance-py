@@ -436,6 +436,45 @@ def email_ap_outcome(to: str, req: dict, title: str, body: str) -> None:
     """))
 
 
+def _pr_rows(pr: dict) -> str:
+    import html as _h
+    ccy = pr.get("currency", "")
+    return "".join([
+        _row("Reference", _h.escape(pr.get("reference", ""))),
+        _row("Entity", _h.escape(pr.get("entity_name") or pr.get("entity", ""))),
+        _row("What", _h.escape(pr.get("title", ""))),
+        _row("Vendor", _h.escape(pr.get("vendor_name") or "Not chosen yet")),
+        _row("Estimated total", f"{ccy} {float(pr.get('total_amount') or 0):,.2f}"),
+        _row("Needed by", str(pr.get("needed_by", ""))[:10]),
+        _row("Justification", _h.escape(pr.get("business_purpose", ""))),
+        _row("Requested by", _h.escape(pr.get("prepared_by_name", ""))),
+        *([_row("Reviewed by", _h.escape(pr["reviewer_name"]))] if pr.get("reviewer_name") else []),
+    ])
+
+
+def email_pr_approval(to: str, name: str, role: str, pr: dict, review_url: str) -> None:
+    """Ask an approver to approve a purchase request (before anything is bought)."""
+    ccy = pr.get("currency", "")
+    _send(to, f"[APEX PR] {pr.get('reference')} — {role} approval: {pr.get('title')} "
+              f"{ccy} {float(pr.get('total_amount') or 0):,.2f}", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">Purchase request for your approval</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">Hi {name}, this purchase needs your approval as {role}
+        before a purchase order is issued.</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:20px">{_pr_rows(pr)}</table>
+        <a href="{review_url}" style="display:inline-block;background:#6366f1;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Review and approve</a>
+    """))
+
+
+def email_pr_outcome(to: str, pr: dict, title: str, body: str) -> None:
+    import html as _h
+    _send(to, f"[APEX PR] {pr.get('reference')} — {title}", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">{_h.escape(title)}</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">{_h.escape(body)}</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse">{_pr_rows(pr)}</table>
+        <p style="margin-top:20px"><a href="{APP_URL}/ap/pr/{pr.get('id')}">Open in APEX</a></p>
+    """))
+
+
 def email_ap_payment_approval(to: str, name: str, batch: dict, review_url: str) -> None:
     """Ask the payment approver to release an AP payment batch."""
     import html as _h

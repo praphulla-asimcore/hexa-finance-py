@@ -1,6 +1,6 @@
 """Daily AP job (Vercel Cron, see vercel.json `crons`):
 
-1. Approval reminders — a bill or payment approval link still pending after
+1. Approval reminders — a bill, payment or purchase-request approval link still pending after
    REMIND_AFTER_DAYS is emailed again (the same link), then every
    REMIND_AFTER_DAYS until it is acted on.
 2. Overdue payments — an approved batch whose payout date has passed is
@@ -89,7 +89,37 @@ def run_reminders(db, today: date) -> dict:
         ap_router._audit(db, None, "AP_OVERDUE_REMINDER_SENT", "AP daily job", batch_id=b["id"],
                          meta={"to": b.get("created_by_email"), "payoutDate": payout.isoformat()})
         overdue += 1
-    return {"billReminders": bills, "paymentReminders": payments, "overdueBatches": overdue}
+    return {"billReminders": bills, "paymentReminders": payments, "overdueBatches": overdue,
+            "prReminders": run_pr_reminders(db, today)}
+
+
+def run_pr_reminders(db, today: date) -> int:
+    """Purchase-request approval links still pending: the same cadence as bills."""
+    from app.routers import ap_pr as pr_router
+    from app.services import ap_pr as pr_rules
+    sent = 0
+    try:
+        tokens = db.from_("ap_pr_approval_tokens").select("*").eq("status", "pending").execute().data or []
+    except Exception:
+        logger.exception("PR reminders skipped: tokens unreadable (db/ap_bills.sql not run?)")
+        return 0
+    for t in tokens:
+        if not _due(t, today):
+            continue
+        try:
+            pr = _first(db, "ap_purchase_requests", t["pr_id"])
+            if not pr or pr["status"] not in pr_rules.PENDING:
+                continue
+            pr_router.email_pr_approval(t["approver_email"], t["approver_name"],
+                                        "Reviewer" if t["approver_role"] == "reviewer" else "Final Approver",
+                                        pr, f"{APP_URL}/ap/pr-approve/{t['token']}")
+            pr_router._audit(db, pr["id"], "PR_REMINDER_SENT", "AP daily job",
+                             meta={"to": t["approver_email"], "role": t["approver_role"]})
+            db.from_("ap_pr_approval_tokens").update({"reminded_at": today.isoformat()}).eq("id", t["id"]).execute()
+            sent += 1
+        except Exception:
+            logger.exception("PR reminder failed for token %s", t.get("id"))
+    return sent
 
 
 async def run_ap_daily(today: date | None = None) -> dict:

@@ -123,3 +123,28 @@ overdue, payments to approve and approved batches past their payout date.
 * PH and SG: no vendor bulk-payment format on file — payments are listed for manual
   payment until the bank templates are provided.
 * Malaysia RCGEN with a company registration number: test upload to Maybank.
+
+## Purchase requests (PR → PO → bill)
+
+For new purchases, approval comes **before** buying (Vendor Bills → Purchase requests, `/ap/pr`).
+
+1. **Raise a PR**: entity, what is being bought, needed-by date, fund type, justification,
+   items (account, description, quantity, unit price, tax), quotations (several files).
+   The vendor is optional; without one the requester chooses the currency.
+2. **Approval**: same route and limits as bills (entity reviewer; final approver above
+   `AP_FINAL_APPROVAL_LIMIT`), on the PR's estimated total in base currency.
+   Quotations required by amount: `AP_PR_QUOTE_BANDS`; fewer needs a single-source reason.
+3. **Purchase Order in Zoho**: on final approval APEX creates the PO (Ref# = PR reference),
+   marks it issued (Open) and attaches the quotations. No vendor on the PR → finance chooses
+   one (same currency) and presses *Issue purchase order*. A refused PO can be retried.
+4. **Bill against the PO**: on the bill form pick the PO (lines prefill). APEX checks the
+   invoice total against what is left on the PO (`AP_PO_TOLERANCE_PCT`, default 5%).
+   Matched → reviewer approval only (`AP_PO_MATCHED_REVIEWER_ONLY`); over → full approval
+   with the overrun shown. The Zoho bill is linked to the PO (`purchaseorder_ids`).
+5. **Closing**: the PR closes itself when bills in Zoho cover the PO; finance can close it
+   early (delivered short) with a reason.
+
+Bills above `AP_PR_REQUIRED_ABOVE[entity]` must be raised against a PO (off until set).
+All three settings are placeholders until the GLOA is applied (`app/config.py`).
+Tables: `ap_purchase_requests`, `ap_pr_approval_tokens`, plus PO columns on `ap_requests`
+and `pr_id` on `ap_audit_log` — at the end of `db/ap_bills.sql` (safe to re-run).

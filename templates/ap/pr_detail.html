@@ -1,0 +1,159 @@
+{% macro money(ccy, n) %}{{ ccy }} {{ "{:,.2f}".format(n|float) }}{% endmacro %}
+{% set lab = pr_labels.get(pr.status, (pr.status, 'neutral')) %}
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div>
+      <h1 class="screen-title">{{ pr.reference }} <span class="badge badge-{{ lab[1] }}" style="vertical-align:middle">{{ lab[0] }}</span></h1>
+      <p class="screen-subtitle">{{ pr.title }} · {{ pr.entity_name or pr.entity }}</p>
+    </div>
+    <div style="display:flex;gap:8px">
+      {% if pr.status == 'po_issued' %}
+      <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
+      {% endif %}
+      <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
+    </div>
+  </div>
+
+  {% if pr.status == 'rejected' %}
+  <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ pr.rejection_reason }}</div>
+  {% endif %}
+
+  {% if pr.status in ['approved', 'po_failed'] %}
+  <div class="card" style="border:1px solid {% if pr.status == 'po_failed' %}#fca5a5;background:#fef2f2{% else %}#c4b5fd;background:#f5f3ff{% endif %};margin-bottom:16px">
+    {% if pr.status == 'po_failed' %}<b>Approved, but Zoho refused the purchase order:</b> {{ pr.zoho_po_error }}
+    {% else %}<b>Approved.</b> {% if pr.vendor_id %}The purchase order is ready to issue.{% else %}Choose the vendor to issue the purchase order.{% endif %}{% endif %}
+    {% if is_finance %}
+    <form onsubmit="return prIssue(event)" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin-top:12px">
+      {% if not pr.vendor_id %}
+      <div style="min-width:320px"><label class="label">Vendor ({{ pr.currency }})</label>
+        <input class="input" type="search" id="pr-iv-search" list="pr-iv-list" placeholder="Loading vendors…" autocomplete="off" style="width:100%">
+        <datalist id="pr-iv-list"></datalist></div>
+      {% endif %}
+      <button class="btn btn-primary btn-sm">{% if pr.status == 'po_failed' %}Retry Zoho PO{% else %}Issue purchase order in Zoho{% endif %}</button>
+    </form>
+    {% else %}<div style="margin-top:6px;color:var(--text-muted);font-size:13px">Finance will issue it.</div>{% endif %}
+  </div>
+  {% endif %}
+
+  {% if pr.status in ['po_issued', 'closed'] %}
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px">
+    <div class="card"><div class="label">Purchase order</div><div style="font-size:20px;font-weight:800">{{ pr.zoho_po_number or '—' }}</div><div style="font-size:12px;color:var(--text-muted)">{{ pr.vendor_name }}</div></div>
+    <div class="card"><div class="label">PO total</div><div style="font-size:20px;font-weight:800">{{ money(pr.currency, pr.total_amount) }}</div></div>
+    <div class="card"><div class="label">Billed so far</div><div style="font-size:20px;font-weight:800">{{ money(pr.currency, billed) }}</div></div>
+    <div class="card"><div class="label">Left on the PO</div><div style="font-size:20px;font-weight:800;color:{% if left < 0 %}var(--danger){% else %}inherit{% endif %}">{{ money(pr.currency, left) }}</div>
+      {% if pr.status == 'closed' %}<div style="font-size:12px;color:var(--text-muted)">Closed: {{ pr.close_reason }}</div>{% endif %}</div>
+  </div>
+  {% endif %}
+
+  <div class="card" style="margin-bottom:16px">
+    <table class="bene-table">
+      <tr><td style="width:200px;color:var(--text-muted)">What</td><td><b>{{ pr.title }}</b></td></tr>
+      <tr><td style="color:var(--text-muted)">Vendor</td><td>{{ pr.vendor_name or 'Not chosen yet' }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Needed by</td><td>{{ (pr.needed_by or '')[:10] }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Estimated total</td><td><b>{{ money(pr.currency, pr.total_amount) }}</b>
+        {% if pr.tax_total %} (tax {{ money(pr.currency, pr.tax_total) }}){% endif %}
+        {% if pr.exchange_rate %} · rate {{ pr.exchange_rate }} → {{ money(base_currency, pr.total_base) }}{% endif %}</td></tr>
+      <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(pr.fund_type, pr.fund_type) }}</td></tr>
+      <tr><td style="color:var(--text-muted)">Justification</td><td>{{ pr.business_purpose }}</td></tr>
+      {% if pr.tags %}<tr><td style="color:var(--text-muted)">Reporting tags</td><td>{% for t in pr.tags %}{{ t.tag_name }}: {{ t.option_name }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
+      <tr><td style="color:var(--text-muted)">Quotations</td><td>
+        {% for d in pr.documents %}<a href="/api/ap/pr/{{ pr.id }}/documents/{{ loop.index0 }}" target="_blank">{{ d.name }}</a>{% if not loop.last %} · {% endif %}{% else %}None attached{% endfor %}
+        {% if pr.quotes_required %} <span style="color:var(--text-muted)">(policy: {{ pr.quotes_required }})</span>{% endif %}</td></tr>
+      {% if pr.single_source_reason %}<tr><td style="color:var(--text-muted)">Single-source reason</td><td style="color:#B45309">{{ pr.single_source_reason }}</td></tr>{% endif %}
+      <tr><td style="color:var(--text-muted)">Approval route</td><td>{% if pr.needs_final %}Reviewer, then final approver{% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
+      <tr><td style="color:var(--text-muted)">Requested by</td><td>{{ pr.prepared_by_name }} · {{ (pr.created_at or '')[:16].replace('T',' ') }}</td></tr>
+      {% if pr.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ pr.reviewer_name }} · {{ (pr.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if pr.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ pr.final_approver_name }} · {{ (pr.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if pr.po_issued_by %}<tr><td style="color:var(--text-muted)">PO issued</td><td>{{ pr.po_issued_by }} · {{ (pr.po_issued_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+    </table>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Items</h3>
+    <table class="bene-table">
+      <thead><tr><th>Account</th><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit price</th><th>Tax</th><th style="text-align:right">Amount</th></tr></thead>
+      <tbody>{% for l in pr.lines %}
+        <tr><td>{{ l.account_name }}</td><td>{{ l.description }}</td><td style="text-align:right">{{ '%g' % l.quantity }}</td>
+          <td style="text-align:right">{{ "{:,.2f}".format(l.rate|float) }}</td>
+          <td>{% if l.tax_name %}{{ l.tax_name }} {{ money(pr.currency, l.tax_amount) }}{% else %}—{% endif %}</td>
+          <td style="text-align:right">{{ money(pr.currency, l.amount) }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+
+  {% if bills %}
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Bills against this PO</h3>
+    <table class="bene-table">
+      <thead><tr><th>Reference</th><th>Invoice</th><th>Check</th><th style="text-align:right">Invoice total</th><th>Status</th><th>Zoho Bill</th></tr></thead>
+      <tbody>{% for b in bills %}{% set bl = bill_labels.get(b.status, (b.status, 'neutral')) %}
+        <tr class="bene-row" style="cursor:pointer" hx-get="/ap/{{ b.id }}" hx-target="#main-content" hx-push-url="true">
+          <td><span class="pf-ref-tag">{{ b.reference }}</span></td><td>{{ b.invoice_number }}{% if b.kind == 'advance' %} (advance){% endif %}</td>
+          <td>{% if b.po_match %}<span class="badge badge-{% if b.po_match.status == 'matched' %}success{% else %}danger{% endif %}">{{ b.po_match.status }}</span>{% endif %}</td>
+          <td style="text-align:right">{{ money(b.currency, b.gross_amount or b.total_amount) }}</td>
+          <td><span class="badge badge-{{ bl[1] }}">{{ bl[0] }}</span></td><td>{{ b.zoho_bill_number or '—' }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
+    {% if pr.status in ['pending_review','pending_final','approved','po_failed'] and (user.role == 'admin' or pr.prepared_by_id|string == user.id|string) %}
+    <button class="btn btn-danger btn-sm" onclick="prAction('/api/ap/pr/{{ pr.id }}/cancel', 'Cancel {{ pr.reference }}?')">Cancel request</button>
+    {% endif %}
+    {% if pr.status == 'po_issued' and is_finance %}
+    <button class="btn btn-secondary btn-sm" onclick="prClose()">Close PO (no more bills)</button>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px">Audit trail</h3>
+    <table class="bene-table">
+      {% for e in log %}
+      <tr><td style="white-space:nowrap;width:170px">{{ (e.created_at or '')[:19].replace('T',' ') }}</td><td>{{ e.event_type }}</td><td>{{ e.performed_by }}</td>
+        <td style="color:var(--text-muted);font-size:12px">{% if e.metadata %}{{ e.metadata | tojson }}{% endif %}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+</div>
+<script>
+(function () {
+  const reload = () => htmx.ajax('GET', '/ap/pr/{{ pr.id }}', {target: '#main-content'});
+  let vendors = [];
+  const label = v => v.name + (v.currency ? ' · ' + v.currency : '');
+  const box = document.getElementById('pr-iv-search');
+  if (box) fetch('/api/ap/vendors?entity={{ pr.entity }}').then(r => r.json()).then(j => {
+    vendors = (j.vendors || []).filter(v => (v.currency || '{{ base_currency }}') === '{{ pr.currency }}');
+    document.getElementById('pr-iv-list').innerHTML = vendors.map(v => `<option value="${label(v).replace(/"/g, '&quot;')}">`).join('');
+    box.placeholder = `Search ${vendors.length} {{ pr.currency }} vendors…`;
+  });
+  window.prIssue = async function (ev) {
+    ev.preventDefault();
+    const fd = new FormData();
+    if (box) {
+      const v = vendors.find(x => label(x) === box.value);
+      if (!v) { alert('Choose a vendor from the list'); return false; }
+      fd.set('vendor_id', v.id);
+    }
+    if (!confirm('Create and issue the purchase order in Zoho?')) return false;
+    const r = await fetch('/api/ap/pr/{{ pr.id }}/issue-po', {method: 'POST', body: fd});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) alert(j.error || j.detail || 'Failed');
+    reload(); return false;
+  };
+  window.prAction = async function (url, q) {
+    if (!confirm(q)) return;
+    const r = await fetch(url, {method: 'POST'}); const j = await r.json().catch(() => ({}));
+    if (!r.ok) alert(j.error || j.detail || 'Failed');
+    reload();
+  };
+  window.prClose = async function () {
+    const reason = prompt('Why is the PO being closed? (e.g. delivered short, cancelled by vendor)');
+    if (!reason) return;
+    const fd = new FormData(); fd.set('reason', reason);
+    const r = await fetch('/api/ap/pr/{{ pr.id }}/close', {method: 'POST', body: fd}); const j = await r.json().catch(() => ({}));
+    if (!r.ok) alert(j.error || j.detail || 'Failed');
+    reload();
+  };
+})();
+</script>

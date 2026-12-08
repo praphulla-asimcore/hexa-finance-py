@@ -1,84 +1,4 @@
-<style>
-  .apf{--apf-gap:18px}
-  .apf-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px}
-  .apf-layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:22px;align-items:start}
-  @media (max-width:1180px){.apf-layout{grid-template-columns:1fr}.apf-side{position:static!important}}
-  .apf-sec{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);padding:22px 24px;margin-bottom:var(--apf-gap)}
-  .apf-sec-h{display:flex;align-items:center;gap:12px;margin-bottom:16px}
-  .apf-num{width:28px;height:28px;border-radius:50%;background:var(--grad);color:#fff;font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
-  .apf-sec-h h3{font-size:16px;font-weight:700;margin:0}
-  .apf-sec-h p{font-size:12px;color:var(--text-muted);margin:2px 0 0}
-  .apf-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
-  .apf-field label{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
-  .apf-field .hint{font-size:11.5px;color:var(--text-muted);margin-top:5px}
-  .apf input[type=text],.apf input:not([type]),.apf input[type=date],.apf input[type=search],.apf select,.apf textarea{
-    width:100%;padding:10px 12px;border:1.5px solid var(--border-strong);border-radius:10px;background:#fff;font:inherit;font-size:14px;color:var(--text-primary);transition:border-color .15s,box-shadow .15s}
-  .apf input:focus,.apf select:focus,.apf textarea:focus{outline:none;border-color:var(--purple);box-shadow:0 0 0 3px rgba(156,39,176,.12)}
-  .apf input:disabled,.apf select:disabled{background:var(--surface-2);color:var(--text-muted);cursor:not-allowed}
-  .apf .num{text-align:right;font-variant-numeric:tabular-nums}
-  /* kind tiles */
-  .apf-kinds{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-  .apf-kind{position:relative;border:1.5px solid var(--border-strong);border-radius:14px;padding:14px 16px 14px 46px;cursor:pointer;transition:all .15s;background:#fff}
-  .apf-kind input{position:absolute;opacity:0}
-  .apf-kind::before{content:"";position:absolute;left:16px;top:17px;width:16px;height:16px;border-radius:50%;border:2px solid var(--border-strong);background:#fff}
-  .apf-kind b{display:block;font-size:14px}
-  .apf-kind span{font-size:12px;color:var(--text-muted)}
-  .apf-kind:has(input:checked){border-color:var(--purple);background:var(--surface-2);box-shadow:0 0 0 3px rgba(156,39,176,.10)}
-  .apf-kind:has(input:checked)::before{border-color:var(--purple);background:radial-gradient(circle,var(--purple) 0 4px,#fff 5px)}
-  /* drop zone */
-  .apf-drop{border:2px dashed var(--border-strong);border-radius:14px;padding:26px;text-align:center;cursor:pointer;transition:all .15s;background:linear-gradient(180deg,#fff,var(--surface-2))}
-  .apf-drop:hover,.apf-drop.drag{border-color:var(--purple);background:var(--info-bg)}
-  .apf-drop svg{color:var(--purple);margin-bottom:6px}
-  .apf-drop b{display:block;font-size:14px}
-  .apf-drop span{font-size:12px;color:var(--text-muted)}
-  .apf-file{display:none;align-items:center;gap:12px;border:1.5px solid var(--border-strong);border-radius:12px;padding:10px 14px;background:#fff}
-  .apf-file .ico{width:36px;height:36px;border-radius:9px;background:var(--info-bg);color:var(--purple);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800}
-  .apf-file .meta{flex:1;min-width:0}
-  .apf-file .meta b{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .apf-file .meta span{font-size:12px;color:var(--text-muted)}
-  .apf-ai{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
-  .apf-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px;border-radius:99px;background:var(--surface-2);color:var(--text-secondary)}
-  .apf-pill.ok{background:var(--success-bg);color:#047857}.apf-pill.warn{background:var(--warning-bg);color:#B45309}.apf-pill.err{background:var(--danger-bg);color:#B91C1C}
-  /* segmented radio pills */
-  .apf-seg{display:inline-flex;border:1.5px solid var(--border-strong);border-radius:10px;overflow:hidden;background:#fff}
-  .apf-seg label{margin:0;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;border-right:1px solid var(--border);color:var(--text-secondary)}
-  .apf-seg label:last-child{border-right:0}
-  .apf-seg input{display:none}
-  .apf-seg label:has(input:checked){background:var(--purple);color:#fff}
-  .apf-chips{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
-  .apf-chip{font-size:11px;padding:3px 9px;border-radius:99px;border:1px solid var(--border-strong);background:#fff;cursor:pointer;color:var(--text-secondary)}
-  .apf-chip:hover{border-color:var(--purple);color:var(--purple)}
-  .apf-ccy{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;background:var(--info-bg);color:var(--purple);margin-left:6px}
-  /* lines */
-  .apf-lines{width:100%;border-collapse:separate;border-spacing:0 8px}
-  .apf-lines th{font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;text-align:left;padding:0 6px}
-  .apf-lines td{padding:0 6px;vertical-align:top}
-  .apf-lines td:first-child{padding-left:0}
-  .apf-del{border:0;background:none;color:var(--text-muted);cursor:pointer;padding:9px;border-radius:8px;font-size:18px;line-height:1}
-  .apf-del:hover{background:var(--danger-bg);color:var(--danger)}
-  .apf-add{border:1.5px dashed var(--border-strong);background:#fff;border-radius:10px;padding:9px 14px;font:inherit;font-size:13px;font-weight:600;color:var(--purple);cursor:pointer;width:100%}
-  .apf-add:hover{background:var(--surface-2)}
-  .apf-count{float:right;font-size:11.5px;color:var(--text-muted)}
-  .apf-count.ok{color:#047857}
-  /* side */
-  .apf-side{position:sticky;top:16px}
-  .apf-preview{height:360px;border-radius:12px;overflow:hidden;background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:13px}
-  .apf-preview iframe,.apf-preview img{width:100%;height:100%;border:0;object-fit:contain;background:#fff}
-  .apf-sum{width:100%;font-size:13.5px}
-  .apf-sum td{padding:5px 0}.apf-sum td:last-child{text-align:right;font-variant-numeric:tabular-nums}
-  .apf-sum .muted td{color:var(--text-muted)}
-  .apf-due{border-top:1px solid var(--border);margin-top:8px;padding-top:12px;display:flex;justify-content:space-between;align-items:baseline}
-  .apf-due span{font-size:12px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
-  .apf-due b{font-size:24px;font-weight:800;font-variant-numeric:tabular-nums}
-  .apf-check{list-style:none;padding:0;margin:0;font-size:13px}
-  .apf-check li{display:flex;gap:8px;align-items:center;padding:4px 0;color:var(--text-muted)}
-  .apf-check li::before{content:"";width:16px;height:16px;border-radius:50%;border:2px solid var(--border-strong);flex-shrink:0}
-  .apf-check li.done{color:var(--text-primary)}
-  .apf-check li.done::before{border-color:var(--success);background:var(--success) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E") center/12px no-repeat}
-  .apf-submit{width:100%;padding:14px;font-size:15px;margin-top:14px}
-  .apf-err{display:none;border:1px solid var(--danger-border);background:var(--danger-bg);padding:12px 16px;border-radius:12px;margin-bottom:var(--apf-gap);font-size:13px;color:#991B1B}
-  .apf-loading{color:var(--text-muted);font-size:13px;padding:8px 0}
-</style>
+{% include "ap/_form_css.html" %}
 
 <div class="pf-screen fade-in apf">
   <div class="apf-head">
@@ -138,6 +58,9 @@
               <datalist id="ap-vendor-list"></datalist>
               <input type="hidden" name="vendor_id" id="ap-vendor">
               <div class="hint" id="ap-vendor-hint">Type to search the vendor list</div></div>
+            <div class="apf-field"><label>Purchase order <span style="font-weight:400;color:var(--text-muted)">(if there is one)</span></label>
+              <select name="pr_id" id="ap-pr" onchange="apPickPO()" disabled><option value="">No purchase order</option></select>
+              <div class="hint" id="ap-pr-hint">Open POs of the entity from approved purchase requests</div></div>
             <div class="apf-field"><label id="ap-inv-label">Vendor invoice number</label>
               <input type="text" name="invoice_number" placeholder="e.g. INV-2026-0142" required></div>
             <div class="apf-field ap-bill-only"><label>Invoice date</label>
@@ -205,6 +128,7 @@
           </table>
           <div class="apf-due"><span id="ap-due-lab">Due to vendor</span><b><small id="ap-ccy3" style="font-size:13px;color:var(--text-muted);font-weight:600"></small> <span id="ap-total">0.00</span></b></div>
           <div id="ap-total-base" style="font-size:12px;color:var(--text-muted);text-align:right;margin-top:4px"></div>
+          <div id="ap-po-match" class="apf-pill" style="display:none;margin-top:10px;width:100%;justify-content:center"></div>
           <ul class="apf-check" id="ap-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="ap-submit" type="submit">Submit for approval</button>
           <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the entity's reviewer, and to the final approver above the entity's limit.</p>
@@ -216,7 +140,8 @@
 
 <script>
 (function () {
-  window.apState = {vendors: [], accounts: [], base: '', taxes: [], tags: [], wht: []};
+  window.apState = {vendors: [], accounts: [], base: '', taxes: [], tags: [], wht: [], pos: [], gross: 0};
+  const PR_LIMITS = {{ (pr_limits or {}) | tojson }}, PO_TOL = {{ po_tol | default(5) }};
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
@@ -271,6 +196,7 @@
     const entity = $('ap-entity').value, vs = $('ap-vendor-search');
     vs.disabled = true; vs.value = ''; $('ap-vendor').value = ''; $('ap-vendor-list').innerHTML = '';
     document.querySelector('#ap-lines tbody').innerHTML = '';
+    apState.pos = [];
     if (!entity) { vs.placeholder = 'Choose the entity first'; apVendorChanged(); return; }
     vs.placeholder = 'Loading vendors from Zoho…'; $('ap-vendor-hint').textContent = 'Loading…';
     const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
@@ -285,6 +211,8 @@
       <select class="ap-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
       `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></div>`).join('');
     const w = $('ap-setup-warn'); w.style.display = (sj.warnings || []).length ? '' : 'none'; w.textContent = (sj.warnings || []).join(' · ');
+    try { const pr = await fetch('/api/ap/pr/open?entity=' + entity); apState.pos = pr.ok ? (await pr.json()).pos : []; }
+    catch (e) { apState.pos = []; }
     vs.disabled = false; vs.placeholder = `Search ${apState.vendors.length} vendors…`;
     $('ap-vendor-hint').textContent = 'Type part of the name, then pick from the list';
     apVendorChanged(); apAddLine();
@@ -312,6 +240,37 @@
     $('ap-rate-box').style.display = foreign ? '' : 'none';
     $('ap-rate-label').textContent = `Exchange rate: 1 ${ccy} = ? ${apState.base}`;
     if (!foreign) $('ap-rate').value = '';
+    apFillPOs();
+    apTotals();
+  };
+
+  // ── Purchase order (bill against an approved PR) ──
+  window.apFillPOs = function () {
+    const sel = $('ap-pr'), keep = sel.value, vid = $('ap-vendor').value;
+    const list = apState.pos.filter(p => !vid || p.vendor_id === vid);
+    sel.innerHTML = '<option value="">No purchase order</option>' + list.map(p =>
+      `<option value="${esc(p.id)}">${esc(p.reference)}${p.zoho_po_number ? ' · ' + esc(p.zoho_po_number) : ''} · ${esc(p.vendor_name)} · ${esc(p.title)} · ${esc(p.currency)} ${fmt(p.remaining)} left</option>`).join('');
+    sel.disabled = !apState.pos.length;
+    sel.value = list.some(p => p.id === keep) ? keep : '';
+    $('ap-pr-hint').textContent = !$('ap-entity').value ? 'Open POs of the entity from approved purchase requests'
+      : list.length ? `${list.length} open PO${list.length > 1 ? 's' : ''}${vid ? ' for this vendor' : ''}` : (vid ? 'No open PO for this vendor' : 'No open POs for this entity');
+  };
+  window.apPickPO = function () {
+    const po = apState.pos.find(p => p.id === $('ap-pr').value);
+    if (!po) { apTotals(); return; }
+    if ($('ap-vendor').value !== po.vendor_id) apSetVendor(po.vendor_id);
+    if (po.exchange_rate && !$('ap-rate').value) $('ap-rate').value = po.exchange_rate;
+    const typed = lines().some(l => l.account_id || num(l.amount));
+    if (!isAdv() && !typed) {
+      document.querySelector('#ap-lines tbody').innerHTML = '';
+      for (const l of po.lines) {
+        const tr = apAddLine();
+        tr.querySelector('.ap-acct').value = l.account_id;
+        tr.querySelector('.ap-desc').value = (Number(l.quantity) !== 1 ? `${l.quantity} × ` : '') + (l.description || '');
+        tr.querySelector('.ap-amt').value = l.amount; tr.querySelector('.ap-tax').value = l.tax_id || '';
+      }
+    }
+    if (!form.business_purpose.value.trim()) form.business_purpose.value = `${po.title} (${po.reference})`;
     apTotals();
   };
 
@@ -375,12 +334,12 @@
   // ── Totals and checklist ──
   window.apTotals = function () {
     let sub = 0, tax = 0, total;
-    if (isAdv()) { total = num($('ap-adv-amt').value); }
+    if (isAdv()) { total = num($('ap-adv-amt').value); apState.gross = total; }
     else {
       for (const l of lines()) { const a = num(l.amount); sub += a; tax += r2(a * l._rate / 100); }
       const w = apState.wht.find(x => x.code === $('ap-wht').value);
       const wht = w ? r2(sub * w.rate / 100) : 0, gross = r2(sub + tax);
-      total = r2(gross - wht);
+      total = r2(gross - wht); apState.gross = gross;
       $('ap-sub').textContent = fmt(sub); $('ap-tax').textContent = fmt(tax); $('ap-gross').textContent = fmt(gross);
       $('ap-whtamt').textContent = wht ? '− ' + fmt(wht) : '0.00';
       $('ap-wht-lab').textContent = w ? w.label : 'Withholding tax';
@@ -388,6 +347,13 @@
     $('ap-total').textContent = fmt(total);
     const rate = num($('ap-rate').value), shown = $('ap-rate-box').style.display !== 'none';
     $('ap-total-base').textContent = shown && rate > 0 ? `≈ ${apState.base} ${fmt(total * rate)}` : '';
+    const po = apState.pos.find(p => p.id === $('ap-pr').value), pm = $('ap-po-match');
+    if (po && apState.gross > 0) {
+      const over = r2(apState.gross - po.remaining), ok = over <= r2(po.total_amount * PO_TOL / 100);
+      pm.style.display = 'flex'; pm.className = 'apf-pill ' + (ok ? 'ok' : 'err');
+      pm.textContent = ok ? `Within PO ${po.zoho_po_number || po.reference}: ${po.currency} ${fmt(po.remaining)} left — reviewer approval only`
+                          : `Over PO by ${po.currency} ${fmt(over)} — goes through full approval`;
+    } else pm.style.display = 'none';
     apCheck();
   };
   window.apCheck = function () {
@@ -405,6 +371,9 @@
       ['Fund type and compliance answers', !!(form.fund_type.value && form.contract_on_file.value && form.vendor_registration.value)],
     ];
     if ($('ap-rate-box').style.display !== 'none') items.splice(2, 0, ['Exchange rate', num($('ap-rate').value) > 0]);
+    const lim = PR_LIMITS[$('ap-entity').value], rate = num($('ap-rate').value) || 1;
+    if (!adv && lim !== undefined && apState.gross * rate > lim)
+      items.push([`Purchase order (bills above ${apState.base} ${fmt(lim)} need one)`, !!$('ap-pr').value]);
     $('ap-check').innerHTML = items.map(([t, ok]) => `<li class="${ok ? 'done' : ''}">${esc(t)}</li>`).join('');
   };
   form.addEventListener('input', apCheck); form.addEventListener('change', apCheck);
@@ -444,6 +413,7 @@
     for (const k of ['invoice_number','invoice_date','due_date','fund_type','business_purpose','contract_on_file','vendor_registration'])
       if (form[k]) form[k].value = (p[k] || '').toString().slice(0, k.endsWith('date') ? 10 : undefined);
     if (p.exchange_rate) form.exchange_rate.value = p.exchange_rate;
+    if (p.pr_id) { apFillPOs(); $('ap-pr').value = p.pr_id; }
     if (p.wht_code) $('ap-wht').value = p.wht_code;
     for (const t of p.tags || []) { const sel = document.querySelector(`.ap-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
     if (p.kind !== 'advance') {
@@ -455,6 +425,15 @@
       }
     }
     apTotals();
+  })();
+  {% endif %}
+  {% if pr_pick %}
+  (async function () {
+    $('ap-entity').value = {{ pr_pick.entity | tojson }};
+    await apLoadEntity();
+    apSetVendor({{ pr_pick.vendor_id | tojson }});
+    $('ap-pr').value = {{ pr_pick.id | tojson }};
+    apPickPO();
   })();
   {% endif %}
 })();

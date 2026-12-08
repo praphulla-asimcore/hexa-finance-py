@@ -471,6 +471,33 @@ async def apply_credits_to_bill(org_id: str, bill_id: str, *, vendor_credits=(),
     return await _post(org_id, f"/bills/{bill_id}/credits", payload)
 
 
+async def create_purchase_order(org_id: str, payload: dict) -> dict:
+    """Create a Purchase Order (AP purchase requests). Zoho creates it as a
+    draft; mark_purchase_order_open issues it."""
+    data = await _post(org_id, "/purchaseorders", payload)
+    return data.get("purchaseorder", {})
+
+
+async def mark_purchase_order_open(org_id: str, po_id: str) -> dict:
+    return await _post(org_id, f"/purchaseorders/{po_id}/status/open", {})
+
+
+async def attach_purchase_order_document(org_id: str, po_id: str, file_bytes: bytes, filename: str,
+                                         mime_type: str) -> dict:
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.post(
+            f"{_zoho_base()}/purchaseorders/{po_id}/attachment",
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            params={"organization_id": str(org_id).strip()},
+            files={"attachment": (filename, file_bytes, mime_type)},
+        )
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho PO attach error [{data.get('code')}]: {data.get('message')}")
+    return data
+
+
 def clear_token_cache() -> None:
     global _cached_token, _token_expiry
     _cached_token = ""
