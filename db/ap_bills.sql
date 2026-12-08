@@ -47,6 +47,12 @@ create table if not exists ap_requests (
     zoho_bill_error         text,
     zoho_bill_at            timestamptz,
 
+    -- Phase 2: payment
+    payment_batch_id        uuid,                       -- ap_payment_batches.id while scheduled / paid
+    payment_batch_ref       text,
+    paid_at                 date,
+    zoho_payment_id         text,
+
     created_at              timestamptz not null default now()
 );
 create index if not exists idx_ap_requests_entity on ap_requests (entity, created_at);
@@ -55,11 +61,12 @@ create index if not exists idx_ap_requests_dup on ap_requests (entity, vendor_id
 
 create table if not exists ap_approval_tokens (
     id              uuid primary key default gen_random_uuid(),
-    request_id      uuid not null references ap_requests (id) on delete cascade,
+    request_id      uuid references ap_requests (id) on delete cascade,     -- a bill approval
+    batch_id        uuid,                                                    -- or a payment approval
     token           text not null unique,
     approver_email  text,
     approver_name   text,
-    approver_role   text,                               -- reviewer | final
+    approver_role   text,                               -- reviewer | final | payment
     status          text not null default 'pending',    -- pending | approved | rejected | superseded
     action_at       timestamptz,
     created_at      timestamptz not null default now()
@@ -70,6 +77,7 @@ create index if not exists idx_ap_tokens_request on ap_approval_tokens (request_
 create table if not exists ap_audit_log (
     id              uuid primary key default gen_random_uuid(),
     request_id      uuid references ap_requests (id) on delete cascade,
+    batch_id        uuid,
     event_type      text not null,
     performed_by    text,
     user_id         text,
@@ -78,3 +86,57 @@ create table if not exists ap_audit_log (
     created_at      timestamptz not null default now()
 );
 create index if not exists idx_ap_audit_request on ap_audit_log (request_id, created_at);
+create index if not exists idx_ap_audit_batch on ap_audit_log (batch_id, created_at);
+
+-- Phase 2: one payment batch per entity and payout date.
+create table if not exists ap_payment_batches (
+    id                      uuid primary key default gen_random_uuid(),
+    reference               text not null unique,       -- APPAY-HSSB-2026-0001
+    entity                  text not null,
+    zoho_org_id             text not null,
+    payout_date             date not null,
+    status                  text not null,              -- pending_approval | approved | paid | paid_zoho_errors | rejected | cancelled
+    currency                text not null,              -- entity base currency
+    paid_through_id         text not null,              -- Zoho bank account the money leaves from
+    paid_through_name       text,
+    total_amount            numeric(16,2),              -- base-currency bills only
+    payees                  jsonb,                      -- [{vendorId, vendorName, currency, amount, bills[], bank, reason}]
+    upload_name             text,
+    upload_format           text,
+    upload_data             text,                       -- base64
+    run_number              bigint,                     -- RCGEN running number (MY)
+    workbook_name           text,
+    workbook_data           text,                       -- base64
+    created_by_name         text,
+    created_by_email        text,
+    approved_by             text,
+    approved_at             timestamptz,
+    rejected_reason         text,
+    paid_at                 date,
+    bank_reference          text,
+    zoho_results            jsonb,                      -- [{vendorId, ok, paymentId | error}]
+    created_at              timestamptz not null default now()
+);
+create index if not exists idx_ap_batches_entity_date on ap_payment_batches (entity, payout_date);
+-- At most one live batch per entity and payout date.
+create unique index if not exists uq_ap_batches_live on ap_payment_batches (entity, payout_date)
+    where status in ('pending_approval', 'approved', 'paid_zoho_errors');
+
+-- Phase 2: APEX overrides of vendor bank details (over what Zoho holds).
+create table if not exists ap_vendor_banks (
+    id                  uuid primary key default gen_random_uuid(),
+    entity              text not null,
+    vendor_id           text not null,
+    vendor_name         text,
+    bank_name           text,
+    account_number      text,
+    account_name        text,
+    bank_code           text,                           -- SWIFT / Mandiri / IPS code
+    branch_code         text,
+    registration_no     text,                           -- company registration (RCGEN Business Reg No)
+    favourite_code      text,                           -- Maybank CMS favourite beneficiary code
+    email               text,
+    updated_by          text,
+    updated_at          timestamptz not null default now(),
+    unique (entity, vendor_id)
+);

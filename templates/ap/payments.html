@@ -1,0 +1,91 @@
+{% macro money(n) %}{{ "{:,.2f}".format(n|float) }}{% endmacro %}
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div><h1 class="screen-title">Vendor payments</h1>
+      <p class="screen-subtitle">Open bills not yet paid, by entity and age. Bills given the same payout date go in one batch per entity.</p></div>
+  </div>
+  {% set tab = 'payments' %}{% include "ap/_tabs.html" %}
+
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
+    <label class="label" style="margin:0">Entity</label>
+    <select class="input" style="max-width:320px" onchange="htmx.ajax('GET','/ap/payments'+(this.value?'?entity='+this.value:''),{target:'#main-content'})">
+      <option value="">All entities</option>
+      {% for code, o in orgs.items() %}<option value="{{ code }}" {% if code == entity %}selected{% endif %}>{{ code }} — {{ o.name }}</option>{% endfor %}
+    </select>
+  </div>
+
+  {% if summary %}
+  <div class="card" style="margin-bottom:16px;padding:0;overflow:auto">
+    <table class="bene-table">
+      <thead><tr><th>Entity</th>{% for b in buckets %}<th style="text-align:right">{{ b }}</th>{% endfor %}<th style="text-align:right">Total unpaid</th></tr></thead>
+      <tbody>{% for ent, s in summary.items() %}
+        <tr><td>{{ ent }} <span style="color:var(--text-muted)">({{ s.currency }})</span></td>
+          {% for b in buckets %}<td style="text-align:right">{% if s.buckets.get(b) %}{{ money(s.buckets[b]) }}{% else %}—{% endif %}</td>{% endfor %}
+          <td style="text-align:right"><b>{{ money(s.total) }}</b></td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Unpaid bills</h3>
+    {% if not unpaid %}<p style="color:var(--text-muted)">No unpaid bills.</p>{% else %}
+    <div id="ap-sched-errors" style="display:none;border:1px solid #fca5a5;background:#fef2f2;padding:10px 14px;border-radius:8px;margin-bottom:10px"></div>
+    {% if entity %}
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:10px">
+      <div><label class="label">Payout date</label><input class="input" type="date" id="ap-payout" min="{{ today }}"></div>
+      <div><label class="label">Pay from (Zoho bank account — new batch only)</label>
+        <select class="input" id="ap-paid-through" style="min-width:260px"><option value="">Loading…</option></select></div>
+      <button class="btn btn-primary" onclick="apSchedule()">Schedule selected for payout</button>
+    </div>
+    {% else %}<p style="color:var(--text-muted);font-size:13px">Choose an entity to schedule bills for payment.</p>{% endif %}
+    <div style="overflow:auto"><table class="bene-table">
+      <thead><tr>{% if entity %}<th></th>{% endif %}<th>Reference</th><th>Entity</th><th>Vendor</th><th>Invoice</th><th>Due</th><th>Age</th><th style="text-align:right">Amount</th><th>Batch</th></tr></thead>
+      <tbody>{% for r in unpaid %}
+        <tr>{% if entity %}<td>{% if not r.payment_batch_id %}<input type="checkbox" class="ap-pick" value="{{ r.id }}">{% endif %}</td>{% endif %}
+          <td><a href="#" hx-get="/ap/{{ r.id }}" hx-target="#main-content" hx-push-url="true">{{ r.reference }}</a></td>
+          <td>{{ r.entity }}</td><td>{{ r.vendor_name }}</td><td>{{ r.invoice_number }}</td><td>{{ (r.due_date|string)[:10] }}</td>
+          <td><span class="badge badge-{% if r.bucket == 'Not due' %}neutral{% elif r.bucket == '1–30 days' %}warning{% else %}danger{% endif %}">{{ r.bucket }}</span></td>
+          <td style="text-align:right;white-space:nowrap">{{ r.currency }} {{ money(r.total_amount) }}</td>
+          <td>{% if r.payment_batch_id %}<a href="#" hx-get="/ap/payments/{{ r.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ r.payment_batch_ref }}</a>{% else %}—{% endif %}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px">Payment batches</h3>
+    {% if not batches %}<p style="color:var(--text-muted)">No batches yet.</p>{% else %}
+    <table class="bene-table">
+      <thead><tr><th>Batch</th><th>Entity</th><th>Payout date</th><th>Paid from</th><th style="text-align:right">Total</th><th>Status</th></tr></thead>
+      <tbody>{% for b in batches %}{% set lab = batch_labels.get(b.status, (b.status, 'neutral')) %}
+        <tr class="bene-row" style="cursor:pointer" hx-get="/ap/payments/{{ b.id }}" hx-target="#main-content" hx-push-url="true">
+          <td><span class="pf-ref-tag">{{ b.reference }}</span></td><td>{{ b.entity }}</td><td>{{ (b.payout_date|string)[:10] }}</td>
+          <td>{{ b.paid_through_name }}</td><td style="text-align:right">{{ b.currency }} {{ money(b.total_amount or 0) }}</td>
+          <td><span class="badge badge-{{ lab[1] }}">{{ lab[0] }}</span></td></tr>
+      {% endfor %}</tbody>
+    </table>{% endif %}
+  </div>
+</div>
+{% if entity %}
+<script>
+(async function () {
+  const sel = document.getElementById('ap-paid-through');
+  if (!sel) return;
+  const r = await fetch('/api/ap/bank-accounts?entity={{ entity }}');
+  const j = await r.json();
+  sel.innerHTML = r.ok ? '<option value="">Choose…</option>' + j.accounts.map(a => `<option value="${a.id}">${a.name.replace(/</g,'&lt;')}</option>`).join('')
+                       : `<option value="">${(j.error || 'Zoho unavailable').replace(/</g,'&lt;')}</option>`;
+})();
+async function apSchedule() {
+  const ids = [...document.querySelectorAll('.ap-pick:checked')].map(c => c.value);
+  const body = {entity: '{{ entity }}', payout_date: document.getElementById('ap-payout').value,
+                paid_through_id: document.getElementById('ap-paid-through').value, bill_ids: ids};
+  const r = await fetch('/api/ap/payments/schedule', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+  const box = document.getElementById('ap-sched-errors');
+  if (!r.ok) { box.style.display = ''; box.innerHTML = '<b>Please fix:</b><ul style="margin:6px 0 0 18px">' + (j.errors || [j.detail || 'Failed']).map(e => `<li>${String(e).replace(/</g,'&lt;')}</li>`).join('') + '</ul>'; return; }
+  htmx.ajax('GET', '/ap/payments/' + j.id, {target: '#main-content'});
+}
+</script>
+{% endif %}

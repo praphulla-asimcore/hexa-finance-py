@@ -432,3 +432,19 @@ def email_ap_outcome(to: str, req: dict, title: str, body: str) -> None:
         <table style="width:100%;font-size:14px;border-collapse:collapse">{_ap_rows(req)}</table>
         <p style="margin-top:20px"><a href="{APP_URL}/ap/{req.get('id')}">Open in APEX</a></p>
     """))
+
+
+def email_ap_payment_approval(to: str, name: str, batch: dict, review_url: str) -> None:
+    """Ask the payment approver to release an AP payment batch."""
+    import html as _h
+    ccy = batch.get("currency", "")
+    vendors = "".join(_row(_h.escape(p["vendorName"]), f"{p['currency']} {float(p['amount']):,.2f}")
+                      for p in batch.get("payees") or [])
+    _send(to, f"[APEX AP] Payment {batch.get('reference')} — {batch.get('entity')} "
+              f"{str(batch.get('payout_date'))[:10]}: {ccy} {float(batch.get('total_amount') or 0):,.2f}", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">Vendor payment for your approval</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">Hi {name}, {_h.escape(batch.get('entity', ''))} vendor
+        payments for {str(batch.get('payout_date'))[:10]} need your approval before the bank file is released.</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:20px">{vendors}</table>
+        <a href="{review_url}" style="display:inline-block;background:#6366f1;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Review and approve</a>
+    """))

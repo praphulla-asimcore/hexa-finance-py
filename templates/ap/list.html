@@ -12,6 +12,7 @@
     {% endif %}
   </div>
 
+  {% set tab = 'bills' %}{% include "ap/_tabs.html" %}
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px">
     <button class="btn btn-sm {% if not status %}btn-primary{% else %}btn-secondary{% endif %}"
       hx-get="/ap" hx-target="#main-content" hx-push-url="true">All</button>
@@ -39,7 +40,7 @@
         <td>{{ (r.due_date or '')[:10] }}</td>
         <td style="text-align:right;white-space:nowrap">{{ money(r.currency, r.total_amount) }}</td>
         <td><span class="badge badge-{{ lab[1] }}">{{ lab[0] }}</span></td>
-        <td>{{ r.zoho_bill_number or '—' }}</td><td>{{ r.prepared_by_name }}</td>
+        <td>{{ r.zoho_bill_number or '—' }}{% if r.payment_batch_ref and r.status != 'paid' %}<div style="font-size:11px;color:var(--text-muted)">in {{ r.payment_batch_ref }}</div>{% endif %}</td><td>{{ r.prepared_by_name }}</td>
       </tr>
       {% endfor %}
       </tbody>

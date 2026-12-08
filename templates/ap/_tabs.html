@@ -1,0 +1,8 @@
+{% set fin = user.role in ['admin','preparer','approver'] %}
+<div style="display:flex;gap:8px;margin:0 0 16px;flex-wrap:wrap">
+  <button class="btn btn-sm {% if tab == 'bills' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Bills</button>
+  {% if fin %}
+  <button class="btn btn-sm {% if tab == 'payments' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/payments" hx-target="#main-content" hx-push-url="true">Unpaid &amp; payments</button>
+  <button class="btn btn-sm {% if tab == 'banks' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/vendor-banks" hx-target="#main-content" hx-push-url="true">Vendor banks</button>
+  {% endif %}
+</div>

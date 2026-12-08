@@ -159,6 +159,9 @@ REVIEWER_BY_ENTITY: dict = {
 AP_FINAL_APPROVAL_LIMIT: dict = {
     # "HSSB": 5000.00,   # MYR — example; set per entity once finance confirms
 }
+# Who approves an AP payment batch (one per entity and payout date) before
+# its bank file can be downloaded. None → APPROVERS["director"], as payroll.
+AP_PAYMENT_APPROVER: dict | None = None
 AP_FUND_TYPES: dict = {
     "eor": "EOR", "operational": "Operational", "project": "Project",
     "ipo": "IPO", "statutory": "Statutory",

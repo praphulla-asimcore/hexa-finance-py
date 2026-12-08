@@ -1,0 +1,90 @@
+{% macro money(n) %}{{ "{:,.2f}".format(n|float) }}{% endmacro %}
+{% set lab = batch_labels.get(batch.status, (batch.status, 'neutral')) %}
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div><h1 class="screen-title">{{ batch.reference }} <span class="badge badge-{{ lab[1] }}" style="vertical-align:middle">{{ lab[0] }}</span></h1>
+      <p class="screen-subtitle">{{ batch.entity }} · payout {{ (batch.payout_date|string)[:10] }} · from {{ batch.paid_through_name }}</p></div>
+    <button class="btn btn-secondary" hx-get="/ap/payments" hx-target="#main-content" hx-push-url="true">Back</button>
+  </div>
+  <div id="ap-batch-msg" style="display:none;border:1px solid #fca5a5;background:#fef2f2;padding:10px 14px;border-radius:8px;margin-bottom:14px"></div>
+
+  {% if batch.status == 'rejected' %}<div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ batch.rejected_reason }}</div>{% endif %}
+
+  <div class="card" style="margin-bottom:16px">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <a class="btn btn-secondary btn-sm" href="/api/ap/payments/{{ batch.id }}/workbook">Payment workbook</a>
+      {% if batch.upload_name %}
+        {% if batch.status in ['approved','paid','paid_zoho_errors'] %}
+        <a class="btn btn-primary btn-sm" href="/api/ap/payments/{{ batch.id }}/upload-file">Bank file: {{ batch.upload_name }}</a>
+        {% else %}<span style="color:var(--text-muted);font-size:13px">Bank file {{ batch.upload_name }} is released once the payment is approved.</span>{% endif %}
+      {% else %}<span style="color:var(--text-muted);font-size:13px">No bank upload file — every payee is paid by hand.</span>{% endif %}
+      {% if batch.status in ['pending_approval','approved'] %}
+      <button class="btn btn-danger btn-sm" onclick="apBatch('/api/ap/payments/{{ batch.id }}/cancel', 'Cancel {{ batch.reference }}? Its bills go back to unpaid.')">Cancel batch</button>
+      {% endif %}
+    </div>
+    <p style="margin:10px 0 0;color:var(--text-muted);font-size:13px">Total in {{ batch.currency }}: <b>{{ money(batch.total_amount or 0) }}</b>
+      {% if batch.approved_by %} · approved by {{ batch.approved_by }} {{ (batch.approved_at|string)[:16].replace('T',' ') }}{% endif %}
+      {% if batch.paid_at %} · paid {{ (batch.paid_at|string)[:10] }}{% if batch.bank_reference %} (bank ref {{ batch.bank_reference }}){% endif %}{% endif %}</p>
+  </div>
+
+  {% if batch.status in ['approved','paid_zoho_errors'] %}
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">{% if batch.status == 'approved' %}Confirm paid{% else %}Retry the Zoho payments that failed{% endif %}</h3>
+    <form onsubmit="return apPaid(event)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      <div><label class="label">Date the bank paid</label><input class="input" type="date" name="paid_date" max="{{ today }}" value="{{ (batch.paid_at|string)[:10] if batch.paid_at else '' }}" required></div>
+      <div><label class="label">Bank reference (optional)</label><input class="input" name="bank_reference" value="{{ batch.bank_reference or '' }}"></div>
+      <button class="btn btn-primary">Record payments in Zoho</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Payees</h3>
+    <table class="bene-table">
+      <thead><tr><th>Vendor</th><th>Bank</th><th>Account</th><th style="text-align:right">Amount</th><th>Via</th><th>Bills</th><th>Zoho</th></tr></thead>
+      <tbody>{% for p in batch.payees or [] %}
+        {% set zr = (batch.zoho_results or [])|selectattr('vendorId','equalto',p.vendorId)|selectattr('currency','equalto',p.currency)|list %}
+        <tr><td>{{ p.vendorName }}</td><td>{{ p.bank.bank_name or p.bank.bank_code }}</td><td>{{ p.bank.account_number }}{% if p.bank.source %} <span style="font-size:11px;color:var(--text-muted)">({{ p.bank.source }})</span>{% endif %}</td>
+          <td style="text-align:right;white-space:nowrap">{{ p.currency }} {{ money(p.amount) }}</td>
+          <td>{% if p.reason %}<span class="badge badge-warning">Manual</span> <span style="font-size:12px">{{ p.reason }}</span>{% else %}<span class="badge badge-success">Bank file</span>{% endif %}</td>
+          <td style="font-size:12px">{% for x in p.bills %}{{ x.reference }} ({{ x.invoiceNumber }}){% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+          <td style="font-size:12px">{% if zr %}{% if zr[0].ok %}<span class="badge badge-success">{{ zr[0].paymentId }}</span>{% else %}<span style="color:#b91c1c">{{ zr[0].error }}</span>{% endif %}{% else %}—{% endif %}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+
+  {% if batch.status == 'pending_approval' %}
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin:0 0 8px">Bills in this batch</h3>
+    <table class="bene-table">{% for b in bills %}
+      <tr><td>{{ b.reference }}</td><td>{{ b.vendor_name }}</td><td>{{ b.invoice_number }}</td><td style="text-align:right">{{ b.currency }} {{ money(b.total_amount) }}</td>
+        <td><button class="btn btn-secondary btn-sm" onclick="apBatch('/api/ap/payments/{{ batch.id }}/remove-bill/{{ b.id }}', 'Take {{ b.reference }} out of this batch? The approver gets a fresh link.')">Take out</button></td></tr>
+    {% endfor %}</table>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h3 style="margin:0 0 8px">Audit trail</h3>
+    <table class="bene-table">{% for e in log %}
+      <tr><td style="white-space:nowrap;width:170px">{{ (e.created_at|string)[:19].replace('T',' ') }}</td><td>{{ e.event_type }}</td><td>{{ e.performed_by }}</td>
+        <td style="color:var(--text-muted);font-size:12px">{% if e.metadata %}{{ e.metadata | tojson }}{% endif %}</td></tr>
+    {% endfor %}</table>
+  </div>
+</div>
+<script>
+function apBatchMsg(t) { const b = document.getElementById('ap-batch-msg'); b.style.display = t ? '' : 'none'; b.textContent = t || ''; }
+async function apBatch(url, q) {
+  if (!confirm(q)) return;
+  const r = await fetch(url, {method: 'POST'}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return apBatchMsg(j.error || j.detail || 'Failed');
+  htmx.ajax('GET', '/ap/payments/{{ batch.id }}', {target: '#main-content'});
+}
+async function apPaid(ev) {
+  ev.preventDefault();
+  const r = await fetch('/api/ap/payments/{{ batch.id }}/confirm-paid', {method: 'POST', body: new FormData(ev.target)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok && j.error) return apBatchMsg(j.error);
+  htmx.ajax('GET', '/ap/payments/{{ batch.id }}', {target: '#main-content'});
+  return false;
+}
+</script>

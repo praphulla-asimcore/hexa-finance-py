@@ -43,6 +43,7 @@ STATUS_LABELS = {
     rules.BILL_FAILED: ("Approved — Zoho bill failed", "danger"),
     rules.REJECTED: ("Rejected", "danger"),
     rules.CANCELLED: ("Cancelled", "neutral"),
+    rules.PAID: ("Paid", "success"),
 }
 
 
@@ -55,10 +56,11 @@ def _ip(request: Request) -> str:
     return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")
 
 
-def _audit(db, request_id: str, event: str, by: str, user_id=None, ip=None, meta=None) -> None:
+def _audit(db, request_id: str | None, event: str, by: str, user_id=None, ip=None, meta=None,
+           batch_id: str | None = None) -> None:
     try:
         db.from_("ap_audit_log").insert({
-            "request_id": request_id, "event_type": event, "performed_by": by,
+            "request_id": request_id, "batch_id": batch_id, "event_type": event, "performed_by": by,
             "user_id": str(user_id) if user_id else None, "ip_address": ip, "metadata": meta,
         }).execute()
     except Exception:
@@ -266,8 +268,9 @@ p{{color:#475569}}</style></head><body><div class="box"><h2>{html.escape(title)}
 
 
 def _token_row(db, token: str) -> dict | None:
+    """A bill-approval token (payment-batch tokens are handled in ap_payments)."""
     rows = db.from_("ap_approval_tokens").select("*").eq("token", token).limit(1).execute().data or []
-    return rows[0] if rows else None
+    return rows[0] if rows and rows[0].get("approver_role") != "payment" else None
 
 
 def _summary_html(req: dict) -> str:

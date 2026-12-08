@@ -1,0 +1,60 @@
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div><h1 class="screen-title">Vendor bank details</h1>
+      <p class="screen-subtitle">Read from Zoho where the vendor has them; anything entered here overrides Zoho field by field.</p></div>
+  </div>
+  {% set tab = 'banks' %}{% include "ap/_tabs.html" %}
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
+    <label class="label" style="margin:0">Entity</label>
+    <select class="input" style="max-width:320px" onchange="htmx.ajax('GET','/ap/vendor-banks?entity='+this.value,{target:'#main-content'})">
+      <option value="">Choose…</option>
+      {% for code, o in orgs.items() %}<option value="{{ code }}" {% if code == entity %}selected{% endif %}>{{ code }} — {{ o.name }}</option>{% endfor %}
+    </select>
+  </div>
+  {% if error %}<div class="card" style="border:1px solid #fca5a5;background:#fef2f2">{{ error }}</div>{% endif %}
+  {% if rows %}
+  <div class="card" style="padding:0;overflow:auto">
+    <table class="bene-table">
+      <thead><tr><th>Vendor</th><th>Bank (APEX override)</th><th>Account</th><th></th></tr></thead>
+      <tbody>{% for v in rows %}
+        <tr><td>{{ v.name }}{% if v.currency %} <span style="color:var(--text-muted)">({{ v.currency }})</span>{% endif %}</td>
+          <td>{{ v.override.bank_name or '—' }}</td><td>{{ v.override.account_number or '—' }}</td>
+          <td><button class="btn btn-secondary btn-sm" onclick="apBankEdit('{{ v.id }}', {{ v.name|tojson|forceescape }})">View / edit</button></td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+  <dialog id="ap-bank-dlg" style="border:0;border-radius:12px;padding:24px;max-width:520px;width:90%">
+    <form id="ap-bank-form" onsubmit="return apBankSave(event)">
+      <h3 id="ap-bank-title" style="margin:0 0 4px"></h3>
+      <p id="ap-bank-src" style="margin:0 0 12px;color:var(--text-muted);font-size:13px"></p>
+      {% for f in bank_fields %}
+      <div style="margin-bottom:8px"><label class="label">{{ f.replace('_',' ')|capitalize }}</label><input class="input" name="{{ f }}"></div>
+      {% endfor %}
+      <input type="hidden" name="vendor_name">
+      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-primary">Save override</button>
+        <button type="button" class="btn btn-secondary" onclick="document.getElementById('ap-bank-dlg').close()">Close</button></div>
+    </form>
+  </dialog>
+</div>
+<script>
+let apBankVendor = '';
+async function apBankEdit(id, name) {
+  apBankVendor = id;
+  const f = document.getElementById('ap-bank-form'); f.reset();
+  document.getElementById('ap-bank-title').textContent = name;
+  f.vendor_name.value = name;
+  const r = await fetch('/api/ap/vendor-banks/{{ entity }}/' + id); const j = await r.json();
+  for (const k of {{ bank_fields|list|tojson }}) if (f[k]) f[k].value = j[k] || '';
+  document.getElementById('ap-bank-src').textContent = j.source ? 'Showing what the payment will use (from ' + j.source + ').' : 'No bank details in Zoho or APEX yet.';
+  document.getElementById('ap-bank-dlg').showModal();
+}
+async function apBankSave(ev) {
+  ev.preventDefault();
+  const r = await fetch('/api/ap/vendor-banks/{{ entity }}/' + apBankVendor, {method: 'POST', body: new FormData(ev.target)});
+  if (!r.ok) { alert('Save failed'); return false; }
+  document.getElementById('ap-bank-dlg').close();
+  htmx.ajax('GET', '/ap/vendor-banks?entity={{ entity }}', {target: '#main-content'});
+  return false;
+}
+</script>

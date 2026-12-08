@@ -364,6 +364,37 @@ async def attach_bill_document(org_id: str, bill_id: str, file_bytes: bytes, fil
     return data
 
 
+async def fetch_contact(org_id: str, contact_id: str) -> dict:
+    """One contact in full (AP module reads a vendor's bank details from it)."""
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(
+            f"{_zoho_base()}/contacts/{contact_id}",
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            params={"organization_id": str(org_id).strip()},
+        )
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho contact error [{data.get('code')}]: {data.get('message')}")
+    return data.get("contact", {})
+
+
+async def create_vendor_payment(org_id: str, payload: dict) -> dict:
+    """Record a vendor payment applied to bills (AP module)."""
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(
+            f"{_zoho_base()}/vendorpayments",
+            headers={"Authorization": f"Zoho-oauthtoken {token}", "Content-Type": "application/json"},
+            params={"organization_id": str(org_id).strip()},
+            json=payload,
+        )
+        data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho vendor payment error [{data.get('code')}]: {data.get('message')}")
+    return data.get("vendorpayment", {})
+
+
 def clear_token_cache() -> None:
     global _cached_token, _token_expiry
     _cached_token = ""

@@ -38,6 +38,8 @@
       {% if req.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ req.reviewer_name }} · {{ (req.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
       {% if req.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ req.final_approver_name }} · {{ (req.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
       {% if req.zoho_bill_number %}<tr><td style="color:var(--text-muted)">Zoho Bill</td><td><b>{{ req.zoho_bill_number }}</b> (Open)</td></tr>{% endif %}
+      {% if req.payment_batch_ref %}<tr><td style="color:var(--text-muted)">Payment</td><td>{% if req.status == 'paid' %}Paid {{ (req.paid_at or '')[:10] }} · {% else %}Scheduled · {% endif %}
+        {% if user.role in ['admin','preparer','approver'] %}<a href="#" hx-get="/ap/payments/{{ req.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ req.payment_batch_ref }}</a>{% else %}{{ req.payment_batch_ref }}{% endif %}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Invoice file</td><td><a href="/api/ap/requests/{{ req.id }}/invoice" target="_blank">{{ req.document_name }}</a></td></tr>
     </table>
   </div>
