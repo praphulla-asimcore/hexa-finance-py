@@ -14,8 +14,8 @@ shown. Bills above AP_PR_REQUIRED_ABOVE must be raised against a PO.
 import re
 from datetime import date
 
-from app.config import (AP_FUND_TYPES, AP_PO_MATCHED_REVIEWER_ONLY, AP_PO_TOLERANCE_PCT, AP_PR_QUOTE_BANDS,
-                        AP_PR_REQUIRED_ABOVE, ORGS, get_entity_currency)
+from app.config import (AP_FUND_TYPES, AP_PO_MATCHED_REVIEWER_ONLY, AP_PO_TOLERANCE_PCT, AP_PR_DEPARTMENTS,
+                        AP_PR_QUOTE_BANDS, AP_PR_REQUIRED_ABOVE, AP_PR_SEQ_START, ORGS, get_entity_currency)
 from app.services import ap as bills
 from app.services.ap import BILL_ACCOUNT_TYPES, DOC_TYPES, MAX_DOC_BYTES, MIN_PURPOSE_CHARS, _r2
 
@@ -52,12 +52,17 @@ STATUS_LABELS = {
 BILLED_STATUSES = bills.OPEN_STATUSES
 
 
-def next_reference(existing_refs, entity: str, year: int) -> str:
-    """PR-<ENTITY>-<YEAR>-<NNNN>, one sequence per entity and year."""
-    prefix = f"PR-{entity}-{year}-"
-    seqs = [int(r[len(prefix):]) for r in existing_refs
-            if str(r).startswith(prefix) and str(r)[len(prefix):].isdigit()]
-    return f"{prefix}{max(seqs, default=0) + 1:04d}"
+_TRACKING_RE = re.compile(r"^[A-Z]+-\d{4}-\d{4}-(\d{3,})$")
+
+
+def next_reference(existing_refs, entity: str, submitted: date, start: int | None = None) -> str:
+    """The PR tracking number: <ENTITY>-<YYYY>-<MMDD>-<NNN>, e.g. HSSB-2026-1203-079.
+    NNN is one running number across all entities and years, continuing the
+    Google Sheet tracker (AP_PR_SEQ_START). Older APEX references
+    (PR-HSSB-2026-0001) don't count."""
+    seqs = [int(m.group(1)) for m in (_TRACKING_RE.match(str(r)) for r in existing_refs) if m]
+    seq = max(seqs + [AP_PR_SEQ_START if start is None else start]) + 1
+    return f"{entity}-{submitted:%Y}-{submitted:%m%d}-{seq:03d}"
 
 
 def quotes_required(total_base: float, bands=None) -> int:
@@ -121,6 +126,10 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
     fund_type = str(form.get("fund_type") or "").strip().lower()
     if fund_type not in AP_FUND_TYPES:
         errors.append("Choose a fund type")
+    department = next((d for d in AP_PR_DEPARTMENTS
+                       if d.lower() == " ".join(str(form.get("department") or "").split()).lower()), "")
+    if not department:
+        errors.append("Choose your department")
     purpose = " ".join(str(form.get("business_purpose") or "").split())
     if len(purpose) < MIN_PURPOSE_CHARS:
         errors.append(f"Business justification must be at least {MIN_PURPOSE_CHARS} characters")
@@ -199,7 +208,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
         return None, errors
     return {
         "entity": entity, "entity_name": org["name"], "zoho_org_id": org["id"],
-        "title": title, "business_purpose": purpose, "fund_type": fund_type,
+        "title": title, "business_purpose": purpose, "fund_type": fund_type, "department": department,
         "needed_by": needed.isoformat(), "currency": currency, "exchange_rate": rate,
         "vendor_id": vendor["id"] if vendor else None, "vendor_name": vendor["name"] if vendor else None,
         "lines": lines, "tags": chosen_tags, "subtotal": subtotal, "tax_total": tax_total,
@@ -229,7 +238,9 @@ def po_payload(pr: dict, vendor_id: str, today: date) -> dict:
         "reference_number": pr["reference"],
         "date": today.isoformat(),
         "line_items": items,
-        "notes": (f"{pr['reference']} – {pr['title']}\n{pr.get('business_purpose', '')}\n"
+        "notes": (f"{pr['reference']} – {pr['title']}"
+                  + (f" ({pr['department']})" if pr.get("department") else "")
+                  + f"\n{pr.get('business_purpose', '')}\n"
                   f"Approved in APEX: {approvals}")[:1000],
     }
     if needed and needed >= today.isoformat():

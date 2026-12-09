@@ -24,7 +24,8 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, AP_PR_QUOTE_BANDS, ORGS, TEMPLATES_DIR, get_entity_currency
+from app.config import (APP_URL, APPROVERS, AP_FUND_TYPES, AP_PR_DEPARTMENTS, AP_PR_QUOTE_BANDS, COUNTRY_TIMEZONES, ORGS,
+                        TEMPLATES_DIR, get_entity_country, get_entity_currency)
 from app.deps import get_current_user
 from app.routers.ap import (AP_CREATE_ROLES, FINANCE_ROLES, _db, _ip, _org_id, _page, _taxes_and_tags,
                             approver_rows, route_pools, step_people)
@@ -40,7 +41,14 @@ router = APIRouter()
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 LIST_COLS = ("id,reference,entity,title,vendor_name,currency,total_amount,needed_by,status,"
-             "prepared_by_id,prepared_by_name,created_at,zoho_po_number")
+             "prepared_by_id,prepared_by_name,created_at,zoho_po_number,department")
+
+
+def local_today(entity: str) -> date:
+    """Today where the entity is (the MMDD in its PR number)."""
+    from zoneinfo import ZoneInfo
+    tz = COUNTRY_TIMEZONES.get(get_entity_country(entity))
+    return datetime.now(ZoneInfo(tz)).date() if tz else date.today()
 
 
 def _now() -> str:
@@ -86,7 +94,7 @@ def _bills_for(db, pr_id: str) -> list:
 
 
 def _render(request: Request, name: str, ctx: dict):
-    ctx = {"request": request, "section": "ap_pr", "fund_types": AP_FUND_TYPES,
+    ctx = {"request": request, "section": "ap_pr", "fund_types": AP_FUND_TYPES, "departments": AP_PR_DEPARTMENTS,
            "pr_labels": rules.STATUS_LABELS, **ctx}
     if request.headers.get("HX-Request"):
         return templates.TemplateResponse(request, f"ap/{name}.html", ctx)
@@ -119,6 +127,59 @@ async def pr_list(request: Request, status: str = ""):
     return _render(request, "pr_list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
                                         "live_url": f"/api/ap/live?what=prs&status={status}",
                                         "live_page": f"/ap/pr?status={status}" if status else "/ap/pr"})
+
+
+COUNTRY_NAMES = {"MY": "Malaysia", "SG": "Singapore", "PH": "Philippines", "ID": "Indonesia", "NP": "Nepal",
+                 "MM": "Myanmar"}
+EXPORT_HEADERS = ["No.", "Tracking Number", "Date Submitted", "Entity", "Country", "Requestor Name", "Department",
+                  "Item / Description", "Quantity", "Currency", "Estimated Cost", "Status", "Notes", "Vendor", "Zoho PO"]
+
+
+def export_rows(rows: list) -> list:
+    """PRs as rows in the old Google Sheet tracker's columns (oldest first)."""
+    out = []
+    for r in sorted(rows, key=lambda r: str(r.get("created_at") or "")):
+        m = rules._TRACKING_RE.match(str(r["reference"]))
+        out.append([int(m.group(1)) if m else None, r["reference"], str(r.get("created_at") or "")[:10], r["entity"],
+                    COUNTRY_NAMES.get(get_entity_country(r["entity"]), ""), r.get("prepared_by_name") or "",
+                    r.get("department") or "", r.get("title") or "",
+                    sum(float(l.get("quantity") or 0) for l in r.get("lines") or []) or None,
+                    r.get("currency") or "", float(r.get("total_amount") or 0),
+                    rules.STATUS_LABELS.get(r["status"], (r["status"],))[0], r.get("business_purpose") or "",
+                    r.get("vendor_name") or "", r.get("zoho_po_number") or ""])
+    return out
+
+
+@router.get("/api/ap/pr/export.xlsx")
+async def pr_export(request: Request, status: str = ""):
+    """The PR list as Excel, in the columns of the Google Sheet APEX replaced."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    user = get_current_user(request)
+    db = _db()
+    q = db.from_("ap_purchase_requests").select(LIST_COLS + ",lines,business_purpose")
+    if status:
+        q = q.eq("status", status)
+    rows = [r for r in q.execute().data or [] if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "PR Tracker"
+    ws.append(EXPORT_HEADERS)
+    for c in ws[1]:
+        c.font, c.fill = Font(bold=True), PatternFill("solid", fgColor="EDE9FE")
+    for row in export_rows(rows):
+        ws.append(row)
+    for cell in ws["K"][1:]:
+        cell.number_format = "#,##0.00"
+    for col, width in zip("ABCDEFGHIJKLMNO", (6, 22, 13, 11, 12, 20, 16, 40, 9, 9, 15, 24, 50, 28, 14)):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "A2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    name = f"PR Tracker {date.today():%Y-%m-%d}.xlsx"
+    return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/ap/pr/new")
@@ -194,7 +255,7 @@ async def pr_create(request: Request):
 
     clean, errors = rules.validate_pr(
         {k: form.get(k) for k in ("entity", "title", "vendor_id", "currency", "needed_by", "fund_type",
-                                  "business_purpose", "exchange_rate", "single_source_reason")}
+                                  "department", "business_purpose", "exchange_rate", "single_source_reason")}
         | {"lines": lines, "tags": tags},
         vendors=vendors, accounts=accounts, today=date.today(), documents=docs, taxes=taxes, tags=tag_defs)
     if errors:
@@ -205,12 +266,9 @@ async def pr_create(request: Request):
                                       approver_id=str(form.get("approver_id") or ""))
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
-    refs = [r["reference"] for r in db.from_("ap_purchase_requests").select("reference").eq(
-        "entity", clean["entity"]).execute().data or []]
     role = route_rules.first_step(route)
     row = {
         **clean, "approval_route": route, "needs_final": True,
-        "reference": rules.next_reference(refs, clean["entity"], date.today().year),
         "status": route_rules.STEP_STATUS[role],
         "documents": [{"name": d["name"], "mime": d["mime"], "size": len(d["data"]),
                        "hash": hashlib.sha256(d["data"]).hexdigest(),
@@ -218,7 +276,17 @@ async def pr_create(request: Request):
         "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
         "prepared_by_name": _who(user),
     }
-    created = db.from_("ap_purchase_requests").insert(row).execute().data or []
+    created = []
+    for attempt in range(3):          # two PRs submitted at once may draw the same number: take the next
+        refs = [r["reference"] for r in db.from_("ap_purchase_requests").select("reference").execute().data or []]
+        row["reference"] = rules.next_reference(refs, clean["entity"], local_today(clean["entity"]))
+        try:
+            created = db.from_("ap_purchase_requests").insert(row).execute().data or []
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            logger.warning("PR number %s was taken, trying the next one", row["reference"])
     if not created:
         return JSONResponse({"errors": ["The request could not be saved — try again"]}, status_code=500)
     pr = created[0]
@@ -309,7 +377,7 @@ def _summary_html(pr: dict, doc_base: str) -> str:
     quotes = (f"{len(pr.get('documents') or [])} attached"
               + (f" (policy: {pr['quotes_required']})" if pr.get("quotes_required") else ""))
     return (f"<table>"
-            f"<tr><td class='k'>Reference</td><td><b>{e(pr['reference'])}</b></td></tr>"
+            f"<tr><td class='k'>PR number</td><td><b>{e(pr['reference'])}</b></td></tr>"
             f"<tr><td class='k'>Entity</td><td>{e(pr.get('entity_name') or pr['entity'])}</td></tr>"
             f"<tr><td class='k'>What</td><td><b>{e(pr['title'])}</b></td></tr>"
             f"<tr><td class='k'>Vendor</td><td>{e(pr.get('vendor_name') or 'Not chosen yet — finance chooses when issuing the PO')}</td></tr>"
@@ -317,6 +385,8 @@ def _summary_html(pr: dict, doc_base: str) -> str:
             + (f"<tr><td class='k'>Tax</td><td>{ccy} {float(pr['tax_total']):,.2f}</td></tr>" if pr.get("tax_total") else "")
             + f"<tr><td class='k'>Estimated total</td><td><b>{ccy} {float(pr['total_amount']):,.2f}</b></td></tr>{rate}"
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(pr['fund_type'], pr['fund_type']))}</td></tr>"
+            + (f"<tr><td class='k'>Department</td><td>{e(pr['department'])}</td></tr>" if pr.get("department") else "")
+            + f"<tr><td class='k'>Requested by</td><td>{e(pr.get('prepared_by_name') or '')}</td></tr>"
             f"<tr><td class='k'>Justification</td><td>{e(pr['business_purpose'])}</td></tr>"
             f"<tr><td class='k'>Quotations</td><td>{quotes}<ul style='margin:4px 0 0 16px;padding:0'>{docs}</ul></td></tr>"
             + (f"<tr><td class='k'>Single-source reason</td><td style='color:#b45309'>{e(pr['single_source_reason'])}</td></tr>"
