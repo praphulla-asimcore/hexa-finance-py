@@ -40,7 +40,7 @@ app.include_router(hexaflow_events_sync.router)
 
 # AP preparers (people across the company who raise vendor bills) see the AP
 # module only — never payroll, CSI or consultant data.
-_AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/login", "/logout", "/accept-invite", "/api/auth/",
+_AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/settings", "/login", "/logout", "/accept-invite", "/api/auth/",
                       "/css/", "/hexa-logo.png", "/api/health")
 
 

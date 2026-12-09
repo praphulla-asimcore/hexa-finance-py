@@ -349,6 +349,29 @@ async def create_bill(org_id: str, payload: dict) -> dict:
     return data.get("bill", {})
 
 
+_MIME_EXT = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
+             "image/gif": "gif", "image/tiff": "tif", "image/bmp": "bmp",
+             "application/msword": "doc", "text/plain": "txt", "text/csv": "csv",
+             "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+             "application/vnd.ms-excel": "xls",
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx"}
+
+
+def attachment_filename(filename: str, mime_type: str, fallback: str = "document") -> str:
+    """A filename Zoho accepts. Zoho refuses an attachment whose name has extra
+    dots ("Hexamatics Nepal pvt.Ltd..pdf" → "Invalid value passed for
+    attachment"), so keep one dot before the extension and plain characters."""
+    import re
+    name = (filename or "").strip().replace("\\", "/").split("/")[-1]
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    ext = re.sub(r"[^A-Za-z0-9]", "", ext).lower() or _MIME_EXT.get((mime_type or "").lower(), "")
+    stem = re.sub(r"[^A-Za-z0-9 _-]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" _-")[:80].strip() or fallback
+    return f"{stem}.{ext}" if ext else stem
+
+
 async def attach_bill_document(org_id: str, bill_id: str, file_bytes: bytes, filename: str, mime_type: str) -> dict:
     token = await get_access_token()
     async with httpx.AsyncClient(timeout=60) as client:
@@ -356,7 +379,7 @@ async def attach_bill_document(org_id: str, bill_id: str, file_bytes: bytes, fil
             f"{_zoho_base()}/bills/{bill_id}/attachment",
             headers={"Authorization": f"Zoho-oauthtoken {token}"},
             params={"organization_id": str(org_id).strip()},
-            files={"attachment": (filename, file_bytes, mime_type)},
+            files={"attachment": (attachment_filename(filename, mime_type, "invoice"), file_bytes, mime_type)},
         )
         data = resp.json()
     if data.get("code") != 0:
@@ -487,6 +510,34 @@ async def mark_purchase_order_open(org_id: str, po_id: str) -> dict:
     return await _post(org_id, f"/purchaseorders/{po_id}/status/open", {})
 
 
+async def delete_bill(org_id: str, bill_id: str) -> dict:
+    """Permanently delete a bill from Zoho Books. Raises on failure (a paid
+    bill, a locked period). A bill Zoho no longer has counts as deleted."""
+    return await _delete_doc(org_id, f"bills/{bill_id}", "Bill")
+
+
+async def delete_purchase_order(org_id: str, po_id: str) -> dict:
+    """Permanently delete a purchase order from Zoho Books. Raises on failure
+    (e.g. it has bills against it). A PO Zoho no longer has counts as deleted."""
+    return await _delete_doc(org_id, f"purchaseorders/{po_id}", "PO")
+
+
+async def _delete_doc(org_id: str, path: str, what: str) -> dict:
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.delete(
+            f"{_zoho_base()}/{path}",
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            params={"organization_id": str(org_id).strip()},
+        )
+        data = resp.json()
+    if resp.status_code == 404 or data.get("code") in (1002, 1004, 36004):
+        return {"code": 0, "message": f"{what} was not in Zoho", "missing": True}
+    if data.get("code") != 0:
+        raise RuntimeError(f"Zoho {what} delete error [{data.get('code')}]: {data.get('message')}")
+    return data
+
+
 async def attach_purchase_order_document(org_id: str, po_id: str, file_bytes: bytes, filename: str,
                                          mime_type: str) -> dict:
     token = await get_access_token()
@@ -495,7 +546,7 @@ async def attach_purchase_order_document(org_id: str, po_id: str, file_bytes: by
             f"{_zoho_base()}/purchaseorders/{po_id}/attachment",
             headers={"Authorization": f"Zoho-oauthtoken {token}"},
             params={"organization_id": str(org_id).strip()},
-            files={"attachment": (filename, file_bytes, mime_type)},
+            files={"attachment": (attachment_filename(filename, mime_type, "quotation"), file_bytes, mime_type)},
         )
         data = resp.json()
     if data.get("code") != 0:

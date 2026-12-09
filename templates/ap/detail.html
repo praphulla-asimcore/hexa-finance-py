@@ -20,6 +20,18 @@
     {% endif %}
   </div>
   {% endif %}
+  {% if attach_failed and req.status != 'deleted' %}
+  <div class="card" style="border:1px solid #fcd34d;background:#fffbeb;margin-bottom:16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <div style="flex:1;min-width:240px"><b>The invoice is not attached to Zoho bill {{ req.zoho_bill_number }}.</b>
+      <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px">Zoho refused the file the first time. APEX now cleans the file name before sending it.</div></div>
+    {% if user.role in ['admin','preparer','approver'] %}
+    <button class="btn btn-primary btn-sm" onclick="apAction('/api/ap/requests/{{ req.id }}/attach-invoice', 'Attach the invoice to Zoho bill {{ req.zoho_bill_number }}?')">Attach invoice to Zoho</button>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if req.status == 'deleted' %}
+  <div class="card" style="border:1px solid var(--border);margin-bottom:16px;color:var(--text-muted)"><b style="color:var(--text-primary)">Deleted.</b> An admin removed this request{% if req.zoho_bill_id %} and its Zoho bill{% endif %}. The audit trail is kept below.</div>
+  {% endif %}
   {% if req.status == 'rejected' %}
   <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ req.rejection_reason }}</div>
   {% endif %}
@@ -74,8 +86,17 @@
     </table>
   </div>
 
+  <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;align-items:center">
   {% if req.status in ['pending_review','pending_approval','pending_final'] and (user.role == 'admin' or req.prepared_by_id|string == user.id|string) %}
-  <button class="btn btn-danger btn-sm" style="margin-bottom:16px" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
+  <button class="btn btn-danger btn-sm" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
+  {% endif %}
+  {% if user.role == 'admin' and req.status != 'deleted' %}
+  <button class="btn btn-danger btn-sm" style="margin-left:auto" {% if delete_block %}disabled title="{{ delete_block }}"{% endif %}
+    onclick="apDelete()">Delete{% if req.zoho_bill_id %} (and Zoho bill){% endif %}</button>
+  {% endif %}
+  </div>
+  {% if user.role == 'admin' and delete_block and req.status != 'deleted' %}
+  <p style="font-size:12px;color:var(--text-muted);margin:-8px 0 16px;text-align:right">Can't delete: {{ delete_block }}</p>
   {% endif %}
 
   {% if req.status == 'bill_created' and req.kind != 'advance' and not req.payment_batch_id and user.role in ['admin','preparer','approver'] %}
@@ -138,6 +159,15 @@ async function apRepeat(ev) {
   htmx.ajax('GET', '/ap/recurring', {target: '#main-content'});
   return false;
 }
+async function apDelete() {
+  const typed = prompt('Delete {{ req.reference }}?{% if req.zoho_bill_id %} Bill {{ req.zoho_bill_number }} will be deleted in Zoho too.{% endif %} This can\'t be undone.\n\nType {{ req.reference }} to confirm.');
+  if (typed === null) return;
+  if (typed.trim().toUpperCase() !== '{{ req.reference }}'.toUpperCase()) { alert('The reference did not match. Nothing was deleted.'); return; }
+  const r = await fetch('/api/ap/requests/{{ req.id }}/delete', {method: 'POST'});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.error || j.detail || 'Failed'); htmx.ajax('GET', '/ap/{{ req.id }}', {target: '#main-content'}); return; }
+  htmx.ajax('GET', '/ap', {target: '#main-content'});
+}
 async function apAction(url, question) {
   if (!confirm(question)) return;
   const r = await fetch(url, {method: 'POST'});
@@ -146,3 +176,4 @@ async function apAction(url, question) {
   htmx.ajax('GET', '/ap/{{ req.id }}', {target: '#main-content'});
 }
 </script>
+{% include "ap/_live.html" %}

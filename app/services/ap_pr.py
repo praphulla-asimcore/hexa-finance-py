@@ -32,6 +32,7 @@ PO_ISSUED = "po_issued"        # open PO in Zoho: bills can be raised against it
 CLOSED = "closed"              # fully billed, or closed by finance
 REJECTED = bills.REJECTED
 CANCELLED = bills.CANCELLED
+DELETED = bills.DELETED
 PENDING = bills.PENDING_STATUSES
 
 STATUS_LABELS = {
@@ -44,6 +45,7 @@ STATUS_LABELS = {
     CLOSED: ("Closed", "neutral"),
     REJECTED: ("Rejected", "danger"),
     CANCELLED: ("Cancelled", "neutral"),
+    DELETED: ("Deleted", "neutral"),
 }
 
 # Bills that count against a PO: everything raised and not rejected / cancelled.

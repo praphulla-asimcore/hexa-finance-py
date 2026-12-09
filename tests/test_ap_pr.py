@@ -138,6 +138,13 @@ def penv(env, monkeypatch):
     async def attach(org, po_id, data, name, mime):
         attached.append((po_id, name))
 
+    async def delete_po(org, po_id):
+        deleted_pos.append(po_id)
+        return {"code": 0}
+
+    deleted_pos = []
+    monkeypatch.setattr(pr_router, "delete_purchase_order", delete_po)
+
     penv_state = {}
     monkeypatch.setattr(pr_router, "fetch_vendors", vendors)
     monkeypatch.setattr(pr_router, "fetch_accounts", accounts)
@@ -146,12 +153,13 @@ def penv(env, monkeypatch):
     monkeypatch.setattr(pr_router, "attach_purchase_order_document", attach)
     monkeypatch.setattr(pr_router, "email_pr_approval", lambda to, n, role, pr, url: sent.append(("approval", to, role, url)))
     monkeypatch.setattr(pr_router, "email_pr_outcome", lambda to, pr, title, body: sent.append(("outcome", to, title)))
-    return {**env, "pos": pos, "opened": opened, "po_attached": attached, "pr_sent": sent, "pstate": penv_state}
+    return {**env, "pos": pos, "opened": opened, "po_attached": attached, "pr_sent": sent, "pstate": penv_state,
+            "deleted_pos": deleted_pos}
 
 
-def _raise_pr(client, amount="1000", qty="5", vendor="V1", reviewer_id="rv1", approver_id="ap1", **kw):
+def _raise_pr(client, amount="1000", qty="5", vendor="V1", approver_id="ap1", **kw):
     data = {k: v for k, v in _form(vendor_id=vendor, **kw).items() if k != "lines"}
-    data.update(reviewer_id=reviewer_id, approver_id=approver_id)
+    data.update(approver_id=approver_id)
     data["lines"] = json.dumps([{"account_id": "A2", "description": "Laptop", "quantity": qty, "rate": amount}])
     return client.post("/api/ap/pr", data=data, files=[("documents", ("q1.pdf", b"%PDF-1.4 q1", "application/pdf")),
                                                        ("documents", ("q2.pdf", b"%PDF-1.4 q2", "application/pdf"))])
@@ -190,10 +198,12 @@ def test_pr_route_issues_po_then_matched_bill_needs_finance_only(penv):
     pr = penv["db"].tables["ap_purchase_requests"][0]
     assert pr["reference"].startswith("PR-HCSSB-") and pr["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert [d["name"] for d in pr["documents"]] == ["q1.pdf", "q2.pdf"]
-    assert penv["pr_sent"][0][:3] == ("approval", "rita@x.com", "Reviewer")
+    assert sorted(m[1] for m in penv["pr_sent"] if m[2] == "Reviewer") == ["ravi@x.com", "rita@x.com"]
 
-    assert "Approve" in c.get(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}").text
-    c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
+    tok = next(t["token"] for t in penv["db"].tables["ap_pr_approval_tokens"]
+               if t["approver_role"] == "reviewer" and t["approver_email"] == "rita@x.com")
+    assert "Approve" in c.get(f"/ap/pr-approve/{tok}").text
+    c.post(f"/ap/pr-approve/{tok}", data={"action": "approve"})
     assert pr["status"] == rules.PENDING_APPROVAL and pr["reviewer_name"] == "Rita Reviewer"
     assert penv["pr_sent"][-1][:3] == ("approval", "adam@x.com", "1st Approver")
     c.post(f"/ap/pr-approve/{_pr_token(penv, 'approver')}", data={"action": "approve"})
@@ -230,9 +240,9 @@ def test_bill_over_po_goes_through_full_route(penv):
     pr = penv["db"].tables["ap_purchase_requests"][0]
     _approve_pr(penv)
     assert pr["status"] == rules.PO_ISSUED
-    r = _bill_against(c, pr["id"], "11000")
-    assert r.status_code == 422 and "Choose the reviewer" in r.text        # over the PO: the full route
-    r = _bill_against(c, pr["id"], "11000", reviewer_id="rv1", approver_id="ap1")
+    r = _bill_against(c, pr["id"], "11000", approver_id="")
+    assert r.status_code == 422 and "Choose the 1st approver" in r.text    # over the PO: the full route
+    r = _bill_against(c, pr["id"], "11000", approver_id="ap1")
     assert r.status_code == 200, r.text
     bill = penv["db"].tables["ap_requests"][0]
     assert bill["po_match"]["status"] == "over" and bill["status"] == bills.PENDING_REVIEW
@@ -329,3 +339,30 @@ def test_pages_render(penv):
     assert pr["reference"] in c.get("/ap/pr").text
     assert c.get(f"/api/ap/pr/{pr['id']}/documents/1").content == b"%PDF-1.4 q2"
     assert _client(role="ap_preparer", uid="u2").get(f"/ap/pr/{pr['id']}").status_code == 404
+
+
+def test_admin_deletes_bill_then_pr_and_both_go_from_zoho(penv):
+    from test_ap import _token
+    c = _client()
+    _raise_pr(c, qty="12")
+    pr = penv["db"].tables["ap_purchase_requests"][0]
+    _approve_pr(penv)
+    _bill_against(c, pr["id"], "12000")
+    c.post(f"/ap/approve/{_token(penv, 'finance')}", data={"action": "approve"})
+    bill = penv["db"].tables["ap_requests"][0]
+    assert pr["status"] == rules.CLOSED and bill["status"] == bills.BILL_CREATED
+
+    admin = _client("admin", "adm")
+    r = admin.post(f"/api/ap/pr/{pr['id']}/delete")
+    assert r.status_code == 409 and bill["reference"] in r.json()["error"]       # its bill first
+    assert "Can&#39;t delete" in admin.get(f"/ap/pr/{pr['id']}").text or "Can't delete" in admin.get(f"/ap/pr/{pr['id']}").text
+
+    assert admin.post(f"/api/ap/requests/{bill['id']}/delete").status_code == 200
+    assert penv["deleted"] == ["B1"] and bill["status"] == bills.DELETED
+    assert pr["status"] == rules.PO_ISSUED and not pr["close_reason"]             # open again
+
+    assert _client("approver", "fin").post(f"/api/ap/pr/{pr['id']}/delete").status_code == 403
+    assert admin.post(f"/api/ap/pr/{pr['id']}/delete").status_code == 200
+    assert penv["deleted_pos"] == ["PO1"] and pr["status"] == rules.DELETED
+    assert pr["reference"] not in admin.get("/ap/pr").text
+    assert "PR_DELETED" in [e["event_type"] for e in penv["db"].tables["ap_audit_log"]]

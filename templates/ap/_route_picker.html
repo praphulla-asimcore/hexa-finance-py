@@ -3,12 +3,12 @@
 <section class="apf-sec" id="{{ rp }}-route">
   <div class="apf-sec-h"><div class="apf-num">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M16 11l2 2 4-4"/></svg></div>
-    <div><h3>Approval route</h3><p>Choose who reviews and who approves. Finance approves last.</p></div></div>
+    <div><h3>Approval route</h3><p>Choose the 1st approver. The reviewer and finance approval are the same every time.</p></div></div>
   <div id="{{ rp }}-route-full">
     <div class="apx-flow"><span>1 · Reviewer</span>→<span>2 · 1st Approver</span>→<span>3 · Finance Approval</span></div>
     <div class="apf-grid">
       <div class="apf-field"><label>Reviewer</label>
-        <select name="reviewer_id" id="{{ rp }}-reviewer" disabled><option value="">Choose the entity first</option></select></div>
+        <div class="apx-fixed" id="{{ rp }}-reviewer">Choose the entity first</div></div>
       <div class="apf-field"><label>1st Approver</label>
         <select name="approver_id" id="{{ rp }}-approver" disabled><option value="">Choose the entity first</option></select></div>
     </div>
@@ -21,6 +21,9 @@
 .apx-flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px;color:var(--text-muted);font-size:12px}
 .apx-flow span{padding:4px 11px;border-radius:999px;background:rgba(99,102,241,.1);color:#4f46e5;font-weight:600}
 .apx-flow em{font-style:normal}
+.apx-fixed{min-height:42px;display:flex;align-items:center;padding:0 14px;border-radius:10px;font-size:14px;font-weight:600;
+  background:rgba(99,102,241,.06);border:1px dashed rgba(99,102,241,.3);color:var(--text-primary)}
+.apx-fixed.is-missing{color:#b45309;border-color:rgba(217,119,6,.4);background:rgba(217,119,6,.06);font-weight:500}
 </style>
 <script>
 (function () {
@@ -35,15 +38,15 @@
   window.apxRouteFill = function (rp, a) {
     S[rp] = {data: a || null, financeOnly: S[rp] ? S[rp].financeOnly : false};
     const rv = document.getElementById(rp + '-reviewer'), ap = document.getElementById(rp + '-approver');
-    const keep = [rv.value, ap.value];
+    const keep = ap.value;
     if (!a) {
-      rv.innerHTML = ap.innerHTML = '<option value="">Choose the entity first</option>';
-      rv.disabled = ap.disabled = true;
+      rv.textContent = 'Choose the entity first'; rv.className = 'apx-fixed';
+      ap.innerHTML = '<option value="">Choose the entity first</option>'; ap.disabled = true;
     } else {
-      rv.innerHTML = opts(a.reviewer, 'reviewer'); ap.innerHTML = opts(a.approver, '1st approver');
-      rv.disabled = !a.reviewer.length; ap.disabled = !a.approver.length;
-      if (a.reviewer.some(p => p.id === keep[0])) rv.value = keep[0];
-      if (a.approver.some(p => p.id === keep[1])) ap.value = keep[1];
+      rv.textContent = a.reviewer.length ? a.reviewer.map(p => p.name).join(' or ') : 'No reviewer set up: ask an admin (AP → Approvers)';
+      rv.className = 'apx-fixed' + (a.reviewer.length ? '' : ' is-missing');
+      ap.innerHTML = opts(a.approver, '1st approver'); ap.disabled = !a.approver.length;
+      if (a.approver.some(p => p.id === keep)) ap.value = keep;
     }
     const fin = document.getElementById(rp + '-route-finance');
     fin.textContent = !a ? '' : a.finance.length
@@ -60,8 +63,8 @@
   window.apxRouteCheck = function (rp) {
     const s = S[rp] || {};
     if (s.financeOnly) return ['Approval route (finance only)', !!(s.data && s.data.finance.length)];
-    const rv = document.getElementById(rp + '-reviewer').value, ap = document.getElementById(rp + '-approver').value;
-    return ['Reviewer and 1st approver chosen', !!(rv && ap)];
+    const ap = document.getElementById(rp + '-approver').value;
+    return ['1st approver chosen', !!(ap && s.data && s.data.reviewer.length && s.data.finance.length)];
   };
 })();
 </script>

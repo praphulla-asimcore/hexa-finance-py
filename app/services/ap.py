@@ -40,6 +40,7 @@ BILL_CREATED = "bill_created"
 BILL_FAILED = "bill_failed"
 REJECTED = "rejected"
 CANCELLED = "cancelled"
+DELETED = "deleted"                         # a dummy / trial request an admin removed (and its Zoho bill)
 PAID = "paid"
 ADVANCE_APPROVED = "advance_approved"       # an approved advance: no Zoho bill, waiting to be paid
 OPEN_STATUSES = {PENDING_REVIEW, PENDING_APPROVAL, PENDING_FINAL, BILL_FAILED, BILL_CREATED, PAID, ADVANCE_APPROVED}
