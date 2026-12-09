@@ -28,7 +28,8 @@ def _ap_card(db) -> dict | None:
         today = date.today().isoformat()
         def rows(table, status, cols):
             return db.from_(table).select(cols).eq("status", status).execute().data or []
-        pending = rows("ap_requests", "pending_review", "id") + rows("ap_requests", "pending_final", "id")
+        pending = [r for st in ("pending_review", "pending_approval", "pending_final")
+                   for r in rows("ap_requests", st, "id")]
         unpaid = rows("ap_requests", "bill_created", "id,due_date,payment_batch_id")
         to_approve = rows("ap_payment_batches", "pending_approval", "id")
         approved = rows("ap_payment_batches", "approved", "id,payout_date")

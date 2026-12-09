@@ -5,11 +5,12 @@ approved, and on final approval APEX creates it as an **Open Bill** in Zoho
 Books (Dr the expense lines / Cr Accounts Payable — Zoho posts that itself).
 Paying it (bulk bank file, vendor payment) is a later phase.
 
-Approval is amount-based (config.AP_FINAL_APPROVAL_LIMIT):
-  * the entity's reviewer approves every request;
-  * the final approver is needed only when the bill, in the entity's base
-    currency, is above the entity's limit;
-  * no limit set, or no reviewer for the entity → the final approver always.
+Approval follows the route chosen when the request is raised
+(app/services/ap_route.py): Reviewer → 1st Approver → Finance Approval, or
+Finance Approval only for a bill matched to its PO. Requests raised before
+routes existed finish on the old amount-based flow below
+(config.AP_FINAL_APPROVAL_LIMIT): the entity's reviewer, then the final
+approver above the entity's limit.
 
 Fail loud: anything that would put a wrong or duplicate bill in Zoho is
 refused before it is saved.
@@ -32,14 +33,16 @@ REGISTRATION_CHOICES = {"yes", "no", "not_required"}
 
 # Statuses
 PENDING_REVIEW = "pending_review"
-PENDING_FINAL = "pending_final"
+PENDING_APPROVAL = "pending_approval"      # waiting for the 1st approver
+PENDING_FINAL = "pending_final"            # waiting for finance approval (old flow: the final approver)
+PENDING_STATUSES = {PENDING_REVIEW, PENDING_APPROVAL, PENDING_FINAL}
 BILL_CREATED = "bill_created"
 BILL_FAILED = "bill_failed"
 REJECTED = "rejected"
 CANCELLED = "cancelled"
 PAID = "paid"
 ADVANCE_APPROVED = "advance_approved"       # an approved advance: no Zoho bill, waiting to be paid
-OPEN_STATUSES = {PENDING_REVIEW, PENDING_FINAL, BILL_FAILED, BILL_CREATED, PAID, ADVANCE_APPROVED}
+OPEN_STATUSES = {PENDING_REVIEW, PENDING_APPROVAL, PENDING_FINAL, BILL_FAILED, BILL_CREATED, PAID, ADVANCE_APPROVED}
 PAYABLE_STATUSES = {BILL_CREATED, ADVANCE_APPROVED}
 
 # Request kinds
@@ -255,7 +258,7 @@ def bill_payload(req: dict) -> dict:
     """The Zoho Bill for an approved request: Open, the vendor's invoice
     number as Bill#, the AP reference as Ref#."""
     approvals = " → ".join(n for n in (req.get("prepared_by_name"), req.get("reviewer_name"),
-                                       req.get("final_approver_name")) if n)
+                                       req.get("first_approver_name"), req.get("final_approver_name")) if n)
     tags = [{"tag_id": t["tag_id"], "tag_option_id": t["option_id"]} for t in req.get("tags") or []]
     payload = {
         "vendor_id": req["vendor_id"],

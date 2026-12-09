@@ -149,8 +149,9 @@ def penv(env, monkeypatch):
     return {**env, "pos": pos, "opened": opened, "po_attached": attached, "pr_sent": sent, "pstate": penv_state}
 
 
-def _raise_pr(client, amount="1000", qty="5", vendor="V1", **kw):
+def _raise_pr(client, amount="1000", qty="5", vendor="V1", reviewer_id="rv1", approver_id="ap1", **kw):
     data = {k: v for k, v in _form(vendor_id=vendor, **kw).items() if k != "lines"}
+    data.update(reviewer_id=reviewer_id, approver_id=approver_id)
     data["lines"] = json.dumps([{"account_id": "A2", "description": "Laptop", "quantity": qty, "rate": amount}])
     return client.post("/api/ap/pr", data=data, files=[("documents", ("q1.pdf", b"%PDF-1.4 q1", "application/pdf")),
                                                        ("documents", ("q2.pdf", b"%PDF-1.4 q2", "application/pdf"))])
@@ -161,8 +162,19 @@ def _pr_token(penv, role):
                 if t["approver_role"] == role and t["status"] == "pending")
 
 
-def _bill_against(client, pr_id, amount, invoice="INV-PO-1"):
-    data = {"entity": "HCSSB", "vendor_id": "V1", "invoice_number": invoice, "invoice_date": "2026-12-01",
+def _approve_pr(penv, client=None):
+    """Approve every PR step still pending, in order; the last response."""
+    c, r = client or _client("approver", "fin"), None
+    for role in ("reviewer", "approver", "finance"):
+        tok = next((t["token"] for t in penv["db"].tables.get("ap_pr_approval_tokens", [])
+                    if t["approver_role"] == role and t["status"] == "pending"), None)
+        if tok:
+            r = c.post(f"/ap/pr-approve/{tok}", data={"action": "approve"})
+    return r
+
+
+def _bill_against(client, pr_id, amount, invoice="INV-PO-1", **extra):
+    data = {**extra, "entity": "HCSSB", "vendor_id": "V1", "invoice_number": invoice, "invoice_date": "2026-12-01",
             "due_date": "2026-12-31", "fund_type": "operational",
             "business_purpose": "Laptops delivered against the approved purchase order",
             "contract_on_file": "na", "vendor_registration": "yes", "pr_id": pr_id,
@@ -171,19 +183,23 @@ def _bill_against(client, pr_id, amount, invoice="INV-PO-1"):
                        files={"document": ("inv.pdf", b"%PDF-1.4 inv", "application/pdf")})
 
 
-def test_pr_approval_issues_po_then_matched_bill_needs_reviewer_only(penv):
+def test_pr_route_issues_po_then_matched_bill_needs_finance_only(penv):
     c = _client()
-    r = _raise_pr(c, qty="12")                                  # 12,000 > the 10,000 limit → final approver too
+    r = _raise_pr(c, qty="12")
     assert r.status_code == 200, r.text
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    assert pr["reference"].startswith("PR-HCSSB-") and pr["needs_final"] is True
+    assert pr["reference"].startswith("PR-HCSSB-") and pr["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert [d["name"] for d in pr["documents"]] == ["q1.pdf", "q2.pdf"]
-    assert penv["pr_sent"][0][:3] == ("approval", "ikhram.merican@hexamatics.com", "Reviewer")
+    assert penv["pr_sent"][0][:3] == ("approval", "rita@x.com", "Reviewer")
 
     assert "Approve" in c.get(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}").text
     c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
-    assert pr["status"] == rules.PENDING_FINAL
-    r = c.post(f"/ap/pr-approve/{_pr_token(penv, 'final')}", data={"action": "approve"})
+    assert pr["status"] == rules.PENDING_APPROVAL and pr["reviewer_name"] == "Rita Reviewer"
+    assert penv["pr_sent"][-1][:3] == ("approval", "adam@x.com", "1st Approver")
+    c.post(f"/ap/pr-approve/{_pr_token(penv, 'approver')}", data={"action": "approve"})
+    assert pr["status"] == rules.PENDING_FINAL and pr["first_approver_name"] == "Adam Approver"
+    assert penv["pos"] == []
+    r = c.post(f"/ap/pr-approve/{_pr_token(penv, 'finance')}", data={"action": "approve"})
     assert "Purchase Order PO-00001 was created" in r.text
     assert pr["status"] == rules.PO_ISSUED and pr["zoho_po_id"] == "PO1"
     assert penv["opened"] == ["PO1"] and [n for _, n in penv["po_attached"]] == ["q1.pdf", "q2.pdf"]
@@ -193,36 +209,53 @@ def test_pr_approval_issues_po_then_matched_bill_needs_reviewer_only(penv):
     pos = c.get("/api/ap/pr/open?entity=HCSSB").json()["pos"]
     assert pos[0]["id"] == pr["id"] and pos[0]["remaining"] == 12000
 
-    # 12,000 bill against the PO: matched → reviewer only, though it is above the limit.
+    # Finance raises the 12,000 bill against the PO: matched → Finance Approval only.
     r = _bill_against(c, pr["id"], "12000")
     assert r.status_code == 200, r.text
     bill = penv["db"].tables["ap_requests"][0]
-    assert bill["pr_id"] == pr["id"] and bill["po_match"]["status"] == "matched" and bill["needs_final"] is False
+    assert bill["pr_id"] == pr["id"] and bill["po_match"]["status"] == "matched"
+    assert bill["approval_route"] == {"steps": ["finance"]} and bill["status"] == bills.PENDING_FINAL
     from test_ap import _token
-    c.post(f"/ap/approve/{_token(penv, 'reviewer')}", data={"action": "approve"})
+    assert [t["approver_role"] for t in penv["db"].tables["ap_approval_tokens"]] == ["finance"]
+    c.post(f"/ap/approve/{_token(penv, 'finance')}", data={"action": "approve"})
+    assert bill["final_approver_name"] == "Fiona Finance"
     assert bill["status"] == bills.BILL_CREATED
     assert penv["bills"][-1][1]["purchaseorder_ids"] == ["PO1"]
     assert pr["status"] == rules.CLOSED and pr["close_reason"] == "Fully billed"
 
 
-def test_bill_over_po_goes_through_full_approval(penv):
+def test_bill_over_po_goes_through_full_route(penv):
     c = _client()
     _raise_pr(c, qty="5")                                         # 5,000
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
+    _approve_pr(penv)
     assert pr["status"] == rules.PO_ISSUED
     r = _bill_against(c, pr["id"], "11000")
+    assert r.status_code == 422 and "Choose the reviewer" in r.text        # over the PO: the full route
+    r = _bill_against(c, pr["id"], "11000", reviewer_id="rv1", approver_id="ap1")
     assert r.status_code == 200, r.text
     bill = penv["db"].tables["ap_requests"][0]
-    assert bill["po_match"]["status"] == "over" and bill["needs_final"] is True
+    assert bill["po_match"]["status"] == "over" and bill["status"] == bills.PENDING_REVIEW
+    assert bill["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert pr["status"] == rules.PO_ISSUED
+
+
+def test_only_finance_raises_bills_against_a_po(penv):
+    c = _client()
+    _raise_pr(c)
+    pr = penv["db"].tables["ap_purchase_requests"][0]
+    _approve_pr(penv)
+    staff = _client("ap_preparer", "staff")
+    assert staff.get("/api/ap/pr/open?entity=HCSSB").json()["pos"] == []
+    r = _bill_against(staff, pr["id"], "1000")
+    assert r.status_code == 403 and "raised by finance" in r.text
 
 
 def test_bill_against_wrong_vendor_po_is_refused(penv):
     c = _client()
     _raise_pr(c)
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
+    _approve_pr(penv)
     pr["vendor_id"] = "V9"
     r = _bill_against(c, pr["id"], "100")
     assert r.status_code == 422 and "choose that vendor" in r.text
@@ -241,7 +274,7 @@ def test_pr_without_vendor_finance_issues_po(penv):
     c = _client()
     _raise_pr(c, vendor="")
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    r = c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
+    r = _approve_pr(penv)
     assert "Finance will choose" in r.text and pr["status"] == rules.APPROVED and not penv["pos"]
     assert _client(role="ap_preparer", uid="u2").post(f"/api/ap/pr/{pr['id']}/issue-po",
                                                       data={"vendor_id": "V1"}).status_code == 403
@@ -257,7 +290,7 @@ def test_po_failure_then_retry_and_close(penv):
     _raise_pr(c)
     pr = penv["db"].tables["ap_purchase_requests"][0]
     penv["pstate"]["fail"] = True
-    r = c.post(f"/ap/pr-approve/{_pr_token(penv, 'reviewer')}", data={"action": "approve"})
+    r = _approve_pr(penv)
     assert "Zoho PO not created" in r.text and pr["status"] == rules.PO_FAILED
     penv["pstate"]["fail"] = False
     assert c.post(f"/api/ap/pr/{pr['id']}/issue-po").status_code == 200

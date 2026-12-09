@@ -1,0 +1,93 @@
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div><h1 class="screen-title">Approvers</h1>
+      <p class="screen-subtitle">Who approves AP – Overheads bills and AP – PR purchase requests.
+        {% if user.role != 'admin' %}Only an admin can change these lists.{% endif %}</p></div>
+  </div>
+  {% set tab = 'approvers' %}{% include "ap/_tabs.html" %}
+
+  <div class="card" style="margin-bottom:18px">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;font-size:13px;line-height:1.6">
+      <div><b>Purchase request, or a bill with no PR</b><br>
+        <span class="apx-route"><span>Reviewer</span>→<span>1st Approver</span>→<span>Finance Approval</span></span>
+        <div style="color:var(--text-muted)">The preparer picks the reviewer and the 1st approver from these lists.</div></div>
+      <div><b>Bill against an approved PR's PO</b><br>
+        <span class="apx-route"><span>Finance Approval</span></span>
+        <div style="color:var(--text-muted)">Raised by finance. Over the PO's tolerance, it takes the full route.</div></div>
+      <div><b>Rules APEX enforces</b>
+        <div style="color:var(--text-muted)">Finance Approval goes to every finance approver of the entity: the first to act decides.
+          Nobody approves their own request or takes two steps on one.</div></div>
+    </div>
+  </div>
+
+  {% if user.role == 'admin' %}
+  <form class="card" id="apx-add" onsubmit="return apxAdd(event)" style="margin-bottom:18px">
+    <div style="font-weight:700;margin-bottom:10px">Add an approver</div>
+    <div style="display:grid;grid-template-columns:1.1fr 1fr 1.2fr 1.4fr auto;gap:10px;align-items:end">
+      <div><label class="label">Step</label>
+        <select class="input" name="step" required>
+          {% for s in ['reviewer','approver','finance'] %}<option value="{{ s }}">{{ step_labels[s] }}</option>{% endfor %}
+        </select></div>
+      <div><label class="label">Entity</label>
+        <select class="input" name="entity" required>
+          <option value="*">All entities</option>
+          {% for code, o in orgs.items() %}<option value="{{ code }}">{{ code }} — {{ o.name }}</option>{% endfor %}
+        </select></div>
+      <div><label class="label">Name</label>
+        <input class="input" name="name" required placeholder="Full name"></div>
+      <div><label class="label">Email</label>
+        <input class="input" name="email" type="email" list="apx-users" required placeholder="name@hexamatics.com" oninput="apxFillName(this)">
+        <datalist id="apx-users">{% for u in users %}<option value="{{ u.email }}">{{ u.name or '' }}</option>{% endfor %}</datalist></div>
+      <button class="btn btn-primary">Add</button>
+    </div>
+    <div id="apx-err" style="color:#b91c1c;font-size:13px;margin-top:8px"></div>
+  </form>
+  {% endif %}
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px">
+    {% for s in ['reviewer','approver','finance'] %}
+    <div class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+        <b>{{ loop.index }}. {{ step_labels[s] }}</b>
+        <span style="font-size:12px;color:var(--text-muted)">{{ by_step[s]|length }} listed</span>
+      </div>
+      {% if by_step[s] %}
+      <table class="bene-table" style="margin:0">
+        <tbody>{% for r in by_step[s] %}
+          <tr><td style="width:84px"><span class="badge {{ 'badge-info' if r.entity == '*' else 'badge-neutral' }}">{{ 'All' if r.entity == '*' else r.entity }}</span></td>
+            <td><div style="font-weight:600">{{ r.name }}</div><div style="font-size:12px;color:var(--text-muted)">{{ r.email }}</div></td>
+            {% if user.role == 'admin' %}<td style="text-align:right"><button class="btn btn-secondary btn-sm" onclick="apxRemove('{{ r.id }}', {{ r.name|tojson|forceescape }})">Remove</button></td>{% endif %}
+          </tr>{% endfor %}</tbody>
+      </table>
+      {% else %}
+      <div style="padding:18px;font-size:13px;color:var(--text-muted)">Nobody yet.{% if s != 'finance' %} Bills with no PR and purchase requests can't be submitted until someone is added.{% endif %}</div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</div>
+<style>
+.apx-route{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;color:var(--text-muted);font-size:12px}
+.apx-route span{padding:3px 10px;border-radius:999px;background:rgba(99,102,241,.1);color:#4f46e5;font-weight:600}
+</style>
+<script>
+function apxFillName(el) {
+  const o = [...document.querySelectorAll('#apx-users option')].find(o => o.value.toLowerCase() === el.value.trim().toLowerCase());
+  const n = el.form.name;
+  if (o && o.textContent && !n.value) n.value = o.textContent;
+}
+async function apxAdd(ev) {
+  ev.preventDefault();
+  const r = await fetch('/api/ap/approvers', {method: 'POST', body: new FormData(ev.target)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { document.getElementById('apx-err').textContent = (j.errors || [j.detail || 'Could not add']).join(' · '); return false; }
+  htmx.ajax('GET', '/ap/approvers', {target: '#main-content'});
+  return false;
+}
+async function apxRemove(id, name) {
+  if (!confirm('Remove ' + name + ' from this list? Links already sent stay valid.')) return;
+  const r = await fetch('/api/ap/approvers/' + id + '/remove', {method: 'POST'});
+  if (!r.ok) { alert('Could not remove'); return; }
+  htmx.ajax('GET', '/ap/approvers', {target: '#main-content'});
+}
+</script>

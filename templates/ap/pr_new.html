@@ -88,6 +88,7 @@
           <div class="apf-field" id="pr-reason-box" style="margin-top:14px;display:none"><label>Why fewer quotations? <span class="apf-count" id="pr-reason-count">0 / 30</span></label>
             <textarea name="single_source_reason" rows="2" placeholder="e.g. Sole authorised distributor in Indonesia; renewal of the existing licence"></textarea></div>
         </section>
+        {% set rp = 'pr' %}{% include "ap/_route_picker.html" %}
       </div>
 
       <aside class="apf-side">
@@ -105,7 +106,7 @@
           <div id="pr-total-base" style="font-size:12px;color:var(--text-muted);text-align:right;margin-top:4px"></div>
           <ul class="apf-check" id="pr-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="pr-submit" type="submit">Submit for approval</button>
-          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Approved like a vendor bill: the entity's reviewer, and the final approver above the entity's limit.</p>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you chose, then finance. On approval APEX issues the PO in Zoho.</p>
         </section>
       </aside>
     </div>
@@ -131,6 +132,7 @@
     const e = $('pr-entity').value, vs = $('pr-vendor-search');
     vs.disabled = true; vs.value = ''; $('pr-vendor').value = ''; $('pr-vendor-list').innerHTML = '';
     document.querySelector('#pr-lines tbody').innerHTML = '';
+    apxRouteFill('pr', null);
     if (!e) { vs.placeholder = 'Choose the entity first'; prVendorChanged(); return; }
     S.base = BASES[e] || ''; $('pr-ccy').value = S.base;
     vs.placeholder = 'Loading vendors from Zoho…';
@@ -139,6 +141,7 @@
     const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {taxes: [], tags: [], warnings: ['Taxes and tags unavailable']};
     if (!vr.ok || !ar.ok) { prErrors([vj.error || aj.error || 'Could not read Zoho']); vs.placeholder = 'Zoho unavailable'; return; }
     S.vendors = vj.vendors; S.accounts = aj.accounts; S.taxes = sj.taxes;
+    apxRouteFill('pr', sj.approvers || null);
     $('pr-vendor-list').innerHTML = S.vendors.map(v => `<option value="${esc(vLabel(v))}">`).join('');
     $('pr-tags').innerHTML = (sj.tags || []).map(t => `<div class="apf-field"><label>${esc(t.tag_name)}</label>
       <select class="pr-tag" data-tag="${esc(t.tag_id)}"><option value="">—</option>${t.options.map(o =>
@@ -248,6 +251,7 @@
     ];
     if ($('pr-rate-box').style.display !== 'none') items.push(['Exchange rate', num($('pr-rate').value) > 0]);
     if (need) items.push([`Quotations (${need} needed)`, S.files.length >= need || r >= 30]);
+    items.push(apxRouteCheck('pr'));
     $('pr-check').innerHTML = items.map(([t, ok]) => `<li class="${ok ? 'done' : ''}">${esc(t)}</li>`).join('');
   }
   form.addEventListener('input', () => prTotals()); form.addEventListener('change', () => prTotals());

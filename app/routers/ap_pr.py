@@ -1,4 +1,7 @@
-"""Purchase requests: PR → amount-based approval → Purchase Order in Zoho.
+"""Purchase requests: PR → approval route → Purchase Order in Zoho.
+
+The requester picks the Reviewer and the 1st Approver; then Finance Approval
+(app/services/ap_route.py).
 
 Rules live in app/services/ap_pr.py. Approval works like vendor bills
 (app/routers/ap.py): a one-time link per approver that only shows the PR, and
@@ -23,9 +26,11 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, AP_PR_QUOTE_BANDS, ORGS, TEMPLATES_DIR, get_entity_currency
 from app.deps import get_current_user
-from app.routers.ap import AP_CREATE_ROLES, _db, _ip, _org_id, _page, _taxes_and_tags
+from app.routers.ap import (AP_CREATE_ROLES, FINANCE_ROLES, _db, _ip, _org_id, _page, _taxes_and_tags,
+                            approver_rows, step_people)
 from app.services import ap as bills
 from app.services import ap_pr as rules
+from app.services import ap_route as route_rules
 from app.services.email import email_pr_approval, email_pr_outcome
 from app.services.zoho import (attach_purchase_order_document, create_purchase_order, fetch_accounts,
                                fetch_vendors, mark_purchase_order_open)
@@ -34,7 +39,6 @@ logger = logging.getLogger("hexa.ap_pr")
 router = APIRouter()
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
-FINANCE_ROLES = {"admin", "preparer", "approver"}
 LIST_COLS = ("id,reference,entity,title,vendor_name,currency,total_amount,needed_by,status,"
              "prepared_by_id,prepared_by_name,created_at,zoho_po_number")
 
@@ -127,7 +131,8 @@ async def pr_detail(request: Request, pr_id: str):
     return _render(request, "pr_detail", {
         "user": user, "pr": _public(pr), "log": log, "bills": linked, "billed": billed,
         "left": rules.remaining(pr, billed), "base_currency": get_entity_currency(pr["entity"]),
-        "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels()})
+        "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels(),
+        "route": route_rules.progress(pr)})
 
 
 def _bill_labels() -> dict:
@@ -177,13 +182,18 @@ async def pr_create(request: Request):
         return JSONResponse({"errors": errors}, status_code=422)
 
     db = _db()
+    route, errors = route_rules.build(approver_rows(db), clean["entity"], user.get("email", ""),
+                                      reviewer_id=str(form.get("reviewer_id") or ""),
+                                      approver_id=str(form.get("approver_id") or ""))
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
     refs = [r["reference"] for r in db.from_("ap_purchase_requests").select("reference").eq(
         "entity", clean["entity"]).execute().data or []]
-    role, first = bills.first_approver(clean["entity"])
+    role = route_rules.first_step(route)
     row = {
-        **clean,
+        **clean, "approval_route": route, "needs_final": True,
         "reference": rules.next_reference(refs, clean["entity"], date.today().year),
-        "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
+        "status": route_rules.STEP_STATUS[role],
         "documents": [{"name": d["name"], "mime": d["mime"], "size": len(d["data"]),
                        "hash": hashlib.sha256(d["data"]).hexdigest(),
                        "data": base64.b64encode(d["data"]).decode()} for d in docs],
@@ -196,9 +206,22 @@ async def pr_create(request: Request):
     pr = created[0]
     _audit(db, pr["id"], "PR_SUBMITTED", _who(user), user.get("id"), _ip(request),
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
-            "quotes": len(docs), "quotesRequired": clean["quotes_required"]})
-    await _send_for_approval(db, pr, role, first, _who(user))
+            "quotes": len(docs), "quotesRequired": clean["quotes_required"], "route": route_rules.describe(route)})
+    await _start_step(db, pr, role, _who(user))
     return JSONResponse({"ok": True, "id": pr["id"], "reference": pr["reference"]})
+
+
+async def _start_step(db, pr: dict, step: str, by: str) -> list:
+    people = step_people(db, pr, step)
+    for who in people:
+        await _send_for_approval(db, pr, step, who, by)
+    return people
+
+
+def _withdraw_links(db, pr_id: str, keep_id=None) -> None:
+    for t in db.from_("ap_pr_approval_tokens").select("id,status").eq("pr_id", pr_id).execute().data or []:
+        if t["status"] == "pending" and str(t["id"]) != str(keep_id):
+            db.from_("ap_pr_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
 
 
 async def _send_for_approval(db, pr: dict, role: str, who: dict, by: str) -> None:
@@ -207,7 +230,7 @@ async def _send_for_approval(db, pr: dict, role: str, who: dict, by: str) -> Non
         "pr_id": pr["id"], "token": token, "approver_email": who["email"], "approver_name": who["name"],
         "approver_role": role, "status": "pending"}).execute()
     try:
-        email_pr_approval(who["email"], who["name"], "Reviewer" if role == "reviewer" else "Final Approver",
+        email_pr_approval(who["email"], who["name"], route_rules.STEP_LABELS.get(role, role),
                           pr, f"{APP_URL}/ap/pr-approve/{token}")
         _audit(db, pr["id"], "PR_APPROVAL_EMAIL_SENT", by, meta={"to": who["email"], "role": role})
     except Exception as e:
@@ -283,8 +306,13 @@ def _summary_html(pr: dict, doc_base: str) -> str:
             + (f"<tr><td class='k'>Reporting tags</td><td>{e(' · '.join(t['tag_name'] + ': ' + t['option_name'] for t in pr['tags']))}</td></tr>"
                if pr.get("tags") else "")
             + f"<tr><td class='k'>Requested by</td><td>{e(pr.get('prepared_by_name') or '')}</td></tr>"
-            + (f"<tr><td class='k'>Reviewed by</td><td>{e(pr['reviewer_name'])}</td></tr>" if pr.get("reviewer_name") else "")
+            + _route_html(pr)
             + f"</table><table><tr><th>Account</th><th>Item</th><th class='r'>Qty × price</th><th class='r'>Amount</th></tr>{lines}</table>")
+
+
+def _route_html(pr: dict) -> str:
+    from app.routers.ap import _route_html as bill_route_html
+    return bill_route_html(pr)
 
 
 @router.get("/ap/pr-approve/{token}")
@@ -300,7 +328,7 @@ async def pr_approval_page(token: str):
             f"<p>Comment (required to reject):</p><textarea name='comment'></textarea><p>"
             f"<button class='ok' name='action' value='approve'>Approve</button>"
             f"<button class='no' name='action' value='reject'>Reject</button></p></form>")
-    role = "Reviewer" if tok["approver_role"] == "reviewer" else "Final approver"
+    role = route_rules.STEP_LABELS.get(tok["approver_role"], tok["approver_role"])
     return _page(f"Purchase request — {role}", "#111", _summary_html(pr, f"/ap/pr-approve/{token}/documents") + form)
 
 
@@ -322,7 +350,7 @@ async def pr_approval_action(request: Request, token: str, action: str = Form(""
     if tok["status"] != "pending":
         return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
     pr = _get_pr(db, tok["pr_id"])
-    expected = rules.PENDING_REVIEW if tok["approver_role"] == "reviewer" else rules.PENDING_FINAL
+    expected = route_rules.STEP_STATUS.get(tok["approver_role"])
     if pr["status"] != expected:
         return _page("Not awaiting you", "#6366f1",
                      f"<p>{html.escape(pr['reference'])} is no longer waiting for this approval "
@@ -334,6 +362,7 @@ async def pr_approval_action(request: Request, token: str, action: str = Form(""
         if not comment:
             return _page("Comment needed", "#b91c1c", "<p>Go back and say why you are rejecting it.</p>")
         db.from_("ap_pr_approval_tokens").update({"status": "rejected", "action_at": now}).eq("id", tok["id"]).execute()
+        _withdraw_links(db, pr["id"], keep_id=tok["id"])
         db.from_("ap_purchase_requests").update({"status": rules.REJECTED, "rejected_at": now,
                                                  "rejection_reason": f"{who}: {comment}"}).eq("id", pr["id"]).execute()
         _audit(db, pr["id"], "PR_REJECTED", who, ip=ip, meta={"role": role, "comment": comment})
@@ -344,7 +373,19 @@ async def pr_approval_action(request: Request, token: str, action: str = Form(""
 
     db.from_("ap_pr_approval_tokens").update({"status": "approved", "action_at": now}).eq("id", tok["id"]).execute()
     _audit(db, pr["id"], f"PR_{role.upper()}_APPROVED", who, ip=ip, meta={"comment": comment} if comment else None)
-    if role == "reviewer":
+    route = pr.get("approval_route")
+    if route:
+        name_f, at_f = route_rules.STEP_FIELDS[role]
+        upd = {name_f: who, at_f: now}
+        nxt = route_rules.next_step(route, role)
+        if nxt:
+            db.from_("ap_purchase_requests").update({**upd, "status": route_rules.STEP_STATUS[nxt]}).eq("id", pr["id"]).execute()
+            people = await _start_step(db, {**pr, **upd}, nxt, who)
+            names = " / ".join(p["name"] for p in people)
+            return _page("Approved", "#16a34a", f"<p>Thank you. {html.escape(pr['reference'])} has gone to "
+                                                f"{html.escape(names)} for {route_rules.STEP_LABELS[nxt].lower()}.</p>")
+        _withdraw_links(db, pr["id"], keep_id=tok["id"])
+    elif role == "reviewer":
         upd = {"reviewer_name": who, "reviewed_at": now}
         if pr.get("needs_final"):
             db.from_("ap_purchase_requests").update({**upd, "status": rules.PENDING_FINAL}).eq("id", pr["id"]).execute()
@@ -503,9 +544,11 @@ def close_if_fully_billed(db, pr_id: str, by: str) -> None:
 @router.get("/api/ap/pr/open")
 async def pr_open_list(request: Request, entity: str):
     """Open POs of the entity a bill can be raised against, with what is left.
-    Any AP preparer of the entity may bill any of its open POs."""
-    get_current_user(request)
+    Bills against a PO are raised by finance, so others get none."""
+    user = get_current_user(request)
     _org_id(entity)
+    if user.get("role") not in FINANCE_ROLES:
+        return JSONResponse({"pos": []})
     db = _db()
     rows = db.from_("ap_purchase_requests").select(
         "id,reference,entity,title,vendor_id,vendor_name,currency,exchange_rate,total_amount,lines,"

@@ -8,7 +8,7 @@ import pytest
 from app.routers import ap as ap_router
 from app.services import ap as rules
 
-from test_ap import ACCOUNTS, PDF, TODAY, VENDORS, _client, _form, _token, env  # noqa: F401
+from test_ap import ACCOUNTS, PDF, TODAY, VENDORS, _approve_all, _client, _form, _token, env  # noqa: F401
 
 ACCTS = ACCOUNTS + [{"id": "W1", "name": "Withholding Tax Payable", "type": "other_current_liability"}]
 TAXES = [{"id": "T8", "name": "SST", "rate": 8.0}]
@@ -74,7 +74,8 @@ def zoho_setup(env, monkeypatch):
 def _post(c, **extra):
     data = {k: v for k, v in _form().items() if k != "lines"}
     data.update(lines=json.dumps([{"account_id": "A1", "description": "Rent", "amount": "1000", "tax_id": "T8"}]),
-                wht_code="WHT_109B_10", tags=json.dumps([{"tag_id": "G1", "option_id": "O2"}]), **extra)
+                wht_code="WHT_109B_10", tags=json.dumps([{"tag_id": "G1", "option_id": "O2"}]),
+                reviewer_id="rv1", approver_id="ap1", **extra)
     files = None if extra.get("resubmit_of") else {"document": ("inv.pdf", b"%PDF-1.4 x", "application/pdf")}
     return c.post("/api/ap/requests", data=data, files=files)
 
@@ -87,7 +88,7 @@ def test_flow_with_tax_creates_bill_with_zoho_total(zoho_setup):
     assert req["total_amount"] == 980.0 and req["gross_amount"] == 1080.0
     page = c.get(f"/ap/approve/{_token(env, 'reviewer')}").text
     assert "Withholding tax" in page and "Due to vendor" in page and "Client: Amdocs" in page
-    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    _approve_all(env, c)
     assert req["status"] == rules.BILL_CREATED and req["zoho_bill_total"] == 980.0
     assert env["bills"][0][1]["line_items"][-1]["rate"] == -100.0
     assert c.get("/api/ap/setup?entity=HCSSB").json()["wht"][0]["code"] == "WHT_109B_10"

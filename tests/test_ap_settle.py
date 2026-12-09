@@ -9,7 +9,7 @@ from app.routers import ap_payments as pr
 from app.services import ap as rules
 from app.services import ap_payments as pay
 
-from test_ap import VENDORS, _client, _token
+from test_ap import VENDORS, _approve_all, _client, _token
 from test_ap import env as bill_env  # noqa: F401
 from test_ap_payments import TOMORROW, _bill, _pending_token, _schedule, env  # noqa: F401
 
@@ -149,11 +149,12 @@ def test_raise_and_approve_advance(bill_env):
     r = c.post("/api/ap/requests", data={
         "kind": "advance", "entity": "HCSSB", "vendor_id": "V1", "invoice_number": "PO-1", "due_date": "2026-12-30",
         "amount": "1500", "fund_type": "operational", "business_purpose": "Deposit for the office renovation works 2027",
-        "contract_on_file": "yes", "vendor_registration": "yes", "lines": "[]"},
+        "contract_on_file": "yes", "vendor_registration": "yes", "lines": "[]",
+        "reviewer_id": "rv1", "approver_id": "ap1"},
         files={"document": ("q.pdf", b"%PDF-1.4 q", "application/pdf")})
     assert r.status_code == 200, r.text
     req = bill_env["db"].tables["ap_requests"][0]
     assert req["kind"] == "advance" and req["total_amount"] == 1500.0 and req["amount_check"] is None
-    _client("reviewer", "rv").post(f"/ap/approve/{_token(bill_env, 'reviewer')}", data={"action": "approve"})
+    _approve_all(bill_env)
     assert req["status"] == rules.ADVANCE_APPROVED and bill_env["bills"] == []        # no Zoho bill
     assert "Advance payment" in c.get(f"/ap/{req['id']}").text
