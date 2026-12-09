@@ -228,8 +228,8 @@ AP_PO_TOLERANCE_PCT: float = 5.0
 AP_PO_MATCHED_REVIEWER_ONLY: bool = True
 # PR tracking numbers: <ENTITY>-<YYYY>-<MMDD>-<NNN>, one running number across
 # all entities. The numbers continue the "Purchase Requisition Tracker" Google
-# Sheet that APEX replaced (its last number was 080 on 2026-12-09).
-AP_PR_SEQ_START: int = 80
+# Sheet that APEX replaced (its last number was 084 on 2026-12-09).
+AP_PR_SEQ_START: int = 84
 AP_PR_DEPARTMENTS: list = ["Admin", "Facility Assistant", "Finance", "HR Department", "Project", "Sales"]
 # The MMDD in a PR number is the submission date where the entity is.
 COUNTRY_TIMEZONES: dict = {"MY": "Asia/Kuala_Lumpur", "SG": "Asia/Singapore", "PH": "Asia/Manila",

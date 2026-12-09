@@ -197,7 +197,7 @@ def test_pr_route_issues_po_then_matched_bill_needs_finance_only(penv):
     r = _raise_pr(c, qty="12")
     assert r.status_code == 200, r.text
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    assert re.fullmatch(r"HCSSB-\d{4}-\d{4}-081", pr["reference"])        # continues the Google Sheet (080)
+    assert re.fullmatch(r"HCSSB-\d{4}-\d{4}-085", pr["reference"])        # continues the Google Sheet (084)
     assert pr["department"] == "Finance" and pr["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert [d["name"] for d in pr["documents"]] == ["q1.pdf", "q2.pdf"]
     assert sorted(m[1] for m in penv["pr_sent"] if m[2] == "Reviewer") == ["ravi@x.com", "rita@x.com"]
@@ -372,9 +372,9 @@ def test_admin_deletes_bill_then_pr_and_both_go_from_zoho(penv):
 
 def test_pr_tracking_number_continues_the_sheet_across_entities():
     d = date(2026, 12, 9)
-    assert rules.next_reference([], "HSSB", d) == "HSSB-2026-1209-081"
-    refs = ["HSSB-2026-1209-081", "HNPL-2026-1210-082", "PR-HSSB-2026-0001"]      # old APEX numbers don't count
-    assert rules.next_reference(refs, "DATACRATS", date(2027, 1, 2)) == "DATACRATS-2027-0102-083"
+    assert rules.next_reference([], "HSSB", d) == "HSSB-2026-1209-085"
+    refs = ["HSSB-2026-1209-085", "HNPL-2026-1210-086", "PR-HSSB-2026-0001"]      # old APEX numbers don't count
+    assert rules.next_reference(refs, "DATACRATS", date(2027, 1, 2)) == "DATACRATS-2027-0102-087"
     assert rules.next_reference(["HCI-2027-0301-999"], "HCI", date(2027, 3, 1)) == "HCI-2027-0301-1000"
     assert rules.next_reference([], "HSSB", d, start=0) == "HSSB-2026-1209-001"
 
@@ -416,5 +416,5 @@ def test_pr_export_has_the_sheet_columns(penv):
     rows = list(ws.values)
     assert list(rows[0][:12]) == ["No.", "Tracking Number", "Date Submitted", "Entity", "Country", "Requestor Name",
                                   "Department", "Item / Description", "Quantity", "Currency", "Estimated Cost", "Status"]
-    assert rows[1][0] == 81 and rows[1][3] == "HCSSB" and rows[1][4] == "Malaysia" and rows[1][6] == "Finance"
+    assert rows[1][0] == 85 and rows[1][3] == "HCSSB" and rows[1][4] == "Malaysia" and rows[1][6] == "Finance"
     assert rows[1][8] == 12 and rows[1][10] == 12000
