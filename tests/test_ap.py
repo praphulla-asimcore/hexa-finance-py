@@ -316,7 +316,11 @@ def test_pages_render(env):
     c = _client()
     _submit(c)
     req = env["db"].tables["ap_requests"][0]
-    assert "Vendor Bills" in c.get("/ap").text
+    page = c.get("/ap").text
+    assert "AP – Overheads" in page
+    # Purchase requests are their own module now, not a tab inside AP – Overheads.
+    assert 'hx-get="/ap/pr"' in page                        # sidebar link only
+    assert '<button class="hx-tab' in page and "Purchase requests</button>" not in page
     assert "New vendor bill" in c.get("/ap/new").text
     assert req["reference"] in c.get(f"/ap/{req['id']}").text
     assert c.get(f"/api/ap/requests/{req['id']}/invoice").content == b"%PDF-1.4 x"

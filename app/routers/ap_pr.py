@@ -82,7 +82,7 @@ def _bills_for(db, pr_id: str) -> list:
 
 
 def _render(request: Request, name: str, ctx: dict):
-    ctx = {"request": request, "section": "ap", "fund_types": AP_FUND_TYPES,
+    ctx = {"request": request, "section": "ap_pr", "fund_types": AP_FUND_TYPES,
            "pr_labels": rules.STATUS_LABELS, **ctx}
     if request.headers.get("HX-Request"):
         return templates.TemplateResponse(request, f"ap/{name}.html", ctx)
