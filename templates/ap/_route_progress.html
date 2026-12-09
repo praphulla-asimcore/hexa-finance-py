@@ -1,0 +1,30 @@
+{# Approval route tracker: route = ap_route.progress(request). Empty for requests from before routes. #}
+{% if route %}
+<div class="card apx-steps" style="margin-bottom:16px">
+  {% for s in route %}
+  <div class="apx-step is-{{ s.state }}">
+    <div class="apx-dot">{% if s.state == 'done' %}✓{% elif s.state == 'rejected' %}✕{% else %}{{ loop.index }}{% endif %}</div>
+    <div>
+      <div class="apx-lab">{{ s.label }}</div>
+      <div class="apx-who">{{ s.who }}</div>
+      <div class="apx-when">{% if s.state == 'done' %}Approved {{ (s.at or '')[:16].replace('T',' ') }}{% elif s.state == 'current' %}Waiting{% elif s.state == 'rejected' %}Rejected{% elif s.state == 'cancelled' %}Cancelled{% else %}Next{% endif %}</div>
+    </div>
+  </div>
+  {% if not loop.last %}<div class="apx-bar {% if s.state == 'done' %}is-done{% endif %}"></div>{% endif %}
+  {% endfor %}
+</div>
+<style>
+.apx-steps{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.apx-step{display:flex;gap:10px;align-items:center;min-width:170px}
+.apx-dot{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:13px;
+  background:rgba(148,163,184,.18);color:var(--text-muted);flex:none}
+.apx-step.is-done .apx-dot{background:#16a34a;color:#fff}
+.apx-step.is-current .apx-dot{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;box-shadow:0 0 0 4px rgba(99,102,241,.18)}
+.apx-step.is-rejected .apx-dot{background:#dc2626;color:#fff}
+.apx-lab{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);font-weight:700}
+.apx-who{font-weight:600;font-size:13.5px}
+.apx-when{font-size:12px;color:var(--text-muted)}
+.apx-bar{flex:1;min-width:24px;height:2px;background:rgba(148,163,184,.3);border-radius:2px}
+.apx-bar.is-done{background:#16a34a}
+</style>
+{% endif %}

@@ -7,7 +7,7 @@
       <p class="screen-subtitle">{{ pr.title }} · {{ pr.entity_name or pr.entity }}</p>
     </div>
     <div style="display:flex;gap:8px">
-      {% if pr.status == 'po_issued' %}
+      {% if pr.status == 'po_issued' and can_bill %}
       <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
       {% endif %}
       <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -17,6 +17,7 @@
   {% if pr.status == 'rejected' %}
   <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ pr.rejection_reason }}</div>
   {% endif %}
+  {% include "ap/_route_progress.html" %}
 
   {% if pr.status in ['approved', 'po_failed'] %}
   <div class="card" style="border:1px solid {% if pr.status == 'po_failed' %}#fca5a5;background:#fef2f2{% else %}#c4b5fd;background:#f5f3ff{% endif %};margin-bottom:16px">
@@ -60,10 +61,11 @@
         {% for d in pr.documents %}<a href="/api/ap/pr/{{ pr.id }}/documents/{{ loop.index0 }}" target="_blank">{{ d.name }}</a>{% if not loop.last %} · {% endif %}{% else %}None attached{% endfor %}
         {% if pr.quotes_required %} <span style="color:var(--text-muted)">(policy: {{ pr.quotes_required }})</span>{% endif %}</td></tr>
       {% if pr.single_source_reason %}<tr><td style="color:var(--text-muted)">Single-source reason</td><td style="color:#B45309">{{ pr.single_source_reason }}</td></tr>{% endif %}
-      <tr><td style="color:var(--text-muted)">Approval route</td><td>{% if pr.needs_final %}Reviewer, then final approver{% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
+      <tr><td style="color:var(--text-muted)">Approval route</td><td>{% if pr.approval_route %}{% for st in route %}{{ st.label }}{% if st.step != 'finance' %}: {{ st.who }}{% endif %}{% if not loop.last %} → {% endif %}{% endfor %}{% elif pr.needs_final %}Reviewer, then final approver{% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
       <tr><td style="color:var(--text-muted)">Requested by</td><td>{{ pr.prepared_by_name }} · {{ (pr.created_at or '')[:16].replace('T',' ') }}</td></tr>
       {% if pr.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ pr.reviewer_name }} · {{ (pr.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
-      {% if pr.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ pr.final_approver_name }} · {{ (pr.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if pr.first_approver_name %}<tr><td style="color:var(--text-muted)">1st approval</td><td>{{ pr.first_approver_name }} · {{ (pr.first_approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if pr.final_approver_name %}<tr><td style="color:var(--text-muted)">{{ 'Finance approval' if pr.approval_route else 'Final approval' }}</td><td>{{ pr.final_approver_name }} · {{ (pr.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
       {% if pr.po_issued_by %}<tr><td style="color:var(--text-muted)">PO issued</td><td>{{ pr.po_issued_by }} · {{ (pr.po_issued_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
     </table>
   </div>
@@ -98,7 +100,7 @@
   {% endif %}
 
   <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
-    {% if pr.status in ['pending_review','pending_final','approved','po_failed'] and (user.role == 'admin' or pr.prepared_by_id|string == user.id|string) %}
+    {% if pr.status in ['pending_review','pending_approval','pending_final','approved','po_failed'] and (user.role == 'admin' or pr.prepared_by_id|string == user.id|string) %}
     <button class="btn btn-danger btn-sm" onclick="prAction('/api/ap/pr/{{ pr.id }}/cancel', 'Cancel {{ pr.reference }}?')">Cancel request</button>
     {% endif %}
     {% if pr.status == 'po_issued' and is_finance %}

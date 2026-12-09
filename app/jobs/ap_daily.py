@@ -54,10 +54,10 @@ def run_reminders(db, today: date) -> dict:
         try:
             if t.get("request_id"):
                 req = _first(db, "ap_requests", t["request_id"])
-                if not req or req["status"] not in (rules.PENDING_REVIEW, rules.PENDING_FINAL):
+                if not req or req["status"] != ap_router.route_rules.STEP_STATUS.get(t["approver_role"]):
                     continue
                 ap_router.email_ap_approval(t["approver_email"], t["approver_name"],
-                                            "Reviewer" if t["approver_role"] == "reviewer" else "Final Approver",
+                                            ap_router.route_rules.STEP_LABELS.get(t["approver_role"], "Approver"),
                                             req, f"{APP_URL}/ap/approve/{t['token']}")
                 ap_router._audit(db, req["id"], "AP_REMINDER_SENT", "AP daily job",
                                  meta={"to": t["approver_email"], "role": t["approver_role"]})
@@ -111,7 +111,7 @@ def run_pr_reminders(db, today: date) -> int:
             if not pr or pr["status"] not in pr_rules.PENDING:
                 continue
             pr_router.email_pr_approval(t["approver_email"], t["approver_name"],
-                                        "Reviewer" if t["approver_role"] == "reviewer" else "Final Approver",
+                                        ap_router.route_rules.STEP_LABELS.get(t["approver_role"], "Approver"),
                                         pr, f"{APP_URL}/ap/pr-approve/{t['token']}")
             pr_router._audit(db, pr["id"], "PR_REMINDER_SENT", "AP daily job",
                              meta={"to": t["approver_email"], "role": t["approver_role"]})

@@ -12,11 +12,19 @@ lines / Cr Accounts Payable) with the invoice file attached.
    entity's base currency.
 2. **Duplicate check**: same entity + vendor + invoice number (ignoring spaces,
    dashes and case) can't be raised twice unless the earlier one was rejected or cancelled.
-3. **Approval** (email link → review page → Approve / Reject; a comment is needed to reject):
-   * the entity's reviewer approves every request;
-   * the final approver is needed only when the bill, in base currency, is **above**
-     `AP_FINAL_APPROVAL_LIMIT[entity]` (`app/config.py`);
-   * no limit set, or no reviewer for the entity (HNPL, PTHIT) → final approver always.
+3. **Approval** (email link → review page → Approve / Reject; a comment is needed to reject),
+   along the route chosen on the form (`app/services/ap_route.py`):
+   * **Reviewer → 1st Approver → Finance Approval.** The preparer picks the reviewer and the
+     1st approver from the lists admins keep in **AP → Approvers** (table `ap_approvers`,
+     per entity or for all entities). Finance Approval goes to every finance approver of
+     the entity; the first to act decides and the other links are withdrawn.
+   * A bill against an approved PR's PO is raised by the entity's **Finance Executive**
+     (the Finance Executive list in AP → Approvers; an admin may too). Within the PO →
+     **Finance Approval only** (the spend was approved on the PR). Over the PO → the full route.
+   * Nobody approves their own request or takes two steps on one; empty lists block
+     submission with "ask an admin". A rejection at any step withdraws the other links.
+   * Requests raised before routes existed (no `approval_route`) finish on the old flow:
+     the entity reviewer, then the final approver above `AP_FINAL_APPROVAL_LIMIT`.
 4. **Zoho**: Open Bill — Bill# = vendor invoice no., Ref# = AP reference
    (`AP-<ENTITY>-<YEAR>-<NNNN>`), notes carry the approval chain. If Zoho refuses,
    the request shows *Zoho bill failed* with the error and finance can **Retry**.
@@ -24,7 +32,8 @@ lines / Cr Accounts Payable) with the invoice file attached.
 
 ## Roles
 * `ap_preparer` — new invite role: sees only Vendor Bills, and only their own requests.
-* admin / preparer / approver / reviewer can also raise; admin / preparer / approver can retry.
+* admin / preparer / approver / reviewer can also raise; admin / preparer / approver (finance)
+  can retry; bills against a PO are raised by the entity's Finance Executive (or an admin).
 * Preparer or admin can cancel while it waits for approval (the email link stops working).
 
 ## Payments (Phase 2) — `/ap/payments`
@@ -109,7 +118,10 @@ overdue, payments to approve and approved batches past their payout date.
 
 ## Go-live checklist (at the end)
 * Run `db/ap_bills.sql` on the production database (ap_requests, ap_approval_tokens,
-  ap_audit_log, ap_payment_batches, ap_vendor_banks, ap_recurring).
+  ap_audit_log, ap_payment_batches, ap_vendor_banks, ap_recurring), then
+  `db/ap_approval_routes.sql` (ap_approvers, route columns).
+* Fill in AP → Approvers: Finance Executives, reviewers and 1st approvers per entity
+  (nothing can be submitted without them), and the finance approvers.
 * Level of authority: `AP_FINAL_APPROVAL_LIMIT` per entity, `REVIEWER_BY_ENTITY`,
   `AP_PAYMENT_APPROVER` (`app/config.py`).
 * `ANTHROPIC_API_KEY` in Vercel to switch invoice reading on.
@@ -126,21 +138,21 @@ overdue, payments to approve and approved batches past their payout date.
 
 ## Purchase requests (PR → PO → bill)
 
-For new purchases, approval comes **before** buying (Vendor Bills → Purchase requests, `/ap/pr`).
+For new purchases, approval comes **before** buying (AP – PR in the sidebar, `/ap/pr`).
 
 1. **Raise a PR**: entity, what is being bought, needed-by date, fund type, justification,
    items (account, description, quantity, unit price, tax), quotations (several files).
    The vendor is optional; without one the requester chooses the currency.
-2. **Approval**: same route and limits as bills (entity reviewer; final approver above
-   `AP_FINAL_APPROVAL_LIMIT`), on the PR's estimated total in base currency.
+2. **Approval**: the requester picks the Reviewer and the 1st Approver; then Finance
+   Approval (the same route and lists as bills).
    Quotations required by amount: `AP_PR_QUOTE_BANDS`; fewer needs a single-source reason.
 3. **Purchase Order in Zoho**: on final approval APEX creates the PO (Ref# = PR reference),
    marks it issued (Open) and attaches the quotations. No vendor on the PR → finance chooses
    one (same currency) and presses *Issue purchase order*. A refused PO can be retried.
 4. **Bill against the PO**: on the bill form pick the PO (lines prefill). APEX checks the
    invoice total against what is left on the PO (`AP_PO_TOLERANCE_PCT`, default 5%).
-   Matched → reviewer approval only (`AP_PO_MATCHED_REVIEWER_ONLY`); over → full approval
-   with the overrun shown. The Zoho bill is linked to the PO (`purchaseorder_ids`).
+   The entity's Finance Executive raises it. Matched → Finance Approval only; over → the full route (reviewer and
+   1st approver picked on the form) with the overrun shown. The Zoho bill is linked to the PO (`purchaseorder_ids`).
 5. **Closing**: the PR closes itself when bills in Zoho cover the PO; finance can close it
    early (delivered short) with a reason.
 

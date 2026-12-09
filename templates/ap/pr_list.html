@@ -2,21 +2,20 @@
 <div class="pf-screen fade-in">
   <div class="pf-list-header">
     <div>
-      <h1 class="screen-title">Purchase Requests</h1>
-      <p class="screen-subtitle">Approval to spend before buying. Once approved, APEX issues the Purchase Order in Zoho, and the vendor's invoice is raised against it.</p>
+      <h1 class="screen-title">AP – PR</h1>
+      <p class="screen-subtitle">Purchase requests: approval to spend before buying. Once approved, APEX issues the Purchase Order in Zoho, and the vendor's invoice is raised against it.</p>
     </div>
     {% if user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
-    <button class="btn btn-primary" hx-get="/ap/pr/new" hx-target="#main-content" hx-push-url="true">New purchase request</button>
+    <button class="btn btn-primary" hx-get="/ap/pr/new" hx-target="#main-content" hx-push-url="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>New purchase request</button>
     {% endif %}
   </div>
 
-  {% set tab = 'pr' %}{% include "ap/_tabs.html" %}
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px">
-    <button class="btn btn-sm {% if not status %}btn-primary{% else %}btn-secondary{% endif %}"
+  <div class="hx-chips">
+    <button class="hx-chip {% if not status %}is-active{% endif %}"
       hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">All</button>
     {% for key, lab in pr_labels.items() %}
-    <button class="btn btn-sm {% if status == key %}btn-primary{% else %}btn-secondary{% endif %}"
-      hx-get="/ap/pr?status={{ key }}" hx-target="#main-content" hx-push-url="true">{{ lab[0] }}</button>
+    <button class="hx-chip {% if status == key %}is-active{% endif %}"
+      hx-get="/ap/pr?status={{ key }}" hx-target="#main-content" hx-push-url="true"><span class="hx-chip-dot"></span>{{ lab[0] }}</button>
     {% endfor %}
   </div>
 

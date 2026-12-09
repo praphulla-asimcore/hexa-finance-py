@@ -419,10 +419,15 @@ async def _post(org_id: str, path: str, payload: dict) -> dict:
 
 
 async def fetch_taxes(org_id: str) -> list[dict]:
-    """Active taxes of the org: [{id, name, rate}] (AP bill lines)."""
-    data = await _get(org_id, "/settings/taxes")
-    return [{"id": t["tax_id"], "name": t.get("tax_name", ""), "rate": float(t.get("tax_percentage") or 0)}
-            for t in data.get("taxes", []) if not t.get("is_inactive") and t.get("status", "active") == "active"]
+    """Active taxes of the org: [{id, name, rate}] (AP bill lines), by name.
+    Zoho sends status "Active" (capitalised). Its "[Shipping Charge] …" taxes
+    apply to shipping on sales, never to a vendor bill line, so they are left out."""
+    data = await _get(org_id, "/settings/taxes", {"per_page": 200})
+    out = [{"id": t["tax_id"], "name": t.get("tax_name", ""), "rate": float(t.get("tax_percentage") or 0)}
+           for t in data.get("taxes", [])
+           if not t.get("is_inactive") and str(t.get("status") or "active").lower() == "active"
+           and not str(t.get("tax_name", "")).startswith("[Shipping Charge]")]
+    return sorted(out, key=lambda t: (t["name"].lower(), t["rate"]))
 
 
 async def fetch_tags_with_options(org_id: str) -> list[dict]:

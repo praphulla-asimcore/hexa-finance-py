@@ -1,10 +1,16 @@
+{# AP – Overheads sections. Purchase requests are their own module (AP – PR) in the sidebar. #}
 {% set fin = user.role in ['admin','preparer','approver'] %}
-<div style="display:flex;gap:8px;margin:0 0 16px;flex-wrap:wrap">
-  <button class="btn btn-sm {% if tab == 'bills' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Bills</button>
-  <button class="btn btn-sm {% if tab == 'pr' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Purchase requests</button>
-  <button class="btn btn-sm {% if tab == 'recurring' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/recurring" hx-target="#main-content" hx-push-url="true">Recurring</button>
+{% macro aptab(key, url, label, icon) -%}
+<button class="hx-tab {% if tab == key %}is-active{% endif %}" hx-get="{{ url }}" hx-target="#main-content" hx-push-url="true">
+  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{{ icon|safe }}</svg>{{ label }}
+</button>
+{%- endmacro %}
+<nav class="hx-tabs">
+  {{ aptab('bills', '/ap', 'Bills', '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>') }}
+  {{ aptab('recurring', '/ap/recurring', 'Recurring', '<path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>') }}
   {% if fin %}
-  <button class="btn btn-sm {% if tab == 'payments' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/payments" hx-target="#main-content" hx-push-url="true">Unpaid &amp; payments</button>
-  <button class="btn btn-sm {% if tab == 'banks' %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/vendor-banks" hx-target="#main-content" hx-push-url="true">Vendor banks</button>
+  {{ aptab('payments', '/ap/payments', 'Unpaid & payments', '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>') }}
+  {{ aptab('banks', '/ap/vendor-banks', 'Vendor banks', '<path d="M3 21h18M3 10h18M5 6l7-3 7 3M4 10v11M20 10v11M8 14v3M12 14v3M16 14v3"/>') }}
+  {{ aptab('approvers', '/ap/approvers', 'Approvers', '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M16 11l2 2 4-4"/>') }}
   {% endif %}
-</div>
+</nav>

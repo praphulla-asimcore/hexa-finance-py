@@ -23,6 +23,7 @@
   {% if req.status == 'rejected' %}
   <div class="card" style="border:1px solid #fca5a5;background:#fef2f2;margin-bottom:16px"><b>Rejected</b> — {{ req.rejection_reason }}</div>
   {% endif %}
+  {% include "ap/_route_progress.html" %}
 
   <div class="card" style="margin-bottom:16px">
     <table class="bene-table">
@@ -49,10 +50,12 @@
       <tr><td style="color:var(--text-muted)">Contract on file</td><td>{{ req.contract_on_file }}</td></tr>
       <tr><td style="color:var(--text-muted)">Vendor registration form</td><td>{{ req.vendor_registration }}</td></tr>
       <tr><td style="color:var(--text-muted)">Approval route</td><td>
-        {% if req.needs_final %}Reviewer, then final approver{% elif req.po_match and req.po_match.status == 'matched' %}Reviewer only (matched to an approved PO){% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
+        {% if req.approval_route %}{% for st in route %}{{ st.label }}{% if st.step != 'finance' %}: {{ st.who }}{% endif %}{% if not loop.last %} → {% endif %}{% endfor %}{% if req.approval_route.steps == ['finance'] %} (matched to an approved PO){% endif %}
+        {% elif req.needs_final %}Reviewer, then final approver{% elif req.po_match and req.po_match.status == 'matched' %}Reviewer only (matched to an approved PO){% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
       <tr><td style="color:var(--text-muted)">Prepared by</td><td>{{ req.prepared_by_name }}</td></tr>
       {% if req.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ req.reviewer_name }} · {{ (req.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
-      {% if req.final_approver_name %}<tr><td style="color:var(--text-muted)">Final approval</td><td>{{ req.final_approver_name }} · {{ (req.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if req.first_approver_name %}<tr><td style="color:var(--text-muted)">1st approval</td><td>{{ req.first_approver_name }} · {{ (req.first_approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
+      {% if req.final_approver_name %}<tr><td style="color:var(--text-muted)">{{ 'Finance approval' if req.approval_route else 'Final approval' }}</td><td>{{ req.final_approver_name }} · {{ (req.approved_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
       {% if req.zoho_bill_number %}<tr><td style="color:var(--text-muted)">Zoho Bill</td><td><b>{{ req.zoho_bill_number }}</b> (Open)</td></tr>{% endif %}
       {% if req.payment_batch_ref %}<tr><td style="color:var(--text-muted)">Payment</td><td>{% if req.status == 'paid' %}Paid {{ (req.paid_at or '')[:10] }} · {% else %}Scheduled · {% endif %}
         {% if user.role in ['admin','preparer','approver'] %}<a href="#" hx-get="/ap/payments/{{ req.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ req.payment_batch_ref }}</a>{% else %}{{ req.payment_batch_ref }}{% endif %}</td></tr>{% endif %}
@@ -71,7 +74,7 @@
     </table>
   </div>
 
-  {% if req.status in ['pending_review','pending_final'] and (user.role == 'admin' or req.prepared_by_id|string == user.id|string) %}
+  {% if req.status in ['pending_review','pending_approval','pending_final'] and (user.role == 'admin' or req.prepared_by_id|string == user.id|string) %}
   <button class="btn btn-danger btn-sm" style="margin-bottom:16px" onclick="apAction('/api/ap/requests/{{ req.id }}/cancel', 'Cancel {{ req.reference }}?')">Cancel request</button>
   {% endif %}
 

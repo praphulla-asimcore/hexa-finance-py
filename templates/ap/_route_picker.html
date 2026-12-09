@@ -1,0 +1,67 @@
+{# Approval route picker for the bill and PR forms. Set `rp` (id prefix) before including.
+   The form fills it with apxRouteFill(rp, approvers) after loading the entity (/api/ap/setup). #}
+<section class="apf-sec" id="{{ rp }}-route">
+  <div class="apf-sec-h"><div class="apf-num">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M16 11l2 2 4-4"/></svg></div>
+    <div><h3>Approval route</h3><p>Choose who reviews and who approves. Finance approves last.</p></div></div>
+  <div id="{{ rp }}-route-full">
+    <div class="apx-flow"><span>1 · Reviewer</span>→<span>2 · 1st Approver</span>→<span>3 · Finance Approval</span></div>
+    <div class="apf-grid">
+      <div class="apf-field"><label>Reviewer</label>
+        <select name="reviewer_id" id="{{ rp }}-reviewer" disabled><option value="">Choose the entity first</option></select></div>
+      <div class="apf-field"><label>1st Approver</label>
+        <select name="approver_id" id="{{ rp }}-approver" disabled><option value="">Choose the entity first</option></select></div>
+    </div>
+  </div>
+  <div id="{{ rp }}-route-fin" class="apx-flow" style="display:none"><span>Finance Approval only</span>
+    <em>Within an approved purchase order, the spend was already approved on the PR.</em></div>
+  <div class="hint" id="{{ rp }}-route-finance" style="margin-top:8px"></div>
+</section>
+<style>
+.apx-flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px;color:var(--text-muted);font-size:12px}
+.apx-flow span{padding:4px 11px;border-radius:999px;background:rgba(99,102,241,.1);color:#4f46e5;font-weight:600}
+.apx-flow em{font-style:normal}
+</style>
+<script>
+(function () {
+  if (window.apxRouteFill) return;
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const S = {};
+  function opts(list, what) {
+    if (!list || !list.length) return `<option value="">No ${what} set up for this entity</option>`;
+    return `<option value="">Choose the ${what}…</option>` + list.map(p =>
+      `<option value="${esc(p.id)}">${esc(p.name)}${p.entity === '*' ? '' : ' · ' + esc(p.entity)}</option>`).join('');
+  }
+  window.apxRouteFill = function (rp, a) {
+    S[rp] = {data: a || null, financeOnly: S[rp] ? S[rp].financeOnly : false};
+    const rv = document.getElementById(rp + '-reviewer'), ap = document.getElementById(rp + '-approver');
+    const keep = [rv.value, ap.value];
+    if (!a) {
+      rv.innerHTML = ap.innerHTML = '<option value="">Choose the entity first</option>';
+      rv.disabled = ap.disabled = true;
+    } else {
+      rv.innerHTML = opts(a.reviewer, 'reviewer'); ap.innerHTML = opts(a.approver, '1st approver');
+      rv.disabled = !a.reviewer.length; ap.disabled = !a.approver.length;
+      if (a.reviewer.some(p => p.id === keep[0])) rv.value = keep[0];
+      if (a.approver.some(p => p.id === keep[1])) ap.value = keep[1];
+    }
+    const fin = document.getElementById(rp + '-route-finance');
+    fin.textContent = !a ? '' : a.finance.length
+      ? 'Finance Approval: ' + a.finance.map(f => f.name).join(' or ') + ' (the first to act decides)'
+      : 'No finance approver is set up for this entity: ask an admin (AP → Approvers)';
+  };
+  window.apxRouteMode = function (rp, financeOnly) {
+    S[rp] = S[rp] || {data: null};
+    S[rp].financeOnly = !!financeOnly;
+    document.getElementById(rp + '-route-full').style.display = financeOnly ? 'none' : '';
+    document.getElementById(rp + '-route-fin').style.display = financeOnly ? 'flex' : 'none';
+  };
+  // [label, done] for the form's checklist
+  window.apxRouteCheck = function (rp) {
+    const s = S[rp] || {};
+    if (s.financeOnly) return ['Approval route (finance only)', !!(s.data && s.data.finance.length)];
+    const rv = document.getElementById(rp + '-reviewer').value, ap = document.getElementById(rp + '-approver').value;
+    return ['Reviewer and 1st approver chosen', !!(rv && ap)];
+  };
+})();
+</script>

@@ -7,7 +7,7 @@ import pytest
 from app.services import invoice_reader as ir
 from app.services.pdf import build_ap_batch_pdf, build_ap_request_pdf
 
-from test_ap import VENDORS, _client, _submit, _token, env  # noqa: F401  (fixture)
+from test_ap import VENDORS, _approve_all, _client, _submit, _token, env  # noqa: F401  (fixture)
 
 READ = {"vendor_name": "ACME SUPPLIES SDN. BHD.", "vendor_registration_no": "", "invoice_number": "INV-001",
         "invoice_date": "2026-12-01", "due_date": "2026-12-31", "currency": "MYR", "subtotal": 4716.98,
@@ -83,8 +83,9 @@ def test_reader_failure_never_blocks_submission(env, reader):
 def test_audit_pdfs(env, reader):
     c = _client()
     _submit(c)
-    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    _approve_all(env, c)
     req = env["db"].tables["ap_requests"][0]
+    assert req["first_approver_name"] == "Adam Approver"
     r = c.get(f"/api/ap/requests/{req['id']}/audit.pdf")
     assert r.status_code == 200 and r.content[:4] == b"%PDF"
     batch = {"reference": "APPAY-HCSSB-2026-0001", "entity": "HCSSB", "payout_date": "2026-12-10",

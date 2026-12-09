@@ -1,15 +1,14 @@
 """Purchase requests (PR → PO → bill) — rules only, no DB or Zoho calls.
 
-A PR asks for approval to spend *before* buying. It is approved like a bill
-(app/services/ap.py: the entity's reviewer, then the final approver above the
-entity's limit), and on approval APEX creates the Purchase Order in the
-entity's Zoho Books. If no vendor was chosen on the PR, finance picks one and
+A PR asks for approval to spend *before* buying. The requester picks the
+Reviewer and the 1st Approver, then finance approves (app/services/ap_route.py),
+and on approval APEX creates the Purchase Order in the entity's Zoho Books. If no vendor was chosen on the PR, finance picks one and
 issues the PO afterwards.
 
 The vendor's invoice is then raised as a bill *against the PO*: APEX checks it
-against what is left on the PO (AP_PO_TOLERANCE_PCT). A matched bill needs
-only the reviewer (AP_PO_MATCHED_REVIEWER_ONLY), because the spend was already
-approved; a bill over the PO goes through the full approval with the overrun
+against what is left on the PO (AP_PO_TOLERANCE_PCT). Finance raises it; a
+matched bill needs Finance Approval only, because the spend was already
+approved; a bill over the PO goes through the full route with the overrun
 shown. Bills above AP_PR_REQUIRED_ABOVE must be raised against a PO.
 """
 import re
@@ -25,6 +24,7 @@ MIN_TITLE_CHARS = 5
 
 # Statuses
 PENDING_REVIEW = bills.PENDING_REVIEW
+PENDING_APPROVAL = bills.PENDING_APPROVAL
 PENDING_FINAL = bills.PENDING_FINAL
 APPROVED = "approved"          # approved, PO not issued yet (no vendor chosen, or waiting for finance)
 PO_FAILED = "po_failed"        # approved, but Zoho refused the PO — retry
@@ -32,11 +32,12 @@ PO_ISSUED = "po_issued"        # open PO in Zoho: bills can be raised against it
 CLOSED = "closed"              # fully billed, or closed by finance
 REJECTED = bills.REJECTED
 CANCELLED = bills.CANCELLED
-PENDING = {PENDING_REVIEW, PENDING_FINAL}
+PENDING = bills.PENDING_STATUSES
 
 STATUS_LABELS = {
     PENDING_REVIEW: ("Pending reviewer", "warning"),
-    PENDING_FINAL: ("Pending final approver", "warning"),
+    PENDING_APPROVAL: ("Pending 1st approver", "warning"),
+    PENDING_FINAL: ("Pending finance approval", "warning"),
     APPROVED: ("Approved — PO to issue", "info"),
     PO_FAILED: ("Approved — Zoho PO failed", "danger"),
     PO_ISSUED: ("PO issued", "success"),
@@ -209,7 +210,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
 def po_payload(pr: dict, vendor_id: str, today: date) -> dict:
     """The Zoho Purchase Order for an approved PR: the PR reference as Ref#."""
     approvals = " → ".join(n for n in (pr.get("prepared_by_name"), pr.get("reviewer_name"),
-                                       pr.get("final_approver_name")) if n)
+                                       pr.get("first_approver_name"), pr.get("final_approver_name")) if n)
     tags = [{"tag_id": t["tag_id"], "tag_option_id": t["option_id"]} for t in pr.get("tags") or []]
     items = []
     for l in pr["lines"]:
