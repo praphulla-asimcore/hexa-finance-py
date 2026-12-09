@@ -110,3 +110,22 @@ def test_resubmit_rejected_reuses_invoice(zoho_setup):
     assert new["resubmitted_from"] == old["id"] and old["resubmitted_as"] == new["id"]
     assert new["document_hash"] == old["document_hash"]
     assert _post(c, resubmit_of=old["id"]).status_code == 409          # only once
+
+
+def test_fetch_taxes_keeps_zoho_active_taxes(monkeypatch):
+    """Zoho sends status "Active" (capitalised): every active tax must reach the form."""
+    import asyncio
+    from app.services import zoho
+
+    async def fake_get(org_id, path, params=None):
+        assert path == "/settings/taxes"
+        return {"taxes": [
+            {"tax_id": "1", "tax_name": "VAT", "tax_percentage": 13, "status": "Active", "is_inactive": False},
+            {"tax_id": "2", "tax_name": "SST", "tax_percentage": 8, "status": "Active"},
+            {"tax_id": "3", "tax_name": "Old", "tax_percentage": 6, "status": "Inactive"},
+            {"tax_id": "4", "tax_name": "Gone", "tax_percentage": 5, "status": "Active", "is_inactive": True},
+            {"tax_id": "5", "tax_name": "[Shipping Charge] Sales Tax", "tax_percentage": 0, "status": "Active"},
+        ]}
+    monkeypatch.setattr(zoho, "_get", fake_get)
+    assert asyncio.run(zoho.fetch_taxes("org")) == [{"id": "2", "name": "SST", "rate": 8.0},
+                                                    {"id": "1", "name": "VAT", "rate": 13.0}]
