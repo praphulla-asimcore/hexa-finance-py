@@ -2,6 +2,7 @@
 Run: python -m pytest tests/test_ap_pr.py
 """
 import json
+import re
 from datetime import date
 
 import pytest
@@ -19,7 +20,7 @@ QUOTE = {"data": b"%PDF-1.4 quote", "name": "quote.pdf", "mime": "application/pd
 
 def _form(**kw):
     f = {"entity": "HCSSB", "title": "Five laptops for the payroll team", "vendor_id": "V1", "currency": "",
-         "needed_by": "2026-12-20", "fund_type": "operational",
+         "needed_by": "2026-12-20", "fund_type": "operational", "department": "finance",
          "business_purpose": "New payroll analysts start in January and need laptops",
          "exchange_rate": "", "single_source_reason": "",
          "lines": [{"account_id": "A2", "description": "Laptop 14in", "quantity": "5", "rate": "1,000"}]}
@@ -196,7 +197,8 @@ def test_pr_route_issues_po_then_matched_bill_needs_finance_only(penv):
     r = _raise_pr(c, qty="12")
     assert r.status_code == 200, r.text
     pr = penv["db"].tables["ap_purchase_requests"][0]
-    assert pr["reference"].startswith("PR-HCSSB-") and pr["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
+    assert re.fullmatch(r"HCSSB-\d{4}-\d{4}-085", pr["reference"])        # continues the Google Sheet (084)
+    assert pr["department"] == "Finance" and pr["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert [d["name"] for d in pr["documents"]] == ["q1.pdf", "q2.pdf"]
     assert sorted(m[1] for m in penv["pr_sent"] if m[2] == "Reviewer") == ["ravi@x.com", "rita@x.com"]
 
@@ -366,3 +368,53 @@ def test_admin_deletes_bill_then_pr_and_both_go_from_zoho(penv):
     assert penv["deleted_pos"] == ["PO1"] and pr["status"] == rules.DELETED
     assert pr["reference"] not in admin.get("/ap/pr").text
     assert "PR_DELETED" in [e["event_type"] for e in penv["db"].tables["ap_audit_log"]]
+
+
+def test_pr_tracking_number_continues_the_sheet_across_entities():
+    d = date(2026, 12, 9)
+    assert rules.next_reference([], "HSSB", d) == "HSSB-2026-1209-085"
+    refs = ["HSSB-2026-1209-085", "HNPL-2026-1210-086", "PR-HSSB-2026-0001"]      # old APEX numbers don't count
+    assert rules.next_reference(refs, "DATACRATS", date(2027, 1, 2)) == "DATACRATS-2027-0102-087"
+    assert rules.next_reference(["HCI-2027-0301-999"], "HCI", date(2027, 3, 1)) == "HCI-2027-0301-1000"
+    assert rules.next_reference([], "HSSB", d, start=0) == "HSSB-2026-1209-001"
+
+
+def test_pr_needs_a_department():
+    clean, errors = _validate(_form(department=""))
+    assert clean is None and "Choose your department" in errors
+    clean, errors = _validate(_form(department="Marketing"))
+    assert "Choose your department" in errors
+    clean, errors = _validate(_form(department="hr  department"))
+    assert not errors and clean["department"] == "HR Department"
+
+
+def test_pr_number_uses_the_entitys_own_date():
+    from datetime import datetime, timezone
+    from unittest import mock
+    from app.routers import ap_pr as r
+    # 19:00 UTC on 9 Dec: the server's date is the 9th, but it is already the 10th in Asia
+    fixed = datetime(2026, 12, 9, 19, 0, tzinfo=timezone.utc)
+
+    class FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+    with mock.patch.object(r, "datetime", FakeDT):
+        assert r.local_today("HNPL") == date(2026, 12, 10)
+        assert r.local_today("HSSB") == date(2026, 12, 10)       # +8
+        assert r.local_today("PTHIT") == date(2026, 12, 10)      # +7 → 02:00
+
+
+def test_pr_export_has_the_sheet_columns(penv):
+    c = _client()
+    _raise_pr(c, qty="12")
+    r = c.get("/api/ap/pr/export.xlsx")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/vnd.openxmlformats")
+    from io import BytesIO
+    from openpyxl import load_workbook
+    ws = load_workbook(BytesIO(r.content)).active
+    rows = list(ws.values)
+    assert list(rows[0][:12]) == ["No.", "Tracking Number", "Date Submitted", "Entity", "Country", "Requestor Name",
+                                  "Department", "Item / Description", "Quantity", "Currency", "Estimated Cost", "Status"]
+    assert rows[1][0] == 85 and rows[1][3] == "HCSSB" and rows[1][4] == "Malaysia" and rows[1][6] == "Finance"
+    assert rows[1][8] == 12 and rows[1][10] == 12000

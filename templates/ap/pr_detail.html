@@ -55,6 +55,7 @@
         {% if pr.tax_total %} (tax {{ money(pr.currency, pr.tax_total) }}){% endif %}
         {% if pr.exchange_rate %} · rate {{ pr.exchange_rate }} → {{ money(base_currency, pr.total_base) }}{% endif %}</td></tr>
       <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(pr.fund_type, pr.fund_type) }}</td></tr>
+      {% if pr.department %}<tr><td style="color:var(--text-muted)">Department</td><td>{{ pr.department }}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Justification</td><td>{{ pr.business_purpose }}</td></tr>
       {% if pr.tags %}<tr><td style="color:var(--text-muted)">Reporting tags</td><td>{% for t in pr.tags %}{{ t.tag_name }}: {{ t.option_name }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Quotations</td><td>

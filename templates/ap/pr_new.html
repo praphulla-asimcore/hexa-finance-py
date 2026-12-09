@@ -37,6 +37,10 @@
               <select name="fund_type"><option value="">Choose…</option>
                 {% for k, v in fund_types.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
               </select></div>
+            <div class="apf-field"><label>Department</label>
+              <select name="department"><option value="">Choose…</option>
+                {% for d in departments %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
+              </select></div>
           </div>
           <div class="apf-field" style="margin-top:16px"><label>Business justification <span class="apf-count" id="pr-purpose-count">0 / 30</span></label>
             <textarea name="business_purpose" rows="3" placeholder="Why it is needed, who it is for, what happens without it"></textarea></div>
@@ -245,7 +249,7 @@
     const items = [
       ['Entity', !!$('pr-entity').value],
       ['What you are buying', len('title') >= 5],
-      ['Needed-by date and fund type', !!(form.needed_by.value && form.fund_type.value)],
+      ['Needed-by date, fund type and department', !!(form.needed_by.value && form.fund_type.value && form.department.value)],
       ['Business justification (30+ characters)', p >= 30],
       ['Items with account, description, quantity and price', ls.length > 0 && ls.every(l => l.account_id && l.description.trim() && num(l.quantity) > 0 && num(l.rate) > 0)],
     ];
