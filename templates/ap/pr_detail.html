@@ -7,7 +7,7 @@
       <p class="screen-subtitle">{{ pr.title }} · {{ pr.entity_name or pr.entity }}</p>
     </div>
     <div style="display:flex;gap:8px">
-      {% if pr.status == 'po_issued' and is_finance %}
+      {% if pr.status == 'po_issued' and can_bill %}
       <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
       {% endif %}
       <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>

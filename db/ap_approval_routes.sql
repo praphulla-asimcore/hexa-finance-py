@@ -6,7 +6,7 @@
 create table if not exists ap_approvers (
     id          uuid primary key default gen_random_uuid(),
     entity      text not null,              -- entity code (HSSB …), or '*' for every entity
-    step        text not null,              -- reviewer | approver | finance
+    step        text not null,              -- reviewer | approver | finance, or executive (raises bills against a PO)
     name        text not null,
     email       text not null,
     active      boolean not null default true,
@@ -28,8 +28,4 @@ alter table ap_purchase_requests add column if not exists approval_route jsonb;
 alter table ap_purchase_requests add column if not exists first_approver_name text;
 alter table ap_purchase_requests add column if not exists first_approved_at timestamptz;
 
--- Finance Approval starts with the current final approver for every entity;
--- admins change the lists in APEX.
-insert into ap_approvers (entity, step, name, email, created_by)
-select '*', 'finance', 'Praphulla Subedi', 'praphulla@hexamatics.com', 'setup'
-where not exists (select 1 from ap_approvers where step = 'finance');
+-- The lists themselves are kept by admins in APEX (AP → Approvers).

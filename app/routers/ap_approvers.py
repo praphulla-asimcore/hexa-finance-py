@@ -32,7 +32,7 @@ async def approvers_page(request: Request):
     rows = sorted(db.from_("ap_approvers").select("*").eq("active", True).execute().data or [],
                   key=lambda r: (r.get("entity") != route_rules.ALL_ENTITIES, r.get("entity") or "",
                                  (r.get("name") or "").lower()))
-    by_step = {s: [r for r in rows if r.get("step") == s] for s in route_rules.STEPS}
+    by_step = {s: [r for r in rows if r.get("step") == s] for s in route_rules.LIST_KINDS}
     users = []
     if user.get("role") == "admin":
         users = [u for u in db.from_("users").select("name,email,status").execute().data or []
@@ -50,8 +50,8 @@ async def approver_add(request: Request, entity: str = Form(""), step: str = For
     errors = []
     if entity != route_rules.ALL_ENTITIES and entity not in ORGS:
         errors.append("Choose an entity, or All entities")
-    if step not in route_rules.STEPS:
-        errors.append("Choose the step: Reviewer, 1st Approver or Finance Approval")
+    if step not in route_rules.LIST_KINDS:
+        errors.append("Choose the list: Finance Executive, Reviewer, 1st Approver or Finance Approval")
     if len(name) < 2:
         errors.append("Enter the person's name")
     if not EMAIL_RE.match(email):

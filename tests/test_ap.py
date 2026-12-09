@@ -38,6 +38,7 @@ APPROVER_ROWS = [
     {"id": "rv2", "entity": "HCSSB", "step": "reviewer", "name": "Ravi Reviewer", "email": "ravi@x.com", "active": True},
     {"id": "ap1", "entity": "*", "step": "approver", "name": "Adam Approver", "email": "adam@x.com", "active": True},
     {"id": "fn1", "entity": "*", "step": "finance", "name": "Fiona Finance", "email": "fiona@x.com", "active": True},
+    {"id": "ex1", "entity": "HCSSB", "step": "executive", "name": "U1", "email": "u1@x.com", "active": True},
 ]
 
 

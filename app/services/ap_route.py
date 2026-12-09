@@ -22,6 +22,8 @@ before routes existed have none and finish on the old reviewer / final flow.
 from app.services.ap import PENDING_APPROVAL, PENDING_FINAL, PENDING_REVIEW
 
 REVIEWER, APPROVER, FINANCE = "reviewer", "approver", "finance"
+EXECUTIVE = "executive"                      # Finance Executive: raises bills against a PO (not an approval step)
+LIST_KINDS = (EXECUTIVE, REVIEWER, APPROVER, FINANCE)
 LEGACY_FINAL = "final"                       # tokens of requests from before routes
 STEPS = (REVIEWER, APPROVER, FINANCE)
 FULL_ROUTE = [REVIEWER, APPROVER, FINANCE]
@@ -29,7 +31,7 @@ FINANCE_ONLY = [FINANCE]
 ALL_ENTITIES = "*"
 
 STEP_LABELS = {REVIEWER: "Reviewer", APPROVER: "1st Approver", FINANCE: "Finance Approval",
-               LEGACY_FINAL: "Final Approver"}
+               LEGACY_FINAL: "Final Approver", EXECUTIVE: "Finance Executive"}
 STEP_STATUS = {REVIEWER: PENDING_REVIEW, APPROVER: PENDING_APPROVAL, FINANCE: PENDING_FINAL,
                LEGACY_FINAL: PENDING_FINAL}
 # What each step writes on the request when it approves.
@@ -56,6 +58,13 @@ def eligible(rows: list, entity: str, step: str, exclude=()) -> list:
             out.append({"id": str(r.get("id")), "name": r.get("name") or r.get("email"), "email": r.get("email"),
                         "entity": r.get("entity")})
     return out
+
+
+def may_bill_po(rows: list, entity: str, user: dict) -> bool:
+    """Bills against a PO are raised by the entity's Finance Executives (or an admin)."""
+    if user.get("role") == "admin":
+        return True
+    return any(_email(p["email"]) == _email(user.get("email")) for p in eligible(rows, entity, EXECUTIVE))
 
 
 def options(rows: list, entity: str, preparer_email: str) -> dict:

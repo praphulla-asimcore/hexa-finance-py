@@ -312,9 +312,9 @@ async def ap_create(
             vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
-    if pr_id.strip() and user.get("role") not in FINANCE_ROLES:
-        return JSONResponse({"errors": ["Bills against a purchase order are raised by finance: send the invoice "
-                                        "to the finance team"]}, status_code=403)
+    if pr_id.strip() and not route_rules.may_bill_po(approver_rows(db), entity, user):
+        return JSONResponse({"errors": [f"Bills against a purchase order are raised by {(entity or '').upper()}'s "
+                                        "Finance Executive: send them the invoice"]}, status_code=403)
     errors = _link_po(db, clean, pr_id.strip())
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)

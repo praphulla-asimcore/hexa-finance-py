@@ -240,15 +240,18 @@ def test_bill_over_po_goes_through_full_route(penv):
     assert pr["status"] == rules.PO_ISSUED
 
 
-def test_only_finance_raises_bills_against_a_po(penv):
+def test_only_the_entitys_finance_executive_raises_bills_against_a_po(penv):
     c = _client()
     _raise_pr(c)
     pr = penv["db"].tables["ap_purchase_requests"][0]
     _approve_pr(penv)
-    staff = _client("ap_preparer", "staff")
-    assert staff.get("/api/ap/pr/open?entity=HCSSB").json()["pos"] == []
-    r = _bill_against(staff, pr["id"], "1000")
-    assert r.status_code == 403 and "raised by finance" in r.text
+    for other in (_client("ap_preparer", "staff"), _client("preparer", "otherexec")):   # not HCSSB's executive
+        assert other.get("/api/ap/pr/open?entity=HCSSB").json()["pos"] == []
+        r = _bill_against(other, pr["id"], "1000")
+        assert r.status_code == 403 and "HCSSB's Finance Executive" in r.text
+        assert "Raise bill against this PO" not in other.get(f"/ap/pr/{pr['id']}").text
+    assert "Raise bill against this PO" in c.get(f"/ap/pr/{pr['id']}").text
+    assert _client("admin", "adm").get("/api/ap/pr/open?entity=HCSSB").json()["pos"]       # admin may
 
 
 def test_bill_against_wrong_vendor_po_is_refused(penv):

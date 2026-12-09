@@ -132,7 +132,8 @@ async def pr_detail(request: Request, pr_id: str):
         "user": user, "pr": _public(pr), "log": log, "bills": linked, "billed": billed,
         "left": rules.remaining(pr, billed), "base_currency": get_entity_currency(pr["entity"]),
         "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels(),
-        "route": route_rules.progress(pr)})
+        "route": route_rules.progress(pr),
+        "can_bill": route_rules.may_bill_po(approver_rows(db), pr["entity"], user)})
 
 
 def _bill_labels() -> dict:
@@ -544,12 +545,12 @@ def close_if_fully_billed(db, pr_id: str, by: str) -> None:
 @router.get("/api/ap/pr/open")
 async def pr_open_list(request: Request, entity: str):
     """Open POs of the entity a bill can be raised against, with what is left.
-    Bills against a PO are raised by finance, so others get none."""
+    Bills against a PO are raised by the entity's Finance Executives, so others get none."""
     user = get_current_user(request)
     _org_id(entity)
-    if user.get("role") not in FINANCE_ROLES:
-        return JSONResponse({"pos": []})
     db = _db()
+    if not route_rules.may_bill_po(approver_rows(db), entity, user):
+        return JSONResponse({"pos": []})
     rows = db.from_("ap_purchase_requests").select(
         "id,reference,entity,title,vendor_id,vendor_name,currency,exchange_rate,total_amount,lines,"
         "zoho_po_number,status,prepared_by_id").eq("entity", entity.upper()).eq("status", rules.PO_ISSUED).execute().data or []
