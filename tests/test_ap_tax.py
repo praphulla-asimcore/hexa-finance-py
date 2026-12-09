@@ -75,7 +75,7 @@ def _post(c, **extra):
     data = {k: v for k, v in _form().items() if k != "lines"}
     data.update(lines=json.dumps([{"account_id": "A1", "description": "Rent", "amount": "1000", "tax_id": "T8"}]),
                 wht_code="WHT_109B_10", tags=json.dumps([{"tag_id": "G1", "option_id": "O2"}]),
-                reviewer_id="rv1", approver_id="ap1", **extra)
+                approver_id="ap1", **extra)
     files = None if extra.get("resubmit_of") else {"document": ("inv.pdf", b"%PDF-1.4 x", "application/pdf")}
     return c.post("/api/ap/requests", data=data, files=files)
 

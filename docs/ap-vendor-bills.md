@@ -14,10 +14,11 @@ lines / Cr Accounts Payable) with the invoice file attached.
    dashes and case) can't be raised twice unless the earlier one was rejected or cancelled.
 3. **Approval** (email link → review page → Approve / Reject; a comment is needed to reject),
    along the route chosen on the form (`app/services/ap_route.py`):
-   * **Reviewer → 1st Approver → Finance Approval.** The preparer picks the reviewer and the
-     1st approver from the lists admins keep in **AP → Approvers** (table `ap_approvers`,
-     per entity or for all entities). Finance Approval goes to every finance approver of
-     the entity; the first to act decides and the other links are withdrawn.
+   * **Reviewer → 1st Approver → Finance Approval.** The preparer picks only the 1st approver,
+     from the lists admins keep in **AP → Approvers** (table `ap_approvers`, per entity or
+     for all entities). The Reviewer and Finance Approval steps are fixed: the link goes to
+     everyone on that list for the entity, the first to act decides and the other links are
+     withdrawn. The reviewer who acted is recorded on the route.
    * A bill against an approved PR's PO is raised by the entity's **Finance Executive**
      (the Finance Executive list in AP → Approvers; an admin may too). Within the PO →
      **Finance Approval only** (the spend was approved on the PR). Over the PO → the full route.
@@ -28,13 +29,23 @@ lines / Cr Accounts Payable) with the invoice file attached.
 4. **Zoho**: Open Bill — Bill# = vendor invoice no., Ref# = AP reference
    (`AP-<ENTITY>-<YEAR>-<NNNN>`), notes carry the approval chain. If Zoho refuses,
    the request shows *Zoho bill failed* with the error and finance can **Retry**.
-   A request never gets a second bill.
+   A request never gets a second bill. The invoice is attached under a cleaned file name
+   (Zoho refuses names with extra dots, e.g. `pvt.Ltd..pdf`); if attaching fails the page
+   shows **Attach invoice to Zoho** for finance.
+5. **Live pages**: bill / PR lists and pages poll a fingerprint (`/api/ap/live`) every 8 s
+   and reload in place when it changes, so an approval from an email link shows without
+   a manual refresh.
 
 ## Roles
 * `ap_preparer` — new invite role: sees only Vendor Bills, and only their own requests.
 * admin / preparer / approver / reviewer can also raise; admin / preparer / approver (finance)
   can retry; bills against a PO are raised by the entity's Finance Executive (or an admin).
 * Preparer or admin can cancel while it waits for approval (the email link stops working).
+* **Admin delete** (dummy / trial records): deletes the Zoho bill or PO first; if Zoho
+  refuses, nothing changes in APEX. The record stays with status *Deleted* and its audit
+  trail, hidden from lists unless filtered. Refused for a paid bill or one in a payment
+  batch, and for a PR with live bills against it (delete those first). Deleting a bill
+  reopens a PR closed as fully billed and stops its recurring template.
 
 ## Payments (Phase 2) — `/ap/payments`
 * **Unpaid bills**: every Open Bill not yet paid, all entities, aged by due date
@@ -143,7 +154,7 @@ For new purchases, approval comes **before** buying (AP – PR in the sidebar, `
 1. **Raise a PR**: entity, what is being bought, needed-by date, fund type, justification,
    items (account, description, quantity, unit price, tax), quotations (several files).
    The vendor is optional; without one the requester chooses the currency.
-2. **Approval**: the requester picks the Reviewer and the 1st Approver; then Finance
+2. **Approval**: the Reviewer list, the 1st Approver the requester picks, then Finance
    Approval (the same route and lists as bills).
    Quotations required by amount: `AP_PR_QUOTE_BANDS`; fewer needs a single-source reason.
 3. **Purchase Order in Zoho**: on final approval APEX creates the PO (Ref# = PR reference),

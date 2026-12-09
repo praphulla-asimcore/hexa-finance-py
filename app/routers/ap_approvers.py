@@ -4,7 +4,7 @@ Registered BEFORE app.routers.ap so /ap/approvers is not read as a request id.
 """
 import re
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.config import ORGS
@@ -35,23 +35,30 @@ async def approvers_page(request: Request):
     by_step = {s: [r for r in rows if r.get("step") == s] for s in route_rules.LIST_KINDS}
     users = []
     if user.get("role") == "admin":
-        users = [u for u in db.from_("users").select("name,email,status").execute().data or []
-                 if u.get("email") and u.get("status") != "deleted"]
+        users = sorted(({"name": u.get("name") or u["email"], "email": u["email"].lower()}
+                        for u in db.from_("users").select("name,email,status").execute().data or []
+                        if u.get("email") and u.get("status") != "deleted"), key=lambda u: u["name"].lower())
     return _render(request, "approvers", {"user": user, "by_step": by_step, "orgs": ORGS, "users": users,
                                           "step_labels": route_rules.STEP_LABELS})
 
 
 @router.post("/api/ap/approvers")
-async def approver_add(request: Request, entity: str = Form(""), step: str = Form(""), name: str = Form(""),
-                       email: str = Form("")):
+async def approver_add(request: Request):
+    """Add one person to a list for one or more entities (or All entities).
+    Form: step, entities (repeated; "*" for all) or entity, name, email."""
     user = _admin(request)
-    entity = (entity or "").strip().upper()
-    name, email = " ".join((name or "").split()), (email or "").strip().lower()
+    form = await request.form()
+    step = (form.get("step") or "").strip()
+    picked = [str(e).strip().upper() for e in form.getlist("entities") if str(e).strip()]
+    if not picked and form.get("entity"):
+        picked = [str(form.get("entity")).strip().upper()]
+    entities = [route_rules.ALL_ENTITIES] if route_rules.ALL_ENTITIES in picked else list(dict.fromkeys(picked))
+    name, email = " ".join((form.get("name") or "").split()), (form.get("email") or "").strip().lower()
     errors = []
-    if entity != route_rules.ALL_ENTITIES and entity not in ORGS:
-        errors.append("Choose an entity, or All entities")
+    if not entities or any(e not in ORGS for e in entities if e != route_rules.ALL_ENTITIES):
+        errors.append("Choose the entities, or All entities")
     if step not in route_rules.LIST_KINDS:
-        errors.append("Choose the list: Finance Executive, Reviewer, 1st Approver or Finance Approval")
+        errors.append("Choose the role: Finance Executive, Reviewer, 1st Approver or Finance Approval")
     if len(name) < 2:
         errors.append("Enter the person's name")
     if not EMAIL_RE.match(email):
@@ -60,16 +67,19 @@ async def approver_add(request: Request, entity: str = Form(""), step: str = For
         return JSONResponse({"errors": errors}, status_code=422)
     db = _db()
     live = db.from_("ap_approvers").select("*").eq("active", True).execute().data or []
-    if any(r.get("entity") == entity and r.get("step") == step and (r.get("email") or "").lower() == email
-           for r in live):
-        return JSONResponse({"errors": [f"{name} is already a {route_rules.STEP_LABELS[step].lower()} there"]},
+    have = {r.get("entity") for r in live if r.get("step") == step and (r.get("email") or "").lower() == email}
+    todo = [e for e in entities if e not in have]
+    if not todo:
+        where = "all entities" if entities == [route_rules.ALL_ENTITIES] else ", ".join(entities)
+        return JSONResponse({"errors": [f"{name} is already a {route_rules.STEP_LABELS[step].lower()} for {where}"]},
                             status_code=409)
     by = user.get("name") or user.get("email", "")
-    db.from_("ap_approvers").insert({"entity": entity, "step": step, "name": name, "email": email,
-                                     "active": True, "created_by": by}).execute()
-    _audit(db, None, "AP_APPROVER_ADDED", by, user.get("id"), _ip(request),
-           {"entity": entity, "step": step, "name": name, "email": email})
-    return JSONResponse({"ok": True})
+    for entity in todo:
+        db.from_("ap_approvers").insert({"entity": entity, "step": step, "name": name, "email": email,
+                                         "active": True, "created_by": by}).execute()
+        _audit(db, None, "AP_APPROVER_ADDED", by, user.get("id"), _ip(request),
+               {"entity": entity, "step": step, "name": name, "email": email})
+    return JSONResponse({"ok": True, "added": todo, "skipped": [e for e in entities if e in have]})
 
 
 @router.post("/api/ap/approvers/{approver_id}/remove")

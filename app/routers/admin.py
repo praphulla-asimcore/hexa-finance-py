@@ -26,19 +26,30 @@ async def admin_status(request: Request):
     return JSONResponse({"configured": configured})
 
 
-@router.get("/admin/panel")
-async def admin_panel(request: Request):
+@router.get("/settings")
+async def settings_page(request: Request):
+    """Settings: a page in the app shell (was a modal, /admin/panel)."""
     user = get_current_user(request)
     db = get_db()
     users_list = []
     if db and user.get("role") == "admin":
-        resp = db.from_("users").select("id, email, name, role, status, created_at, last_login").order("created_at", desc=True).execute()
-        users_list = resp.data or []
-    return templates.TemplateResponse(request, "admin/panel.html", {
-        "user": user,
-        "users": users_list,
-        "zoho_configured": bool(ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET and ZOHO_REFRESH_TOKEN),
-    })
+        resp = db.from_("users").select("*").order("created_at", desc=True).execute()
+        users_list = [{k: u.get(k) for k in ("id", "email", "name", "role", "status", "created_at", "last_login",
+                                              "country_scope")}
+                      for u in resp.data or [] if u.get("status") != "deleted"]
+    ctx = {"user": user, "users": users_list, "section": "settings",
+           "zoho_configured": bool(ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET and ZOHO_REFRESH_TOKEN)}
+    name = "settings/index.html" if request.headers.get("HX-Request") else "settings/page.html"
+    return templates.TemplateResponse(request, name, ctx)
+
+
+@router.get("/admin/panel")
+async def admin_panel(request: Request):
+    """Old Settings modal URL: the page replaced it."""
+    get_current_user(request)
+    if request.headers.get("HX-Request"):
+        return HTMLResponse("", headers={"HX-Redirect": "/settings"})
+    return RedirectResponse("/settings", status_code=303)
 
 
 # ─── Client document profiles (per-client required-document matrix) ──────────

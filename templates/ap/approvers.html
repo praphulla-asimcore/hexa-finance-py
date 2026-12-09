@@ -10,7 +10,7 @@
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;font-size:13px;line-height:1.6">
       <div><b>Purchase request, or a bill with no PR</b><br>
         <span class="apx-route"><span>Reviewer</span>→<span>1st Approver</span>→<span>Finance Approval</span></span>
-        <div style="color:var(--text-muted)">The preparer picks the reviewer and the 1st approver from these lists.</div></div>
+        <div style="color:var(--text-muted)">Every reviewer of the entity gets the link; the first to act decides. The preparer picks the 1st approver.</div></div>
       <div><b>Bill against an approved PR's PO</b><br>
         <span class="apx-route"><span>Finance Approval</span></span>
         <div style="color:var(--text-muted)">Raised by the entity's Finance Executive. Over the PO's tolerance, it takes the full route.</div></div>
@@ -21,26 +21,41 @@
   </div>
 
   {% if user.role == 'admin' %}
-  <form class="card" id="apx-add" onsubmit="return apxAdd(event)" style="margin-bottom:18px">
-    <div style="font-weight:700;margin-bottom:10px">Add an approver</div>
-    <div style="display:grid;grid-template-columns:1.1fr 1fr 1.2fr 1.4fr auto;gap:10px;align-items:end">
-      <div><label class="label">Step</label>
-        <select class="input" name="step" required>
-          {% for s in ['executive','reviewer','approver','finance'] %}<option value="{{ s }}">{{ step_labels[s] }}</option>{% endfor %}
-        </select></div>
-      <div><label class="label">Entity</label>
-        <select class="input" name="entity" required>
-          <option value="*">All entities</option>
-          {% for code, o in orgs.items() %}<option value="{{ code }}">{{ code }} — {{ o.name }}</option>{% endfor %}
-        </select></div>
-      <div><label class="label">Name</label>
-        <input class="input" name="name" required placeholder="Full name"></div>
-      <div><label class="label">Email</label>
-        <input class="input" name="email" type="email" list="apx-users" required placeholder="name@hexamatics.com" oninput="apxFillName(this)">
-        <datalist id="apx-users">{% for u in users %}<option value="{{ u.email }}">{{ u.name or '' }}</option>{% endfor %}</datalist></div>
-      <button class="btn btn-primary">Add</button>
+  <form class="card apx-add" id="apx-add" onsubmit="return apxAdd(event)" style="margin-bottom:18px">
+    <div class="apx-add-head">
+      <div><div style="font-weight:700">Add to a list</div>
+        <div style="font-size:12.5px;color:var(--text-muted)">Choose the role, the person and the entities they cover.</div></div>
     </div>
-    <div id="apx-err" style="color:#b91c1c;font-size:13px;margin-top:8px"></div>
+    <div class="apx-add-grid">
+      <div class="apx-field"><label>Role</label>
+        <select name="step" required>
+          {% for s, hint in [('executive','raises bills against a PO'),('reviewer','first check, every request'),('approver','picked by the preparer'),('finance','approves last')] %}
+          <option value="{{ s }}" {% if s == 'approver' %}selected{% endif %}>{{ step_labels[s] }} · {{ hint }}</option>{% endfor %}
+        </select></div>
+      <div class="apx-field"><label>Person</label>
+        <select id="apx-person" onchange="apxPerson(this)" required>
+          <option value="">Choose a person…</option>
+          {% for u in users %}<option value="{{ u.email }}" data-name="{{ u.name }}">{{ u.name }} · {{ u.email }}</option>{% endfor %}
+          <option value="__outside">Someone without an APEX account…</option>
+        </select>
+        <input type="hidden" name="name"><input type="hidden" name="email"></div>
+    </div>
+    <div class="apx-add-grid apx-outside" id="apx-outside" hidden>
+      <div class="apx-field"><label>Full name</label><input id="apx-o-name" placeholder="e.g. Clarisse Tan" autocomplete="off"></div>
+      <div class="apx-field"><label>Email</label><input id="apx-o-email" type="email" placeholder="name@hexamatics.com" autocomplete="off">
+        <small>Approval links are sent here. They don't need an APEX login to approve.</small></div>
+    </div>
+    <div class="apx-field" style="margin-top:14px"><label>Entities</label>
+      <div class="apx-ents">
+        <label class="apx-ent apx-ent-all"><input type="checkbox" name="entities" value="*" onchange="apxAll(this)"><span>All entities</span></label>
+        {% for code, o in orgs.items() %}
+        <label class="apx-ent" title="{{ o.name }}"><input type="checkbox" name="entities" value="{{ code }}"><span>{{ code }}</span></label>
+        {% endfor %}
+      </div></div>
+    <div class="apx-add-foot">
+      <div id="apx-err" class="apx-err"></div>
+      <button class="btn btn-primary">Add to list</button>
+    </div>
   </form>
   {% endif %}
 
@@ -69,18 +84,49 @@
 <style>
 .apx-route{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;color:var(--text-muted);font-size:12px}
 .apx-route span{padding:3px 10px;border-radius:999px;background:rgba(99,102,241,.1);color:#4f46e5;font-weight:600}
+#apx-add [hidden]{display:none!important}
+.apx-add-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px}
+.apx-add-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(260px,1.4fr);gap:14px}
+.apx-outside{margin-top:12px;padding:12px;border-radius:10px;background:var(--bg-subtle, rgba(15,23,42,.03));border:1px dashed var(--border)}
+.apx-field label{display:block;font-size:12px;font-weight:600;color:var(--text-secondary, var(--text-muted));margin-bottom:6px;letter-spacing:.01em}
+.apx-field select,.apx-field input:not([type=checkbox]){width:100%;height:38px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background-color:var(--surface, #fff);background-repeat:no-repeat;color:var(--text-primary);font-size:13.5px}
+.apx-field small{display:block;margin-top:5px;font-size:11.5px;color:var(--text-muted)}
+.apx-ents{display:flex;flex-wrap:wrap;gap:6px}
+.apx-field label.apx-ent{display:inline-flex;margin:0;color:var(--text-primary);font-size:12.5px;letter-spacing:0}
+.apx-ent{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;font-weight:600;cursor:pointer;user-select:none;background:var(--bg-card, #fff)}
+.apx-ent input{width:15px!important;height:15px!important;min-height:0!important;margin:0;padding:0;flex:none;box-shadow:none;accent-color:#4f46e5}
+.apx-ent:has(input:checked){border-color:#6366f1;background:rgba(99,102,241,.08);color:#4338ca}
+.apx-ent:has(input:disabled){opacity:.45;cursor:not-allowed}
+.apx-ent-all{margin-right:6px}
+.apx-add-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.apx-err{color:#b91c1c;font-size:13px}
+@media (max-width:720px){.apx-add-grid{grid-template-columns:1fr}}
 </style>
 <script>
-function apxFillName(el) {
-  const o = [...document.querySelectorAll('#apx-users option')].find(o => o.value.toLowerCase() === el.value.trim().toLowerCase());
-  const n = el.form.name;
-  if (o && o.textContent && !n.value) n.value = o.textContent;
+function apxPerson(sel) {
+  const out = sel.value === '__outside';
+  document.getElementById('apx-outside').hidden = !out;
+  if (out) document.getElementById('apx-o-name').focus();
+}
+function apxAll(box) {
+  document.querySelectorAll('#apx-add .apx-ent:not(.apx-ent-all) input').forEach(i => {
+    i.disabled = box.checked; if (box.checked) i.checked = false;
+  });
 }
 async function apxAdd(ev) {
   ev.preventDefault();
-  const r = await fetch('/api/ap/approvers', {method: 'POST', body: new FormData(ev.target)});
+  const f = ev.target, sel = document.getElementById('apx-person'), err = document.getElementById('apx-err');
+  if (sel.value === '__outside') {
+    f.name.value = document.getElementById('apx-o-name').value.trim();
+    f.email.value = document.getElementById('apx-o-email').value.trim();
+  } else {
+    f.email.value = sel.value;
+    f.name.value = sel.value ? sel.selectedOptions[0].dataset.name : '';
+  }
+  if (!f.querySelector('input[name=entities]:checked')) { err.textContent = 'Choose the entities, or All entities'; return false; }
+  const r = await fetch('/api/ap/approvers', {method: 'POST', body: new FormData(f)});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { document.getElementById('apx-err').textContent = (j.errors || [j.detail || 'Could not add']).join(' · '); return false; }
+  if (!r.ok) { err.textContent = (j.errors || [j.detail || 'Could not add']).join(' · '); return false; }
   htmx.ajax('GET', '/ap/approvers', {target: '#main-content'});
   return false;
 }

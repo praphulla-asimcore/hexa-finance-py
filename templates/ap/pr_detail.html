@@ -106,7 +106,14 @@
     {% if pr.status == 'po_issued' and is_finance %}
     <button class="btn btn-secondary btn-sm" onclick="prClose()">Close PO (no more bills)</button>
     {% endif %}
+    {% if user.role == 'admin' and pr.status != 'deleted' %}
+    <button class="btn btn-danger btn-sm" style="margin-left:auto" {% if delete_block %}disabled title="{{ delete_block }}"{% endif %}
+      onclick="prDelete()">Delete{% if pr.zoho_po_id %} (and Zoho PO){% endif %}</button>
+    {% endif %}
   </div>
+  {% if user.role == 'admin' and delete_block and pr.status != 'deleted' %}
+  <p style="font-size:12px;color:var(--text-muted);margin:-8px 0 16px;text-align:right">Can't delete: {{ delete_block }}</p>
+  {% endif %}
 
   <div class="card">
     <h3 style="margin:0 0 8px">Audit trail</h3>
@@ -149,6 +156,14 @@
     if (!r.ok) alert(j.error || j.detail || 'Failed');
     reload();
   };
+  window.prDelete = async function () {
+    const typed = prompt('Delete {{ pr.reference }}?{% if pr.zoho_po_id %} Purchase order {{ pr.zoho_po_number }} will be deleted in Zoho too.{% endif %} This can\'t be undone.\n\nType {{ pr.reference }} to confirm.');
+    if (typed === null) return;
+    if (typed.trim().toUpperCase() !== '{{ pr.reference }}'.toUpperCase()) { alert('The reference did not match. Nothing was deleted.'); return; }
+    const r = await fetch('/api/ap/pr/{{ pr.id }}/delete', {method: 'POST'}); const j = await r.json().catch(() => ({}));
+    if (!r.ok) { alert(j.error || j.detail || 'Failed'); reload(); return; }
+    htmx.ajax('GET', '/ap/pr', {target: '#main-content'});
+  };
   window.prClose = async function () {
     const reason = prompt('Why is the PO being closed? (e.g. delivered short, cancelled by vendor)');
     if (!reason) return;
@@ -159,3 +174,4 @@
   };
 })();
 </script>
+{% include "ap/_live.html" %}

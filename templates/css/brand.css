@@ -132,6 +132,7 @@ body{background-image:none;color:var(--ink)}
 .sidebar-settings,.sidebar-logout{flex-shrink:0;width:30px;height:30px;padding:0;margin:0;display:grid;place-items:center;
   border-radius:9px;background:transparent;border:none;cursor:pointer;color:rgba(255,255,255,0.42);transition:all .2s}
 .sidebar-settings:hover{color:#fff;background:rgba(255,255,255,0.08)}
+.sidebar-settings.is-active{color:#fff;background:rgba(255,255,255,0.12)}
 .sidebar-logout:hover{color:#FF7CC2;background:rgba(250,14,134,0.14)}
 
 /* Collapsed rail */

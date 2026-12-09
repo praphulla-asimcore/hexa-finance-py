@@ -5,15 +5,16 @@ Admins keep the approver lists in APEX (AP → Approvers, table ap_approvers):
 per entity — or '*' for every entity — who may be a Reviewer, a 1st Approver
 and who gives Finance Approval.
 
-  * A PR, and a bill or advance with no purchase order: the preparer picks the
-    Reviewer and the 1st Approver from the lists; then Finance Approval.
+  * A PR, and a bill or advance with no purchase order:
         Reviewer → 1st Approver → Finance Approval
+    The Reviewer and Finance Approval are whoever is on those lists for the
+    entity (the same people every time); the preparer picks the 1st Approver.
   * A bill raised by finance against an approved PR's PO, within the PO
     (AP_PO_TOLERANCE_PCT): the spend was approved on the PR, so it needs
     Finance Approval only. Over the PO it takes the full route.
 
-Finance Approval goes to every finance approver of the entity; the first to
-act decides, and the other links are withdrawn. Nobody approves their own
+The Reviewer and Finance Approval steps go to everyone on that list for the
+entity; the first to act decides, and the other links are withdrawn. Nobody approves their own
 request, and nobody takes two steps on one request.
 
 The chosen route is stored on the request (approval_route). Requests from
@@ -68,8 +69,9 @@ def may_bill_po(rows: list, entity: str, user: dict) -> bool:
 
 
 def options(rows: list, entity: str, preparer_email: str) -> dict:
-    """What the bill / PR form offers the preparer."""
-    return {REVIEWER: eligible(rows, entity, REVIEWER, [preparer_email]),
+    """What the bill / PR form shows: the fixed Reviewer and Finance Approval
+    names, and the 1st Approvers to pick from."""
+    return {REVIEWER: [{"name": p["name"]} for p in eligible(rows, entity, REVIEWER, [preparer_email])],
             APPROVER: eligible(rows, entity, APPROVER, [preparer_email]),
             FINANCE: [{"name": f["name"]} for f in eligible(rows, entity, FINANCE, [preparer_email])]}
 
@@ -78,48 +80,43 @@ def _person(p: dict) -> dict:
     return {"name": p["name"], "email": p["email"]}
 
 
-def build(rows: list, entity: str, preparer_email: str, *, reviewer_id: str = "", approver_id: str = "",
-          finance_only: bool = False) -> tuple[dict | None, list]:
-    """The route for a new request → (route, errors)."""
+WHERE = "AP → Approvers"
+
+
+def build(rows: list, entity: str, preparer_email: str, *, approver_id: str = "",
+          finance_only: bool = False, **_ignored) -> tuple[dict | None, list]:
+    """The route for a new request → (route, errors). The Reviewer and Finance
+    Approval come from their lists when the step starts; only the 1st Approver
+    is picked."""
     entity = (entity or "").upper()
-    where = "AP → Approvers"
     if finance_only:
         route = {"steps": list(FINANCE_ONLY)}
     else:
-        errors = []
-        reviewers = eligible(rows, entity, REVIEWER, [preparer_email])
         approvers = eligible(rows, entity, APPROVER, [preparer_email])
-        rv = next((p for p in reviewers if p["id"] == str(reviewer_id or "")), None)
         ap = next((p for p in approvers if p["id"] == str(approver_id or "")), None)
-        if not reviewers:
-            errors.append(f"No reviewer is set up for {entity} (other than you): ask an admin to add one in {where}")
-        elif not rv:
-            errors.append("Choose the reviewer")
         if not approvers:
-            errors.append(f"No 1st approver is set up for {entity} (other than you): ask an admin to add one in {where}")
-        elif not ap:
-            errors.append("Choose the 1st approver")
-        if rv and ap and _email(rv["email"]) == _email(ap["email"]):
-            errors.append("The reviewer and the 1st approver must be different people")
-        if errors:
-            return None, errors
-        route = {"steps": list(FULL_ROUTE), REVIEWER: _person(rv), APPROVER: _person(ap)}
-    if not finance_pool(rows, entity, route, preparer_email):
-        return None, [f"No finance approver is set up for {entity} other than the people on this request: "
-                      f"ask an admin to add one in {where}"]
-    return route, []
+            return None, [f"No 1st approver is set up for {entity} (other than you): ask an admin to add one in {WHERE}"]
+        if not ap:
+            return None, ["Choose the 1st approver"]
+        route = {"steps": list(FULL_ROUTE), APPROVER: _person(ap)}
+    errors = recheck(rows, entity, preparer_email, route)
+    return (None, errors) if errors else (route, [])
 
 
 def recheck(rows: list, entity: str, preparer_email: str, route: dict) -> list:
-    """Is a stored route (a recurring bill's) still allowed today? → errors."""
+    """Can this route run today (a new request, or a recurring bill's stored
+    route)? → errors."""
     errors = []
-    for step in (REVIEWER, APPROVER):
-        p = route.get(step)
-        if p and not any(_email(x["email"]) == _email(p["email"])
-                         for x in eligible(rows, entity, step, [preparer_email])):
-            errors.append(f"{p['name']} is no longer a {STEP_LABELS[step].lower()} for {entity}")
-    if not finance_pool(rows, entity, route, preparer_email):
-        errors.append(f"No finance approver is set up for {entity}")
+    p = route.get(APPROVER)
+    if APPROVER in route["steps"] and p and not any(
+            _email(x["email"]) == _email(p["email"]) for x in eligible(rows, entity, APPROVER, [preparer_email])):
+        errors.append(f"{p['name']} is no longer a 1st approver for {entity}")
+    if REVIEWER in route["steps"] and not step_pool(rows, entity, {**route, REVIEWER: None}, REVIEWER, preparer_email):
+        errors.append(f"No reviewer is set up for {entity} other than the people on this request: "
+                      f"ask an admin to add one in {WHERE}")
+    if not step_pool(rows, entity, route, FINANCE, preparer_email):
+        errors.append(f"No finance approver is set up for {entity} other than the people on this request: "
+                      f"ask an admin to add one in {WHERE}")
     return errors
 
 
@@ -127,10 +124,14 @@ def involved(route: dict, preparer_email: str) -> list:
     return [preparer_email] + [route[s]["email"] for s in (REVIEWER, APPROVER) if route.get(s)]
 
 
+def step_pool(rows: list, entity: str, route: dict, step: str, preparer_email: str) -> list:
+    """Who gets the link for a Reviewer or Finance step: everyone on that list
+    for the entity except the preparer and whoever took another step."""
+    return [_person(p) for p in eligible(rows, entity, step, involved(route, preparer_email))]
+
+
 def finance_pool(rows: list, entity: str, route: dict, preparer_email: str) -> list:
-    """Who gets the Finance Approval link: every finance approver of the
-    entity except the preparer and whoever took an earlier step."""
-    return [_person(p) for p in eligible(rows, entity, FINANCE, involved(route, preparer_email))]
+    return step_pool(rows, entity, route, FINANCE, preparer_email)
 
 
 def describe(route: dict) -> str:
@@ -149,9 +150,9 @@ def next_step(route: dict, step: str) -> str | None:
     return steps[i + 1] if i + 1 < len(steps) else None
 
 
-def progress(req: dict) -> list:
+def progress(req: dict, pools: dict | None = None) -> list:
     """[{step, label, who, at, state}] for the request page: done | current |
-    waiting | rejected."""
+    waiting | rejected. pools: {step: "names"} for steps nobody has taken yet."""
     route = req.get("approval_route")
     if not route:
         return []
@@ -159,7 +160,8 @@ def progress(req: dict) -> list:
     out, current_seen = [], False
     for step in route["steps"]:
         name_f, at_f = STEP_FIELDS[step]
-        who = req.get(name_f) or (route.get(step) or {}).get("name") or ("Finance" if step == FINANCE else "")
+        who = (req.get(name_f) or (route.get(step) or {}).get("name") or (pools or {}).get(step)
+               or STEP_LABELS[step])
         if req.get(at_f) and (step != FINANCE or req.get(name_f)):
             state = "done"
         elif status == STEP_STATUS[step] and not current_seen:

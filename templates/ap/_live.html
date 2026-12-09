@@ -1,0 +1,31 @@
+{# Keeps a bill / PR page current: polls the page's fingerprint and reloads the page in place when
+   it changes (an approval from an email link, another user's action). Needs live_url, live_page, live_stamp. #}
+{% if live_url %}
+<span id="apx-live" hidden data-url="{{ live_url }}" data-page="{{ live_page }}" data-stamp="{{ live_stamp }}"></span>
+<script>
+(function () {
+  const el = document.getElementById('apx-live');
+  if (!el) return;
+  const main = document.getElementById('main-content');
+  let busy = false;
+  const timer = setInterval(async function () {
+    if (!document.body.contains(el)) { clearInterval(timer); return; }       // the user left the page
+    if (document.hidden || busy) return;
+    const a = document.activeElement;                                         // don't reload under someone typing
+    if (a && main && main.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.value) return;
+    busy = true;
+    try {
+      const r = await fetch(el.dataset.url, {cache: 'no-store', headers: {'Accept': 'application/json'}});
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j.stamp && j.stamp !== el.dataset.stamp && document.body.contains(el)) {
+        clearInterval(timer);
+        const y = main ? main.scrollTop : 0;
+        htmx.ajax('GET', el.dataset.page, {target: '#main-content'}).then(function () { if (main) main.scrollTop = y; });
+      }
+    } catch (e) { /* offline for a moment: try again next tick */ }
+    finally { busy = false; }
+  }, 8000);
+})();
+</script>
+{% endif %}

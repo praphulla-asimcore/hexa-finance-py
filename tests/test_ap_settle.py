@@ -150,7 +150,7 @@ def test_raise_and_approve_advance(bill_env):
         "kind": "advance", "entity": "HCSSB", "vendor_id": "V1", "invoice_number": "PO-1", "due_date": "2026-12-30",
         "amount": "1500", "fund_type": "operational", "business_purpose": "Deposit for the office renovation works 2027",
         "contract_on_file": "yes", "vendor_registration": "yes", "lines": "[]",
-        "reviewer_id": "rv1", "approver_id": "ap1"},
+        "approver_id": "ap1"},
         files={"document": ("q.pdf", b"%PDF-1.4 q", "application/pdf")})
     assert r.status_code == 200, r.text
     req = bill_env["db"].tables["ap_requests"][0]

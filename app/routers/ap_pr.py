@@ -27,13 +27,13 @@ from fastapi.templating import Jinja2Templates
 from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, AP_PR_QUOTE_BANDS, ORGS, TEMPLATES_DIR, get_entity_currency
 from app.deps import get_current_user
 from app.routers.ap import (AP_CREATE_ROLES, FINANCE_ROLES, _db, _ip, _org_id, _page, _taxes_and_tags,
-                            approver_rows, step_people)
+                            approver_rows, route_pools, step_people)
 from app.services import ap as bills
 from app.services import ap_pr as rules
 from app.services import ap_route as route_rules
 from app.services.email import email_pr_approval, email_pr_outcome
-from app.services.zoho import (attach_purchase_order_document, create_purchase_order, fetch_accounts,
-                               fetch_vendors, mark_purchase_order_open)
+from app.services.zoho import (attach_purchase_order_document, create_purchase_order, delete_purchase_order,
+                               fetch_accounts, fetch_vendors, mark_purchase_order_open)
 
 logger = logging.getLogger("hexa.ap_pr")
 router = APIRouter()
@@ -95,15 +95,30 @@ def _render(request: Request, name: str, ctx: dict):
 
 # ─── Pages ────────────────────────────────────────────────────────────────────
 
-@router.get("/ap/pr")
-async def pr_list(request: Request, status: str = ""):
-    user = get_current_user(request)
-    db = _db()
+def list_rows(db, user: dict, status: str = "") -> list:
     q = db.from_("ap_purchase_requests").select(LIST_COLS)
     if status:
         q = q.eq("status", status)
-    rows = [r for r in (q.order("created_at", desc=True).limit(300).execute().data or []) if _can_see(user, r)]
-    return _render(request, "pr_list", {"user": user, "rows": rows, "status": status})
+    return [r for r in (q.order("created_at", desc=True).limit(300).execute().data or [])
+            if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
+
+
+def detail_stamp(db, pr: dict) -> str:
+    from app.routers.ap import live_stamp
+    events = db.from_("ap_audit_log").select("id").eq("pr_id", pr["id"]).execute().data or []
+    linked = [(b["id"], b["status"]) for b in _bills_for(db, pr["id"])]
+    return live_stamp(pr["status"], len(events), linked)
+
+
+@router.get("/ap/pr")
+async def pr_list(request: Request, status: str = ""):
+    from app.routers.ap import list_stamp
+    user = get_current_user(request)
+    db = _db()
+    rows = list_rows(db, user, status)
+    return _render(request, "pr_list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
+                                        "live_url": f"/api/ap/live?what=prs&status={status}",
+                                        "live_page": f"/ap/pr?status={status}" if status else "/ap/pr"})
 
 
 @router.get("/ap/pr/new")
@@ -132,7 +147,10 @@ async def pr_detail(request: Request, pr_id: str):
         "user": user, "pr": _public(pr), "log": log, "bills": linked, "billed": billed,
         "left": rules.remaining(pr, billed), "base_currency": get_entity_currency(pr["entity"]),
         "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels(),
-        "route": route_rules.progress(pr),
+        "route": route_rules.progress(pr, route_pools(db, pr)),
+        "delete_block": delete_block(pr, linked),
+        "live_stamp": detail_stamp(db, pr), "live_url": f"/api/ap/live?what=pr&id={pr['id']}",
+        "live_page": f"/ap/pr/{pr['id']}",
         "can_bill": route_rules.may_bill_po(approver_rows(db), pr["entity"], user)})
 
 
@@ -184,7 +202,6 @@ async def pr_create(request: Request):
 
     db = _db()
     route, errors = route_rules.build(approver_rows(db), clean["entity"], user.get("email", ""),
-                                      reviewer_id=str(form.get("reviewer_id") or ""),
                                       approver_id=str(form.get("approver_id") or ""))
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
@@ -378,6 +395,10 @@ async def pr_approval_action(request: Request, token: str, action: str = Form(""
     if route:
         name_f, at_f = route_rules.STEP_FIELDS[role]
         upd = {name_f: who, at_f: now}
+        if role == route_rules.REVIEWER:       # who reviewed: kept off the later steps
+            route = {**route, role: {"name": who, "email": tok["approver_email"]}}
+            upd["approval_route"] = route
+            _withdraw_links(db, pr["id"], keep_id=tok["id"])
         nxt = route_rules.next_step(route, role)
         if nxt:
             db.from_("ap_purchase_requests").update({**upd, "status": route_rules.STEP_STATUS[nxt]}).eq("id", pr["id"]).execute()
@@ -503,6 +524,64 @@ async def pr_cancel(request: Request, pr_id: str):
             db.from_("ap_pr_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
     _audit(db, pr_id, "PR_CANCELLED", _who(user), user.get("id"), _ip(request))
     return JSONResponse({"ok": True})
+
+
+LIVE_BILL_STATUSES = bills.OPEN_STATUSES
+
+
+def delete_block(pr: dict, linked: list) -> str:
+    """Why an admin can't delete this PR ("" when they can)."""
+    if pr["status"] == rules.DELETED:
+        return "It is already deleted"
+    live = [b["reference"] for b in linked if b["status"] in LIVE_BILL_STATUSES]
+    if live:
+        return f"Bills are raised against it ({', '.join(live)}): delete or cancel those first"
+    return ""
+
+
+@router.post("/api/ap/pr/{pr_id}/delete")
+async def pr_delete(request: Request, pr_id: str):
+    """Admin: remove a dummy / trial PR. Its Zoho PO is deleted first; if Zoho
+    refuses, nothing changes in APEX. The record stays (status Deleted) with
+    its audit trail."""
+    user = get_current_user(request)
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Only an admin can delete a purchase request")
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    block = delete_block(pr, _bills_for(db, pr_id))
+    if block:
+        return JSONResponse({"error": f"{pr['reference']} can't be deleted: {block}"}, status_code=409)
+    zoho = {}
+    if pr.get("zoho_po_id"):
+        try:
+            zoho = await delete_purchase_order(pr["zoho_org_id"], pr["zoho_po_id"])
+        except Exception as e:
+            return JSONResponse({"error": f"Zoho refused to delete PO {pr.get('zoho_po_number') or ''}: {e}. "
+                                          "Nothing was changed in APEX."}, status_code=502)
+    db.from_("ap_purchase_requests").update({"status": rules.DELETED}).eq("id", pr_id).execute()
+    for t in db.from_("ap_pr_approval_tokens").select("id,status").eq("pr_id", pr_id).execute().data or []:
+        if t["status"] == "pending":
+            db.from_("ap_pr_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
+    _audit(db, pr_id, "PR_DELETED", _who(user), user.get("id"), _ip(request),
+           {"was": pr["status"], "zohoPoId": pr.get("zoho_po_id"), "zohoPoNumber": pr.get("zoho_po_number"),
+            "zohoMissing": bool(zoho.get("missing"))})
+    return JSONResponse({"ok": True})
+
+
+def reopen_if_underbilled(db, pr_id: str, by: str) -> None:
+    """A bill against the PO was deleted: a PR closed as fully billed opens again."""
+    try:
+        pr = _get_pr(db, pr_id)
+        if pr["status"] != rules.CLOSED or pr.get("close_reason") != "Fully billed":
+            return
+        in_zoho = [b for b in _bills_for(db, pr_id) if b["status"] in (bills.BILL_CREATED, bills.PAID)]
+        if rules.remaining(pr, rules.billed_against(pr_id, in_zoho)) > 0:
+            db.from_("ap_purchase_requests").update({"status": rules.PO_ISSUED, "closed_at": None, "closed_by": None,
+                                                     "close_reason": None}).eq("id", pr_id).execute()
+            _audit(db, pr_id, "PR_REOPENED", by, meta={"reason": "A bill against the PO was deleted"})
+    except Exception:
+        logger.exception("PR reopen check failed for %s", pr_id)
 
 
 @router.post("/api/ap/pr/{pr_id}/close")

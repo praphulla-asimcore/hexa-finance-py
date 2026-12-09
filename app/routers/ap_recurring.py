@@ -114,7 +114,8 @@ async def _raise_one(db, tpl: dict, period: str, today: date) -> dict:
     preparer = {"id": tpl.get("created_by_id") or "", "email": tpl.get("created_by_email") or "",
                 "name": tpl.get("created_by_name") or "Recurring bills"}
     route = src.get("approval_route")
-    if route:                                  # the same people as the template's bill, if still allowed
+    if route:                                  # the reviewer comes from the list again, not last month's
+        route = {k: v for k, v in route.items() if k != ap_router.route_rules.REVIEWER}                                  # the same people as the template's bill, if still allowed
         errors = ap_router.route_rules.recheck(ap_router.approver_rows(db), src["entity"], preparer["email"], route)
         if route["steps"] == ap_router.route_rules.FINANCE_ONLY and not clean.get("pr_id"):
             errors.append("the template's bill was approved against a PO, which a recurring bill can't reuse")
