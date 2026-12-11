@@ -332,3 +332,14 @@ def test_ap_preparer_is_confined_to_ap(env):
     assert c.get(f"/ap/{req['id']}").status_code == 200
     # another AP preparer can't see it
     assert _client("ap_preparer", uid="p2").get(f"/api/ap/requests/{req['id']}/invoice").status_code == 404
+
+
+def test_nepal_tds_books_to_the_sub_account_then_falls_back_to_parent():
+    from app.services.ap import wht_account, wht_types
+    accts = [{"id": "P", "name": "TDS Payable"}, {"id": "O", "name": "TDS Payable- Other Expenses"},
+             {"id": "R", "name": "TDS on House Rent"}]
+    by = {w["code"]: w for w in wht_types("HNPL")}
+    assert wht_account(by["TDS_1_5"], accts)["id"] == "O"
+    assert wht_account(by["TDS_15"], accts)["id"] == "O"
+    assert wht_account(by["TDS_10_RENT"], accts)["id"] == "R"
+    assert wht_account(by["TDS_10_RENT"], accts[:1])["id"] == "P"
