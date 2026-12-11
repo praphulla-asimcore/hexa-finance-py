@@ -358,8 +358,11 @@ def build_ap_request_pdf(req: dict, logs: list, payment: dict | None = None) -> 
                             f"{str(req.get('created_at') or '')[:19]}")]
     if req.get("reviewer_name"):
         appr.append(("Reviewer approval", f"{req['reviewer_name']} · {str(req.get('reviewed_at') or '')[:19]}"))
+    if req.get("first_approver_name"):
+        appr.append(("1st approval", f"{req['first_approver_name']} · {str(req.get('first_approved_at') or '')[:19]}"))
     if req.get("final_approver_name"):
-        appr.append(("Final approval", f"{req['final_approver_name']} · {str(req.get('approved_at') or '')[:19]}"))
+        appr.append(("Finance approval" if req.get("approval_route") else "Final approval",
+                     f"{req['final_approver_name']} · {str(req.get('approved_at') or '')[:19]}"))
     if req.get("rejection_reason"):
         appr.append(("Rejected", req["rejection_reason"]))
     if req.get("zoho_bill_id"):

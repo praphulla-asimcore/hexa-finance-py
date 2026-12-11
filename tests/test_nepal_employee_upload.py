@@ -8,6 +8,7 @@ mangled (leading zeros dropped, 9.10011E+14).
 
 Run: python -m pytest tests/test_nepal_employee_upload.py
 """
+import pytest
 import csv
 import io
 import os
@@ -102,6 +103,8 @@ def test_original_master_csv_round_trips_and_catches_its_corrupted_accounts():
     """db/Nepal_Employee_Master.csv: every column is recognised, and the 11
     scientific-notation account numbers are rejected rather than loaded."""
     path = os.path.join(os.path.dirname(__file__), "..", "db", "Nepal_Employee_Master.csv")
+    if not os.path.exists(path):         # real employee data: gitignored, so absent in CI
+        pytest.skip("db/Nepal_Employee_Master.csv is not in this checkout")
     rows = parse_upload("m.csv", open(path, "rb").read())
     assert len(rows) == 54
     plan = plan_changes(rows, FakeDB())

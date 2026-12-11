@@ -2,21 +2,23 @@
 <div class="pf-screen fade-in">
   <div class="pf-list-header">
     <div>
-      <h1 class="screen-title">Purchase Requests</h1>
-      <p class="screen-subtitle">Approval to spend before buying. Once approved, APEX issues the Purchase Order in Zoho, and the vendor's invoice is raised against it.</p>
+      <h1 class="screen-title">AP – PR</h1>
+      <p class="screen-subtitle">Purchase requests: approval to spend before buying. Once approved, APEX issues the Purchase Order in Zoho, and the vendor's invoice is raised against it.</p>
     </div>
+    <div style="display:flex;gap:8px">
+    <a class="btn btn-secondary" href="/api/ap/pr/export.xlsx{% if status %}?status={{ status }}{% endif %}">Export to Excel</a>
     {% if user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
-    <button class="btn btn-primary" hx-get="/ap/pr/new" hx-target="#main-content" hx-push-url="true">New purchase request</button>
+    <button class="btn btn-primary" hx-get="/ap/pr/new" hx-target="#main-content" hx-push-url="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>New purchase request</button>
     {% endif %}
+    </div>
   </div>
 
-  {% set tab = 'pr' %}{% include "ap/_tabs.html" %}
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px">
-    <button class="btn btn-sm {% if not status %}btn-primary{% else %}btn-secondary{% endif %}"
+  <div class="hx-chips">
+    <button class="hx-chip {% if not status %}is-active{% endif %}"
       hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">All</button>
     {% for key, lab in pr_labels.items() %}
-    <button class="btn btn-sm {% if status == key %}btn-primary{% else %}btn-secondary{% endif %}"
-      hx-get="/ap/pr?status={{ key }}" hx-target="#main-content" hx-push-url="true">{{ lab[0] }}</button>
+    <button class="hx-chip {% if status == key %}is-active{% endif %}"
+      hx-get="/ap/pr?status={{ key }}" hx-target="#main-content" hx-push-url="true"><span class="hx-chip-dot"></span>{{ lab[0] }}</button>
     {% endfor %}
   </div>
 
@@ -27,7 +29,7 @@
   {% else %}
   <div class="card" style="padding:0;overflow:auto">
     <table class="bene-table">
-      <thead><tr><th>Reference</th><th>Entity</th><th>What</th><th>Vendor</th><th>Needed by</th>
+      <thead><tr><th>PR number</th><th>Entity</th><th>What</th><th>Vendor</th><th>Needed by</th>
         <th style="text-align:right">Estimated</th><th>Status</th><th>Zoho PO</th><th>Requested by</th></tr></thead>
       <tbody>
       {% for r in rows %}
@@ -38,7 +40,7 @@
         <td>{{ (r.needed_by or '')[:10] }}</td>
         <td style="text-align:right;white-space:nowrap">{{ money(r.currency, r.total_amount) }}</td>
         <td><span class="badge badge-{{ lab[1] }}">{{ lab[0] }}</span></td>
-        <td>{{ r.zoho_po_number or '—' }}</td><td>{{ r.prepared_by_name }}</td>
+        <td>{{ r.zoho_po_number or '—' }}</td><td>{{ r.prepared_by_name }}{% if r.department %}<div style="font-size:11.5px;color:var(--text-muted)">{{ r.department }}</div>{% endif %}</td>
       </tr>
       {% endfor %}
       </tbody>
@@ -46,3 +48,4 @@
   </div>
   {% endif %}
 </div>
+{% include "ap/_live.html" %}

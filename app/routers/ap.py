@@ -1,4 +1,8 @@
-"""AP (vendor bills): request → amount-based approval → Open Bill in Zoho.
+"""AP (vendor bills): request → approval route → Open Bill in Zoho.
+
+The route (app/services/ap_route.py): Reviewer → 1st Approver → Finance
+Approval, picked by the preparer from the lists admins keep in AP → Approvers;
+a bill finance raises against an approved PR's PO needs Finance Approval only.
 
 Rules live in app/services/ap.py; this module is the pages, the approval
 links and the Zoho posting. AP data is in its own tables (db/ap_bills.sql),
@@ -25,10 +29,11 @@ from app.config import APP_URL, APPROVERS, AP_FUND_TYPES, ORGS, TEMPLATES_DIR, g
 from app.deps import get_current_user
 from app.services import ap as rules
 from app.services import ap_pr as pr_rules
+from app.services import ap_route as route_rules
 from app.services import invoice_reader
 from app.services.db import get_db
 from app.services.email import email_ap_approval, email_ap_outcome
-from app.services.zoho import (attach_bill_document, create_bill, fetch_accounts, fetch_tags_with_options,
+from app.services.zoho import (attach_bill_document, create_bill, delete_bill, fetch_accounts, fetch_tags_with_options,
                                fetch_taxes, fetch_vendors)
 
 logger = logging.getLogger("hexa.ap")
@@ -38,16 +43,20 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 # Roles that may raise AP requests. ap_preparer sees only AP (main.py) and
 # only their own requests.
 AP_CREATE_ROLES = {"admin", "preparer", "approver", "reviewer", "ap_preparer"}
+# Finance: raises bills against a PO, retries Zoho, issues POs.
+FINANCE_ROLES = {"admin", "preparer", "approver"}
 
 STATUS_LABELS = {
     rules.PENDING_REVIEW: ("Pending reviewer", "warning"),
-    rules.PENDING_FINAL: ("Pending final approver", "warning"),
+    rules.PENDING_APPROVAL: ("Pending 1st approver", "warning"),
+    rules.PENDING_FINAL: ("Pending finance approval", "warning"),
     rules.BILL_CREATED: ("Bill in Zoho", "success"),
     rules.BILL_FAILED: ("Approved — Zoho bill failed", "danger"),
     rules.REJECTED: ("Rejected", "danger"),
     rules.CANCELLED: ("Cancelled", "neutral"),
     rules.PAID: ("Paid", "success"),
     rules.ADVANCE_APPROVED: ("Advance approved — to pay", "info"),
+    rules.DELETED: ("Deleted", "neutral"),
 }
 
 
@@ -99,18 +108,63 @@ def _render(request: Request, name: str, ctx: dict):
 
 # ─── Pages ────────────────────────────────────────────────────────────────────
 
-@router.get("/ap")
-async def ap_list(request: Request, status: str = ""):
-    user = get_current_user(request)
-    db = _db()
+def list_rows(db, user: dict, status: str = "") -> list:
     q = db.from_("ap_requests").select(
         "id,reference,entity,vendor_name,currency,total_amount,invoice_number,due_date,status,"
         "prepared_by_id,prepared_by_name,created_at,zoho_bill_number")
     if status:
         q = q.eq("status", status)
     rows = q.order("created_at", desc=True).limit(300).execute().data or []
-    rows = [r for r in rows if _can_see(user, r)]
-    return _render(request, "list", {"user": user, "rows": rows, "status": status})
+    return [r for r in rows if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
+
+
+def live_stamp(*parts) -> str:
+    """A short fingerprint of what a page shows: the page polls it and reloads
+    when it changes (an approval from an email link, another user's action)."""
+    import hashlib
+    return hashlib.sha1(json.dumps(parts, default=str, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def list_stamp(rows: list) -> str:
+    return live_stamp([(r["id"], r["status"], r.get("zoho_bill_number") or r.get("zoho_po_number")) for r in rows])
+
+
+def detail_stamp(db, req: dict) -> str:
+    events = db.from_("ap_audit_log").select("id").eq("request_id", req["id"]).execute().data or []
+    return live_stamp(req["status"], len(events))
+
+
+@router.get("/ap")
+async def ap_list(request: Request, status: str = ""):
+    user = get_current_user(request)
+    db = _db()
+    rows = list_rows(db, user, status)
+    return _render(request, "list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
+                                     "live_url": f"/api/ap/live?what=bills&status={status}",
+                                     "live_page": f"/ap?status={status}" if status else "/ap"})
+
+
+@router.get("/api/ap/live")
+async def ap_live(request: Request, what: str, id: str = "", status: str = ""):
+    """The fingerprint of a bill / PR list or page (see live_stamp)."""
+    user = get_current_user(request)
+    db = _db()
+    if what == "bills":
+        return JSONResponse({"stamp": list_stamp(list_rows(db, user, status))})
+    if what == "bill":
+        req = _get_request(db, id)
+        if not _can_see(user, req):
+            raise HTTPException(404, "AP request not found")
+        return JSONResponse({"stamp": detail_stamp(db, req)})
+    from app.routers import ap_pr
+    if what == "prs":
+        return JSONResponse({"stamp": list_stamp(ap_pr.list_rows(db, user, status))})
+    if what == "pr":
+        pr = ap_pr._get_pr(db, id)
+        if not ap_pr._can_see(user, pr):
+            raise HTTPException(404, "Purchase request not found")
+        return JSONResponse({"stamp": ap_pr.detail_stamp(db, pr)})
+    raise HTTPException(400, "Unknown page")
 
 
 @router.get("/ap/new")
@@ -150,8 +204,15 @@ async def ap_detail(request: Request, request_id: str):
         raise HTTPException(404, "AP request not found")
     log = db.from_("ap_audit_log").select("*").eq("request_id", request_id).order("created_at").execute().data or []
     req = {k: v for k, v in req.items() if k != "document_data"}
+    attach = [e["event_type"] for e in log if e["event_type"] in ("AP_ZOHO_INVOICE_ATTACHED", "AP_ZOHO_INVOICE_ATTACH_FAILED")]
     return _render(request, "detail", {"user": user, "req": req, "log": log, "balance": rules.payable_balance(req),
-                                       "base_currency": get_entity_currency(req["entity"])})
+                                       "attach_failed": bool(attach) and attach[-1] == "AP_ZOHO_INVOICE_ATTACH_FAILED"
+                                                        and bool(req.get("zoho_bill_id")),
+                                       "delete_block": delete_block(db, req),
+                                       "live_stamp": detail_stamp(db, req), "live_url": f"/api/ap/live?what=bill&id={req['id']}",
+                                       "live_page": f"/ap/{req['id']}",
+                                       "base_currency": get_entity_currency(req["entity"]),
+                                       "route": route_rules.progress(req, route_pools(db, req))})
 
 
 # ─── Zoho lookups for the form ────────────────────────────────────────────────
@@ -205,9 +266,10 @@ async def _taxes_and_tags(org_id: str) -> tuple[list, list, list]:
 @router.get("/api/ap/setup")
 async def ap_setup(request: Request, entity: str):
     """Taxes, reporting tags and withholding-tax types for the entity's form."""
-    get_current_user(request)
+    user = get_current_user(request)
     taxes, tags, warnings = await _taxes_and_tags(_org_id(entity))
-    return JSONResponse({"taxes": taxes, "tags": tags, "wht": rules.wht_types(entity), "warnings": warnings})
+    return JSONResponse({"taxes": taxes, "tags": tags, "wht": rules.wht_types(entity), "warnings": warnings,
+                         "approvers": route_rules.options(approver_rows(_db()), entity, user.get("email", ""))})
 
 
 @router.post("/api/ap/read-invoice")
@@ -248,6 +310,7 @@ async def ap_create(
     vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
     wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
     kind: str = Form("bill"), amount: str = Form(""), pr_id: str = Form(""),
+    reviewer_id: str = Form(""), approver_id: str = Form(""),
     document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
@@ -301,9 +364,18 @@ async def ap_create(
             vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
+    if pr_id.strip() and not route_rules.may_bill_po(approver_rows(db), entity, user):
+        return JSONResponse({"errors": [f"Bills against a purchase order are raised by {(entity or '').upper()}'s "
+                                        "Finance Executive: send them the invoice"]}, status_code=403)
     errors = _link_po(db, clean, pr_id.strip())
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
+    matched = bool(clean.get("pr_id")) and (clean.get("po_match") or {}).get("status") == "matched"
+    route, errors = route_rules.build(approver_rows(db), clean["entity"], user.get("email", ""),
+                                      approver_id=approver_id, finance_only=matched)
+    if errors:
+        return JSONResponse({"errors": errors}, status_code=422)
+    clean.update(approval_route=route, needs_final=True)
 
     preparer = {"id": str(user.get("id") or ""), "email": user.get("email", ""),
                 "name": user.get("name") or user.get("email", "")}
@@ -368,12 +440,18 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
         except RuntimeError as e:
             check = {"status": "unread", "message": str(e)}
 
-    role, first = rules.first_approver(clean["entity"])
+    route = clean.get("approval_route")
+    if route:
+        role = route_rules.first_step(route)
+        status = route_rules.STEP_STATUS[role]
+    else:                                      # old flow (a recurring bill from before routes)
+        role, first = rules.first_approver(clean["entity"])
+        status = rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL
     row = {
         **clean, "kind": clean.get("kind") or rules.KIND_BILL,
         "invoice_read": invoice_read, "amount_check": check,
         "reference": rules.next_reference([r["reference"] for r in same_entity], clean["entity"], date.today().year),
-        "status": rules.PENDING_REVIEW if role == "reviewer" else rules.PENDING_FINAL,
+        "status": status,
         "document_data": base64.b64encode(doc["data"]).decode(), "document_name": doc["name"],
         "document_mime": doc["mime"], "document_hash": hashlib.sha256(doc["data"]).hexdigest(),
         "prepared_by_id": preparer["id"], "prepared_by_email": preparer["email"],
@@ -392,9 +470,59 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
     _audit(db, req["id"], "AP_RECURRING_RAISED" if recurring else "AP_SUBMITTED",
            "Recurring bills job" if recurring else preparer["name"], None if recurring else (preparer["id"] or None), ip,
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
+            "route": route_rules.describe(route) if route else "Reviewer / final approver (old flow)",
             "invoiceCheck": check, **({"po": clean["pr_reference"], "poMatch": clean["po_match"]} if clean.get("pr_id") else {}), **({"template": recurring["id"], "preparer": preparer["name"]} if recurring else {})})
-    await _send_for_approval(db, req, role, first, row["prepared_by_name"])
+    if route:
+        await _start_step(db, req, role, row["prepared_by_name"])
+    else:
+        await _send_for_approval(db, req, role, first, row["prepared_by_name"])
     return req, None
+
+
+def approver_rows(db) -> list:
+    """The approver lists (AP → Approvers)."""
+    return db.from_("ap_approvers").select("*").eq("active", True).execute().data or []
+
+
+def step_people(db, req: dict, step: str) -> list:
+    """Who gets the link for a step of the request's route. 1st Approver: the
+    person picked. Reviewer and Finance: everyone on that list for the entity
+    not already on the request (a route that named its reviewer keeps them);
+    if an admin has since emptied the list, the configured final approver, so
+    nothing is stuck."""
+    route = req["approval_route"]
+    if route.get(step):
+        return [route[step]]
+    pool = route_rules.step_pool(approver_rows(db), req["entity"], route, step, req.get("prepared_by_email") or "")
+    return pool or [APPROVERS["final"]]
+
+
+def route_pools(db, req: dict) -> dict:
+    """Names for the tracker's steps nobody has taken yet."""
+    route = req.get("approval_route")
+    if not route:
+        return {}
+    try:
+        rows = approver_rows(db)
+    except Exception:
+        return {}
+    return {s: " / ".join(p["name"] for p in route_rules.step_pool(rows, req["entity"], route, s,
+                                                                    req.get("prepared_by_email") or ""))
+            for s in (route_rules.REVIEWER, route_rules.FINANCE) if s in route["steps"] and not route.get(s)}
+
+
+async def _start_step(db, req: dict, step: str, by: str) -> list:
+    people = step_people(db, req, step)
+    for who in people:
+        await _send_for_approval(db, req, step, who, by)
+    return people
+
+
+def _withdraw_links(db, request_id: str, keep_id=None) -> None:
+    """Other pending links of the request (the rest of the finance pool)."""
+    for t in db.from_("ap_approval_tokens").select("id,status").eq("request_id", request_id).execute().data or []:
+        if t["status"] == "pending" and str(t["id"]) != str(keep_id):
+            db.from_("ap_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
 
 
 async def _send_for_approval(db, req: dict, role: str, who: dict, by: str) -> None:
@@ -404,7 +532,7 @@ async def _send_for_approval(db, req: dict, role: str, who: dict, by: str) -> No
         "approver_name": who["name"], "approver_role": role, "status": "pending",
     }).execute()
     try:
-        email_ap_approval(who["email"], who["name"], "Reviewer" if role == "reviewer" else "Final Approver",
+        email_ap_approval(who["email"], who["name"], route_rules.STEP_LABELS.get(role, role),
                           req, f"{APP_URL}/ap/approve/{token}")
         _audit(db, req["id"], "AP_APPROVAL_EMAIL_SENT", by, meta={"to": who["email"], "role": role})
     except Exception as e:
@@ -450,6 +578,18 @@ def _po_html(req: dict) -> str:
             f"<span style='color:{color};font-weight:600'>{html.escape(m.get('message') or '')}</span></td></tr>")
 
 
+def _route_html(req: dict) -> str:
+    """Approval so far, for the approval pages."""
+    e = html.escape
+    steps = route_rules.progress(req)
+    if not steps:
+        return (f"<tr><td class='k'>Reviewed by</td><td>{e(req['reviewer_name'])}</td></tr>"
+                if req.get("reviewer_name") else "")
+    mark = {"done": "✓", "current": "●", "waiting": "○", "rejected": "✕", "cancelled": "–"}
+    cells = " → ".join(f"{mark.get(s['state'], '○')} {e(s['label'])}: {e(s['who'])}" for s in steps)
+    return f"<tr><td class='k'>Approval route</td><td>{cells}</td></tr>"
+
+
 def _summary_html(req: dict) -> str:
     e = html.escape
     ccy = req["currency"]
@@ -478,7 +618,7 @@ def _summary_html(req: dict) -> str:
             f"<tr><td class='k'>Prepared by</td><td>{e(req.get('prepared_by_name') or '')}</td></tr>"
             + (f"<tr><td class='k'>Reporting tags</td><td>{e(' · '.join(t['tag_name'] + ': ' + t['option_name'] for t in req['tags']))}</td></tr>"
                if req.get("tags") else "")
-            + (f"<tr><td class='k'>Reviewed by</td><td>{e(req['reviewer_name'])}</td></tr>" if req.get("reviewer_name") else "")
+            + _route_html(req)
             + f"</table><table><tr><th>Account</th><th>Description</th><th class='r'>Amount</th></tr>{lines}</table>")
 
 
@@ -496,7 +636,7 @@ async def ap_approval_page(token: str):
             f"<p>Comment (required to reject):</p><textarea name='comment'></textarea><p>"
             f"<button class='ok' name='action' value='approve'>Approve</button>"
             f"<button class='no' name='action' value='reject'>Reject</button></p></form>")
-    role = "Reviewer" if tok["approver_role"] == "reviewer" else "Final approver"
+    role = route_rules.STEP_LABELS.get(tok["approver_role"], tok["approver_role"])
     return _page(f"AP approval — {role}", "#111", _summary_html(req) + doc + form)
 
 
@@ -554,7 +694,7 @@ async def ap_approval_action(request: Request, token: str, action: str = Form(""
     if tok["status"] != "pending":
         return _page("Already actioned", "#6366f1", f"<p>This link was already used ({html.escape(tok['status'])}).</p>")
     req = _get_request(db, tok["request_id"])
-    expected = rules.PENDING_REVIEW if tok["approver_role"] == "reviewer" else rules.PENDING_FINAL
+    expected = route_rules.STEP_STATUS.get(tok["approver_role"])
     if req["status"] != expected:
         return _page("Not awaiting you", "#6366f1",
                      f"<p>{html.escape(req['reference'])} is no longer waiting for this approval "
@@ -566,6 +706,7 @@ async def ap_approval_action(request: Request, token: str, action: str = Form(""
         if not comment:
             return _page("Comment needed", "#b91c1c", "<p>Go back and say why you are rejecting it.</p>")
         db.from_("ap_approval_tokens").update({"status": "rejected", "action_at": now}).eq("id", tok["id"]).execute()
+        _withdraw_links(db, req["id"], keep_id=tok["id"])
         db.from_("ap_requests").update({"status": rules.REJECTED, "rejected_at": now,
                                         "rejection_reason": f"{who}: {comment}"}).eq("id", req["id"]).execute()
         _audit(db, req["id"], "AP_REJECTED", who, ip=ip, meta={"role": role, "comment": comment})
@@ -577,7 +718,23 @@ async def ap_approval_action(request: Request, token: str, action: str = Form(""
     db.from_("ap_approval_tokens").update({"status": "approved", "action_at": now}).eq("id", tok["id"]).execute()
     _audit(db, req["id"], f"AP_{role.upper()}_APPROVED", who, ip=ip, meta={"comment": comment} if comment else None)
 
-    if role == "reviewer":
+    route = req.get("approval_route")
+    if route:
+        name_f, at_f = route_rules.STEP_FIELDS[role]
+        upd = {name_f: who, at_f: now}
+        if role == route_rules.REVIEWER:       # who reviewed: kept off the later steps
+            route = {**route, role: {"name": who, "email": tok["approver_email"]}}
+            upd["approval_route"] = route
+            _withdraw_links(db, req["id"], keep_id=tok["id"])
+        nxt = route_rules.next_step(route, role)
+        if nxt:
+            db.from_("ap_requests").update({**upd, "status": route_rules.STEP_STATUS[nxt]}).eq("id", req["id"]).execute()
+            people = await _start_step(db, {**req, **upd}, nxt, who)
+            names = " / ".join(p["name"] for p in people)
+            return _page("Approved", "#16a34a", f"<p>Thank you. {html.escape(req['reference'])} has gone to "
+                                                f"{html.escape(names)} for {route_rules.STEP_LABELS[nxt].lower()}.</p>")
+        _withdraw_links(db, req["id"], keep_id=tok["id"])
+    elif role == "reviewer":
         upd = {"reviewer_name": who, "reviewed_at": now}
         if req.get("needs_final"):
             db.from_("ap_requests").update({**upd, "status": rules.PENDING_FINAL}).eq("id", req["id"]).execute()
@@ -639,20 +796,30 @@ async def post_bill(db, req: dict, by: str) -> dict:
                      "note": "Payments use Zoho's total (tax rounding)"})
     _audit(db, req["id"], "AP_ZOHO_BILL_CREATED", by, meta={"billId": bill_id, "billNumber": number,
                                                            "status": bill.get("status")})
-    try:
-        full = req if req.get("document_data") else _get_request(db, req["id"])
-        await attach_bill_document(req["zoho_org_id"], bill_id, base64.b64decode(full["document_data"]),
-                                   full.get("document_name") or "invoice.pdf", full.get("document_mime") or "application/pdf")
-        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACHED", by, meta={"billId": bill_id})
-    except Exception as e:
-        logger.exception("Attaching the invoice to bill %s failed", bill_id)
-        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACH_FAILED", by, meta={"billId": bill_id, "error": str(e)})
+    await attach_invoice(db, req, bill_id, by)
     if req.get("pr_id"):
         from app.routers.ap_pr import close_if_fully_billed
         close_if_fully_billed(db, req["pr_id"], by)
     _notify_preparer(db, req, f"Approved — Zoho Bill {number} created",
                      f"Bill {number} is open in Zoho for {req['vendor_name']}.")
     return {"ok": True, "bill_id": bill_id, "bill_number": number}
+
+
+async def attach_invoice(db, req: dict, bill_id: str, by: str) -> str:
+    """Attach the vendor's invoice to the Zoho bill → "" or the error. A
+    failure doesn't undo the bill: finance can retry from the request page."""
+    try:
+        full = req if req.get("document_data") else _get_request(db, req["id"])
+        if not full.get("document_data"):
+            raise RuntimeError("APEX has no invoice file for this request")
+        await attach_bill_document(req["zoho_org_id"], bill_id, base64.b64decode(full["document_data"]),
+                                   full.get("document_name") or "invoice.pdf", full.get("document_mime") or "application/pdf")
+        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACHED", by, meta={"billId": bill_id})
+        return ""
+    except Exception as e:
+        logger.exception("Attaching the invoice to bill %s failed", bill_id)
+        _audit(db, req["id"], "AP_ZOHO_INVOICE_ATTACH_FAILED", by, meta={"billId": bill_id, "error": str(e)})
+        return str(e)
 
 
 def _notify_preparer(db, req: dict, title: str, body: str) -> None:
@@ -669,7 +836,7 @@ def _notify_preparer(db, req: dict, title: str, body: str) -> None:
 @router.post("/api/ap/requests/{request_id}/retry-bill")
 async def ap_retry_bill(request: Request, request_id: str):
     user = get_current_user(request)
-    if user.get("role") not in {"admin", "preparer", "approver"}:
+    if user.get("role") not in FINANCE_ROLES:
         raise HTTPException(403, "Only finance can retry a Zoho bill")
     db = _db()
     req = _get_request(db, request_id)
@@ -679,6 +846,70 @@ async def ap_retry_bill(request: Request, request_id: str):
     return JSONResponse(result, status_code=200 if result["ok"] else 502)
 
 
+@router.post("/api/ap/requests/{request_id}/attach-invoice")
+async def ap_attach_invoice(request: Request, request_id: str):
+    """Finance: attach the invoice to the Zoho bill again (after Zoho refused it)."""
+    user = get_current_user(request)
+    if user.get("role") not in FINANCE_ROLES:
+        raise HTTPException(403, "Only finance can attach the invoice in Zoho")
+    db = _db()
+    req = _get_request(db, request_id)
+    if not req.get("zoho_bill_id") or req["status"] == rules.DELETED:
+        return JSONResponse({"error": "This request has no bill in Zoho"}, status_code=409)
+    err = await attach_invoice(db, req, req["zoho_bill_id"], user.get("name") or user.get("email", ""))
+    return JSONResponse({"ok": True} if not err else {"error": f"Zoho refused the invoice: {err}"},
+                        status_code=200 if not err else 502)
+
+
+def delete_block(db, req: dict) -> str:
+    """Why an admin can't delete this request ("" when they can)."""
+    if req["status"] == rules.DELETED:
+        return "It is already deleted"
+    if req["status"] == rules.PAID or float(req.get("amount_paid") or 0) > 0:
+        return "It has been paid: reverse the payment in Zoho first"
+    if req.get("payment_batch_id"):
+        return "It is in a payment batch: take it out of the batch first"
+    return ""
+
+
+@router.post("/api/ap/requests/{request_id}/delete")
+async def ap_delete(request: Request, request_id: str):
+    """Admin: remove a dummy / trial request. Its Zoho bill is deleted first;
+    if Zoho refuses, nothing changes in APEX. The record stays (status Deleted)
+    with its audit trail."""
+    user = get_current_user(request)
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Only an admin can delete a request")
+    db = _db()
+    req = _get_request(db, request_id)
+    block = delete_block(db, req)
+    if block:
+        return JSONResponse({"error": f"{req['reference']} can't be deleted: {block}"}, status_code=409)
+    by = user.get("name") or user.get("email", "")
+    zoho = {}
+    if req.get("zoho_bill_id"):
+        try:
+            zoho = await delete_bill(req["zoho_org_id"], req["zoho_bill_id"])
+        except Exception as e:
+            return JSONResponse({"error": f"Zoho refused to delete bill {req.get('zoho_bill_number') or ''}: {e}. "
+                                          "Nothing was changed in APEX."}, status_code=502)
+    db.from_("ap_requests").update({"status": rules.DELETED}).eq("id", request_id).execute()
+    for t in db.from_("ap_approval_tokens").select("id,status").eq("request_id", request_id).execute().data or []:
+        if t["status"] == "pending":
+            db.from_("ap_approval_tokens").update({"status": "superseded", "action_at": _now()}).eq("id", t["id"]).execute()
+    for t in db.from_("ap_recurring").select("id,active").eq("source_request_id", request_id).execute().data or []:
+        if t.get("active"):
+            db.from_("ap_recurring").update({"active": False, "deactivated_by": by,
+                                             "deactivated_at": _now()}).eq("id", t["id"]).execute()
+    _audit(db, request_id, "AP_DELETED", by, user.get("id"), _ip(request),
+           meta={"was": req["status"], "zohoBillId": req.get("zoho_bill_id"),
+                 "zohoBillNumber": req.get("zoho_bill_number"), "zohoMissing": bool(zoho.get("missing"))})
+    if req.get("pr_id"):
+        from app.routers.ap_pr import reopen_if_underbilled
+        reopen_if_underbilled(db, req["pr_id"], by)
+    return JSONResponse({"ok": True})
+
+
 @router.post("/api/ap/requests/{request_id}/cancel")
 async def ap_cancel(request: Request, request_id: str):
     user = get_current_user(request)
@@ -686,7 +917,7 @@ async def ap_cancel(request: Request, request_id: str):
     req = _get_request(db, request_id)
     if not _can_see(user, req) or (str(req.get("prepared_by_id")) != str(user.get("id")) and user.get("role") != "admin"):
         raise HTTPException(403, "Only the preparer or an admin can cancel it")
-    if req["status"] not in (rules.PENDING_REVIEW, rules.PENDING_FINAL):
+    if req["status"] not in rules.PENDING_STATUSES:
         return JSONResponse({"error": "Only a request still waiting for approval can be cancelled"}, status_code=409)
     db.from_("ap_requests").update({"status": rules.CANCELLED}).eq("id", request_id).execute()
     for t in db.from_("ap_approval_tokens").select("id,status").eq("request_id", request_id).execute().data or []:

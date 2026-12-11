@@ -1,4 +1,4 @@
-"""AP vendor bills: request → reviewer (→ final above the entity's limit) →
+"""AP vendor bills: request → Reviewer → 1st Approver → Finance Approval →
 Open Bill in Zoho. Run: python -m pytest tests/test_ap.py
 """
 import copy
@@ -31,6 +31,15 @@ def _form(**kw):
          "lines": [{"account_id": "A1", "description": "Rent Dec", "amount": "5,000.00"}]}
     f.update(kw)
     return f
+
+
+APPROVER_ROWS = [
+    {"id": "rv1", "entity": "*", "step": "reviewer", "name": "Rita Reviewer", "email": "rita@x.com", "active": True},
+    {"id": "rv2", "entity": "HCSSB", "step": "reviewer", "name": "Ravi Reviewer", "email": "ravi@x.com", "active": True},
+    {"id": "ap1", "entity": "*", "step": "approver", "name": "Adam Approver", "email": "adam@x.com", "active": True},
+    {"id": "fn1", "entity": "*", "step": "finance", "name": "Fiona Finance", "email": "fiona@x.com", "active": True},
+    {"id": "ex1", "entity": "HCSSB", "step": "executive", "name": "U1", "email": "u1@x.com", "active": True},
+]
 
 
 def _validate(form=None, document=PDF):
@@ -178,6 +187,7 @@ class _FakeDB:
 @pytest.fixture
 def env(monkeypatch):
     db = _FakeDB()
+    db.tables["ap_approvers"] = [dict(r) for r in APPROVER_ROWS]
     sent, bills, attached = [], [], []
     monkeypatch.setattr(ap_router, "get_db", lambda: db)
     monkeypatch.setattr(rules, "AP_FINAL_APPROVAL_LIMIT", {"HCSSB": 10000})
@@ -197,16 +207,27 @@ def env(monkeypatch):
         return {"bill_id": f"B{len(bills)}", "bill_number": payload["bill_number"], "status": "open"}
 
     async def attach(org, bill_id, data, name, mime):
+        if env_state.get("attach_fail"):
+            raise RuntimeError("Zoho bill attach error [2]: Invalid value passed for attachment")
         attached.append((bill_id, data, name))
+
+    deleted = []
+
+    async def delete_bill(org, bill_id):
+        if env_state.get("delete_fail"):
+            raise RuntimeError("Zoho bill delete error [9]: locked period")
+        deleted.append(bill_id)
+        return {"code": 0}
 
     env_state = {}
     monkeypatch.setattr(ap_router, "fetch_vendors", vendors)
     monkeypatch.setattr(ap_router, "fetch_accounts", accounts)
     monkeypatch.setattr(ap_router, "create_bill", create_bill)
     monkeypatch.setattr(ap_router, "attach_bill_document", attach)
+    monkeypatch.setattr(ap_router, "delete_bill", delete_bill)
     monkeypatch.setattr(ap_router, "email_ap_approval", lambda to, name, role, req, url: sent.append(("approval", to, role, url)))
     monkeypatch.setattr(ap_router, "email_ap_outcome", lambda to, req, title, body: sent.append(("outcome", to, title)))
-    return {"db": db, "sent": sent, "bills": bills, "attached": attached, "state": env_state}
+    return {"db": db, "sent": sent, "bills": bills, "attached": attached, "state": env_state, "deleted": deleted}
 
 
 def _client(role="preparer", uid="u1"):
@@ -216,34 +237,71 @@ def _client(role="preparer", uid="u1"):
     return c
 
 
-def _submit(client, amount="5000", **kw):
+def _submit(client, amount="5000", approver_id="ap1", **kw):
     data = {k: v for k, v in _form(**kw).items() if k != "lines"}
+    data.update(approver_id=approver_id)
     import json
     data["lines"] = json.dumps([{"account_id": "A1", "description": "Rent", "amount": amount}])
     return client.post("/api/ap/requests", data=data, files={"document": ("inv.pdf", b"%PDF-1.4 x", "application/pdf")})
 
 
-def _token(env, role):
+def _token(env, role, email=None):
     return next(t["token"] for t in env["db"].tables["ap_approval_tokens"]
-                if t["approver_role"] == role and t["status"] == "pending")
+                if t["approver_role"] == role and t["status"] == "pending"
+                and (email is None or t["approver_email"] == email))
 
 
-def test_within_limit_reviewer_approval_creates_open_bill(env):
+def _token_row(env, role, email):
+    return next(t for t in env["db"].tables["ap_approval_tokens"]
+                if t["approver_role"] == role and t["approver_email"] == email)
+
+
+def _approve_all(env, client=None):
+    """Approve every step still pending, in order; the last response."""
+    c, r = client or _client("approver", "fin"), None
+    for role in ("reviewer", "approver", "finance", "final"):
+        tok = next((t["token"] for t in env["db"].tables.get("ap_approval_tokens", [])
+                    if t["approver_role"] == role and t["status"] == "pending"), None)
+        if tok:
+            r = c.post(f"/ap/approve/{tok}", data={"action": "approve"})
+    return r
+
+
+def test_route_reviewer_then_first_approver_then_finance_creates_open_bill(env):
     c = _client()
     r = _submit(c)
     assert r.status_code == 200, r.text
     req = env["db"].tables["ap_requests"][0]
-    assert req["status"] == rules.PENDING_REVIEW and req["needs_final"] is False
+    assert req["status"] == rules.PENDING_REVIEW
+    assert req["approval_route"]["steps"] == ["reviewer", "approver", "finance"]
     assert req["reference"].startswith("AP-HCSSB-")
-    assert env["sent"][0][:3] == ("approval", "ikhram.merican@hexamatics.com", "Reviewer")
+    # every reviewer for the entity gets the link; the first to act decides
+    assert sorted(m[1] for m in env["sent"] if m[2] == "Reviewer") == ["ravi@x.com", "rita@x.com"]
 
-    tok = _token(env, "reviewer")
+    tok = _token(env, "reviewer", "rita@x.com")
     assert "Approve" in c.get(f"/ap/approve/{tok}").text            # GET only shows the page
     assert req["status"] == rules.PENDING_REVIEW
     r = c.post(f"/ap/approve/{tok}", data={"action": "approve"})
+    assert "Adam Approver for 1st approver" in r.text
+    assert req["status"] == rules.PENDING_APPROVAL and req["reviewer_name"] == "Rita Reviewer"
+    assert req["approval_route"]["reviewer"] == {"name": "Rita Reviewer", "email": "rita@x.com"}
+    other = _token_row(env, "reviewer", "ravi@x.com")
+    assert other["status"] == "superseded"
+    assert "Already actioned" in c.post(f"/ap/approve/{other['token']}", data={"action": "approve"}).text
+    assert env["sent"][-1][:3] == ("approval", "adam@x.com", "1st Approver")
+
+    r = c.post(f"/ap/approve/{_token(env, 'approver')}", data={"action": "approve"})
+    assert req["status"] == rules.PENDING_FINAL and req["first_approver_name"] == "Adam Approver"
+    assert env["sent"][-1][:3] == ("approval", "fiona@x.com", "Finance Approval")
+    assert env["bills"] == []
+
+    tok = _token(env, "finance")
+    r = c.post(f"/ap/approve/{tok}", data={"action": "approve"})
     assert "Bill INV-001 was created" in r.text
     assert req["status"] == rules.BILL_CREATED and req["zoho_bill_id"] == "B1"
+    assert req["final_approver_name"] == "Fiona Finance"
     assert env["bills"][0][0] == "897668064"
+    assert "U1 → Rita Reviewer → Adam Approver → Fiona Finance" in env["bills"][0][1]["notes"]
     assert env["attached"] == [("B1", b"%PDF-1.4 x", "inv.pdf")]
     assert ("outcome", "u1@x.com") == env["sent"][-1][:2]
     # the link can't be used twice
@@ -251,17 +309,89 @@ def test_within_limit_reviewer_approval_creates_open_bill(env):
     assert len(env["bills"]) == 1
 
 
-def test_above_limit_goes_to_final_approver(env):
+def test_finance_approval_goes_to_every_finance_approver_first_decides(env):
+    env["db"].tables["ap_approvers"].append({"id": "fn2", "entity": "HCSSB", "step": "finance", "name": "Hana Head",
+                                             "email": "hana@x.com", "active": True})
+    c = _client()
+    _submit(c)
+    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    c.post(f"/ap/approve/{_token(env, 'approver')}", data={"action": "approve"})
+    fin = [t for t in env["db"].tables["ap_approval_tokens"] if t["approver_role"] == "finance"]
+    assert sorted(t["approver_email"] for t in fin) == ["fiona@x.com", "hana@x.com"]
+    c.post(f"/ap/approve/{fin[1]['token']}", data={"action": "approve"})
+    req = env["db"].tables["ap_requests"][0]
+    assert req["status"] == rules.BILL_CREATED and req["final_approver_name"] == fin[1]["approver_name"]
+    assert fin[0]["status"] == "superseded"
+    assert "Already actioned" in c.post(f"/ap/approve/{fin[0]['token']}", data={"action": "approve"}).text
+    assert len(env["bills"]) == 1
+
+
+@pytest.mark.parametrize("picks, message", [
+    ({"approver_id": ""}, "Choose the 1st approver"),
+    ({"approver_id": "nope"}, "Choose the 1st approver"),
+    ({"approver_id": "rv1"}, "Choose the 1st approver"),             # not on the 1st approver list
+])
+def test_route_picks_are_checked(env, picks, message):
+    r = _submit(_client(), **picks)
+    assert r.status_code == 422 and message in " ".join(r.json()["errors"])
+    assert not env["db"].tables.get("ap_requests")
+
+
+def test_nobody_approves_their_own_request_or_takes_two_steps(env):
+    rows = env["db"].tables["ap_approvers"]
+    # the preparer can't pick themselves as 1st approver
+    rows.append({"id": "ap8", "entity": "*", "step": "approver", "name": "U1", "email": "u1@x.com", "active": True})
+    r = _submit(_client(), approver_id="ap8")
+    assert r.status_code == 422 and "Choose the 1st approver" in r.json()["errors"][0]
+    # the preparer is on the reviewer list too: the link goes to the others only
+    rows.append({"id": "rv9", "entity": "*", "step": "reviewer", "name": "U1", "email": "u1@x.com", "active": True})
+    # the 1st approver is also a reviewer: they don't review their own approval
+    rows.append({"id": "ap9", "entity": "*", "step": "approver", "name": "Rita Reviewer", "email": "rita@x.com",
+                 "active": True})
+    assert _submit(_client(), approver_id="ap9").status_code == 200
+    reviewers = [t["approver_email"] for t in env["db"].tables["ap_approval_tokens"] if t["approver_role"] == "reviewer"]
+    assert reviewers == ["ravi@x.com"]
+    # with no reviewer left the request can't start
+    rows[:] = [r for r in rows if r["id"] != "rv2"]
+    r = _submit(_client(), approver_id="ap9")
+    assert r.status_code == 422 and "No reviewer is set up" in r.json()["errors"][0]
+    # the only finance approver raising a bill: nobody left to approve it
+    r = _submit(_client(uid="fiona"))
+    assert r.status_code == 422 and "No finance approver" in r.json()["errors"][0]
+
+
+def test_empty_lists_say_ask_an_admin(env):
+    env["db"].tables["ap_approvers"] = [r for r in APPROVER_ROWS if r["step"] != "approver"]
+    r = _submit(_client())
+    assert r.status_code == 422 and "No 1st approver is set up for HCSSB" in r.json()["errors"][0]
+
+
+def test_reject_at_a_later_step_withdraws_the_rest(env):
+    env["db"].tables["ap_approvers"].append({"id": "fn2", "entity": "*", "step": "finance", "name": "Hana Head",
+                                             "email": "hana@x.com", "active": True})
+    c = _client()
+    _submit(c)
+    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    c.post(f"/ap/approve/{_token(env, 'approver')}", data={"action": "approve"})
+    tok = _token(env, "finance")
+    c.post(f"/ap/approve/{tok}", data={"action": "reject", "comment": "Not budgeted"})
+    req = env["db"].tables["ap_requests"][0]
+    assert req["status"] == rules.REJECTED and "Not budgeted" in req["rejection_reason"]
+    assert not [t for t in env["db"].tables["ap_approval_tokens"] if t["status"] == "pending"]
+
+
+def test_request_from_before_routes_finishes_on_the_old_flow(env):
     c = _client()
     _submit(c, amount="15000")
     req = env["db"].tables["ap_requests"][0]
-    assert req["needs_final"] is True
-    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    # as it was saved before this change: no route, waiting for the old reviewer
+    req.update(approval_route=None, needs_final=True)
+    tok = env["db"].tables["ap_approval_tokens"][0]
+    tok.update(approver_email="ikhram.merican@hexamatics.com", approver_name="Ikhram Merican")
+    c.post(f"/ap/approve/{tok['token']}", data={"action": "approve"})
     assert req["status"] == rules.PENDING_FINAL and req["reviewer_name"] == "Ikhram Merican"
-    assert env["bills"] == []
     c.post(f"/ap/approve/{_token(env, 'final')}", data={"action": "approve"})
     assert req["status"] == rules.BILL_CREATED and req["final_approver_name"] == "Praphulla Subedi"
-    assert "Ikhram Merican → Praphulla Subedi" in env["bills"][0][1]["notes"]
 
 
 def test_reject_needs_comment(env):
@@ -292,7 +422,7 @@ def test_zoho_failure_then_retry(env):
     c = _client()
     _submit(c)
     env["state"]["fail"] = True
-    r = c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    r = _approve_all(env, c)
     req = env["db"].tables["ap_requests"][0]
     assert "Zoho refused" in r.text and req["status"] == rules.BILL_FAILED
     assert _client("ap_preparer").post(f"/api/ap/requests/{req['id']}/retry-bill").status_code == 403
@@ -316,7 +446,11 @@ def test_pages_render(env):
     c = _client()
     _submit(c)
     req = env["db"].tables["ap_requests"][0]
-    assert "Vendor Bills" in c.get("/ap").text
+    page = c.get("/ap").text
+    assert "AP – Overheads" in page
+    # Purchase requests are their own module now, not a tab inside AP – Overheads.
+    assert 'hx-get="/ap/pr"' in page                        # sidebar link only
+    assert '<button class="hx-tab' in page and "Purchase requests</button>" not in page
     assert "New vendor bill" in c.get("/ap/new").text
     assert req["reference"] in c.get(f"/ap/{req['id']}").text
     assert c.get(f"/api/ap/requests/{req['id']}/invoice").content == b"%PDF-1.4 x"
@@ -333,6 +467,145 @@ def test_ap_preparer_is_confined_to_ap(env):
     # another AP preparer can't see it
     assert _client("ap_preparer", uid="p2").get(f"/api/ap/requests/{req['id']}/invoice").status_code == 404
 
+
+def test_approvers_page_and_admin_only_changes(env, monkeypatch):
+    from app.routers import ap_approvers
+    monkeypatch.setattr(ap_approvers, "_db", lambda: env["db"])
+    env["db"].tables["users"] = [{"name": "Hana Head", "email": "hana@x.com", "status": "active"}]
+    admin = _client("admin", "adm")
+    page = admin.get("/ap/approvers").text
+    assert "Rita Reviewer" in page and "Add to list" in page and "Hana Head · hana@x.com" in page
+    assert "Someone without an APEX account" in page and 'name="entities" value="*"' in page
+    fin = _client("preparer", "fx")
+    assert "Rita Reviewer" in fin.get("/ap/approvers").text and "Add to list" not in fin.get("/ap/approvers").text
+    assert _client("ap_preparer", "s1").get("/ap/approvers").status_code == 403
+
+    add = {"entity": "HCSSB", "step": "finance", "name": "Hana Head", "email": "Hana@X.com"}
+    assert fin.post("/api/ap/approvers", data=add).status_code == 403
+    assert admin.post("/api/ap/approvers", data=add).status_code == 200
+    assert admin.post("/api/ap/approvers", data=add).status_code == 409                  # already there
+    r = admin.post("/api/ap/approvers", data={**add, "entity": "NOPE", "step": "boss", "email": "x"})
+    assert r.status_code == 422 and len(r.json()["errors"]) == 3
+    new = env["db"].tables["ap_approvers"][-1]
+    assert new["email"] == "hana@x.com" and new["active"] is True
+
+    # One person, several entities at once; ones already listed are skipped.
+    many = {"step": "approver", "name": "Cara Outside", "email": "cara@vendor.com", "entities": ["HCSSB", "HNPL"]}
+    r = admin.post("/api/ap/approvers", data=many)
+    assert r.status_code == 200 and r.json()["added"] == ["HCSSB", "HNPL"]
+    r = admin.post("/api/ap/approvers", data={**many, "entities": ["HNPL", "HCI"]})
+    assert r.json()["added"] == ["HCI"] and r.json()["skipped"] == ["HNPL"]
+    r = admin.post("/api/ap/approvers", data={**many, "entities": ["*", "HCI"]})              # All wins
+    assert r.json()["added"] == ["*"]
+    assert admin.post("/api/ap/approvers", data={**many, "entities": []}).status_code == 422
+    env["db"].tables["ap_approvers"] = [r for r in env["db"].tables["ap_approvers"] if r["email"] != "cara@vendor.com"]
+
+    # The form offers the lists, without the person raising the request.
+    opts = _client(uid="rita").get("/api/ap/setup?entity=HCSSB")
+    assert opts.status_code in (200, 502)
+    from app.services import ap_route
+    o = ap_route.options(env["db"].tables["ap_approvers"], "HCSSB", "rita@x.com")
+    assert o["reviewer"] == [{"name": "Ravi Reviewer"}]
+    assert [f["name"] for f in o["finance"]] == ["Hana Head", "Fiona Finance"]
+
+    assert fin.post(f"/api/ap/approvers/{new['id']}/remove").status_code == 403
+    assert admin.post(f"/api/ap/approvers/{new['id']}/remove").status_code == 200
+    assert new["active"] is False and "hana@x.com</div>" not in admin.get("/ap/approvers").text
+    assert admin.post(f"/api/ap/approvers/{new['id']}/remove").status_code == 404
+
+
+def test_detail_shows_route_progress(env):
+    c = _client()
+    _submit(c)
+    req = env["db"].tables["ap_requests"][0]
+    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    page = c.get(f"/ap/{req['id']}").text
+    assert "apx-step is-done" in page and "apx-step is-current" in page and "Adam Approver" in page
+    assert "Pending 1st approver" in page
+    new = c.get("/ap/new").text
+    assert 'name="reviewer_id"' not in new and 'name="approver_id"' in new
+
+
+def test_failed_invoice_attach_can_be_retried(env):
+    env["state"]["attach_fail"] = True
+    c = _client()
+    _submit(c)
+    _approve_all(env)
+    req = env["db"].tables["ap_requests"][0]
+    assert req["status"] == rules.BILL_CREATED and env["attached"] == []
+    fin = _client("approver", "fin")
+    assert "Attach invoice to Zoho" in fin.get(f"/ap/{req['id']}").text
+    assert _client("ap_preparer").post(f"/api/ap/requests/{req['id']}/attach-invoice").status_code == 403
+    r = fin.post(f"/api/ap/requests/{req['id']}/attach-invoice")
+    assert r.status_code == 502 and "Invalid value" in r.json()["error"]
+    env["state"]["attach_fail"] = False
+    assert fin.post(f"/api/ap/requests/{req['id']}/attach-invoice").status_code == 200
+    assert env["attached"] == [("B1", b"%PDF-1.4 x", "inv.pdf")]
+    assert "Attach invoice to Zoho" not in fin.get(f"/ap/{req['id']}").text
+
+
+def test_zoho_attachment_names_are_cleaned():
+    from app.services.zoho import attachment_filename
+    assert attachment_filename("Hexamatics Nepal pvt.Ltd..pdf", "application/pdf") == "Hexamatics Nepal pvt Ltd.pdf"
+    assert attachment_filename("PRAPHULLA SUBEDI INVOICE.pdf", "application/pdf") == "PRAPHULLA SUBEDI INVOICE.pdf"
+    assert attachment_filename("scan", "image/png") == "scan.png"
+    assert attachment_filename("...pdf", "application/pdf", "invoice") == "invoice.pdf"
+
+
+def test_admin_deletes_a_trial_bill_and_its_zoho_bill(env):
+    c = _client()
+    _submit(c)
+    _approve_all(env)
+    req = env["db"].tables["ap_requests"][0]
+    admin = _client("admin", "adm")
+    assert _client("approver", "fin").post(f"/api/ap/requests/{req['id']}/delete").status_code == 403
+    assert "Delete (and Zoho bill)" in admin.get(f"/ap/{req['id']}").text
+
+    env["state"]["delete_fail"] = True                                 # Zoho refuses: nothing changes
+    r = admin.post(f"/api/ap/requests/{req['id']}/delete")
+    assert r.status_code == 502 and "Nothing was changed" in r.json()["error"]
+    assert req["status"] == rules.BILL_CREATED
+    env["state"]["delete_fail"] = False
+
+    assert admin.post(f"/api/ap/requests/{req['id']}/delete").status_code == 200
+    assert env["deleted"] == ["B1"] and req["status"] == rules.DELETED
+    assert "AP_DELETED" in [e["event_type"] for e in env["db"].tables["ap_audit_log"]]
+    assert req["reference"] not in admin.get("/ap").text                # hidden from the list…
+    assert req["reference"] in admin.get("/ap?status=deleted").text     # …unless asked for
+    assert admin.post(f"/api/ap/requests/{req['id']}/delete").status_code == 409
+    # the same invoice can be raised again
+    assert _submit(c).status_code == 200
+
+
+def test_pending_bill_delete_withdraws_links_and_paid_bill_is_refused(env):
+    c = _client()
+    _submit(c)
+    req = env["db"].tables["ap_requests"][0]
+    admin = _client("admin", "adm")
+    assert admin.post(f"/api/ap/requests/{req['id']}/delete").status_code == 200
+    assert env["deleted"] == []                                          # no Zoho bill yet
+    assert all(t["status"] == "superseded" for t in env["db"].tables["ap_approval_tokens"])
+    _submit(c, invoice_number="INV-002")
+    paid = env["db"].tables["ap_requests"][-1]
+    paid["amount_paid"] = 10
+    r = admin.post(f"/api/ap/requests/{paid['id']}/delete")
+    assert r.status_code == 409 and "paid" in r.json()["error"]
+
+
+def test_pages_refresh_themselves_when_an_email_approval_lands(env):
+    c = _client()
+    _submit(c)
+    req = env["db"].tables["ap_requests"][0]
+    page = c.get(f"/ap/{req['id']}").text
+    assert 'id="apx-live"' in page and "/api/ap/live?what=bill&amp;id=" in page
+    before = c.get(f"/api/ap/live?what=bill&id={req['id']}").json()["stamp"]
+    listed = c.get("/api/ap/live?what=bills").json()["stamp"]
+    assert c.get(f"/api/ap/live?what=bill&id={req['id']}").json()["stamp"] == before     # nothing changed
+    # the reviewer approves from the email link (no session)
+    c.post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    assert c.get(f"/api/ap/live?what=bill&id={req['id']}").json()["stamp"] != before
+    assert c.get("/api/ap/live?what=bills").json()["stamp"] != listed
+    assert c.get("/api/ap/live?what=nope").status_code == 400
 
 def test_nepal_tds_books_to_the_sub_account_then_falls_back_to_parent():
     from app.services.ap import wht_account, wht_types

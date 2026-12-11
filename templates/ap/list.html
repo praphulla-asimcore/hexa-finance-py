@@ -2,23 +2,23 @@
 <div class="pf-screen fade-in">
   <div class="pf-list-header">
     <div>
-      <h1 class="screen-title">Vendor Bills</h1>
-      <p class="screen-subtitle">Vendor invoices approved in APEX and created as Open Bills in Zoho</p>
+      <h1 class="screen-title">AP – Overheads</h1>
+      <p class="screen-subtitle">Vendor bills approved in APEX and created as Open Bills in Zoho</p>
     </div>
     {% if user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
     <button class="btn btn-primary" hx-get="/ap/new" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML">
-      New vendor bill
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>New vendor bill
     </button>
     {% endif %}
   </div>
 
   {% set tab = 'bills' %}{% include "ap/_tabs.html" %}
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px">
-    <button class="btn btn-sm {% if not status %}btn-primary{% else %}btn-secondary{% endif %}"
+  <div class="hx-chips">
+    <button class="hx-chip {% if not status %}is-active{% endif %}"
       hx-get="/ap" hx-target="#main-content" hx-push-url="true">All</button>
     {% for key, lab in status_labels.items() %}
-    <button class="btn btn-sm {% if status == key %}btn-primary{% else %}btn-secondary{% endif %}"
-      hx-get="/ap?status={{ key }}" hx-target="#main-content" hx-push-url="true">{{ lab[0] }}</button>
+    <button class="hx-chip {% if status == key %}is-active{% endif %}"
+      hx-get="/ap?status={{ key }}" hx-target="#main-content" hx-push-url="true"><span class="hx-chip-dot"></span>{{ lab[0] }}</button>
     {% endfor %}
   </div>
 
@@ -48,3 +48,4 @@
   </div>
   {% endif %}
 </div>
+{% include "ap/_live.html" %}

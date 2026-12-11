@@ -1,22 +1,21 @@
 """Purchase requests (PR → PO → bill) — rules only, no DB or Zoho calls.
 
-A PR asks for approval to spend *before* buying. It is approved like a bill
-(app/services/ap.py: the entity's reviewer, then the final approver above the
-entity's limit), and on approval APEX creates the Purchase Order in the
-entity's Zoho Books. If no vendor was chosen on the PR, finance picks one and
+A PR asks for approval to spend *before* buying. The requester picks the
+Reviewer and the 1st Approver, then finance approves (app/services/ap_route.py),
+and on approval APEX creates the Purchase Order in the entity's Zoho Books. If no vendor was chosen on the PR, finance picks one and
 issues the PO afterwards.
 
 The vendor's invoice is then raised as a bill *against the PO*: APEX checks it
-against what is left on the PO (AP_PO_TOLERANCE_PCT). A matched bill needs
-only the reviewer (AP_PO_MATCHED_REVIEWER_ONLY), because the spend was already
-approved; a bill over the PO goes through the full approval with the overrun
+against what is left on the PO (AP_PO_TOLERANCE_PCT). Finance raises it; a
+matched bill needs Finance Approval only, because the spend was already
+approved; a bill over the PO goes through the full route with the overrun
 shown. Bills above AP_PR_REQUIRED_ABOVE must be raised against a PO.
 """
 import re
 from datetime import date
 
-from app.config import (AP_FUND_TYPES, AP_PO_MATCHED_REVIEWER_ONLY, AP_PO_TOLERANCE_PCT, AP_PR_QUOTE_BANDS,
-                        AP_PR_REQUIRED_ABOVE, ORGS, get_entity_currency)
+from app.config import (AP_FUND_TYPES, AP_PO_MATCHED_REVIEWER_ONLY, AP_PO_TOLERANCE_PCT, AP_PR_DEPARTMENTS,
+                        AP_PR_QUOTE_BANDS, AP_PR_REQUIRED_ABOVE, AP_PR_SEQ_START, ORGS, get_entity_currency)
 from app.services import ap as bills
 from app.services.ap import BILL_ACCOUNT_TYPES, DOC_TYPES, MAX_DOC_BYTES, MIN_PURPOSE_CHARS, _r2
 
@@ -25,6 +24,7 @@ MIN_TITLE_CHARS = 5
 
 # Statuses
 PENDING_REVIEW = bills.PENDING_REVIEW
+PENDING_APPROVAL = bills.PENDING_APPROVAL
 PENDING_FINAL = bills.PENDING_FINAL
 APPROVED = "approved"          # approved, PO not issued yet (no vendor chosen, or waiting for finance)
 PO_FAILED = "po_failed"        # approved, but Zoho refused the PO — retry
@@ -32,29 +32,37 @@ PO_ISSUED = "po_issued"        # open PO in Zoho: bills can be raised against it
 CLOSED = "closed"              # fully billed, or closed by finance
 REJECTED = bills.REJECTED
 CANCELLED = bills.CANCELLED
-PENDING = {PENDING_REVIEW, PENDING_FINAL}
+DELETED = bills.DELETED
+PENDING = bills.PENDING_STATUSES
 
 STATUS_LABELS = {
     PENDING_REVIEW: ("Pending reviewer", "warning"),
-    PENDING_FINAL: ("Pending final approver", "warning"),
+    PENDING_APPROVAL: ("Pending 1st approver", "warning"),
+    PENDING_FINAL: ("Pending finance approval", "warning"),
     APPROVED: ("Approved — PO to issue", "info"),
     PO_FAILED: ("Approved — Zoho PO failed", "danger"),
     PO_ISSUED: ("PO issued", "success"),
     CLOSED: ("Closed", "neutral"),
     REJECTED: ("Rejected", "danger"),
     CANCELLED: ("Cancelled", "neutral"),
+    DELETED: ("Deleted", "neutral"),
 }
 
 # Bills that count against a PO: everything raised and not rejected / cancelled.
 BILLED_STATUSES = bills.OPEN_STATUSES
 
 
-def next_reference(existing_refs, entity: str, year: int) -> str:
-    """PR-<ENTITY>-<YEAR>-<NNNN>, one sequence per entity and year."""
-    prefix = f"PR-{entity}-{year}-"
-    seqs = [int(r[len(prefix):]) for r in existing_refs
-            if str(r).startswith(prefix) and str(r)[len(prefix):].isdigit()]
-    return f"{prefix}{max(seqs, default=0) + 1:04d}"
+_TRACKING_RE = re.compile(r"^[A-Z]+-\d{4}-\d{4}-(\d{3,})$")
+
+
+def next_reference(existing_refs, entity: str, submitted: date, start: int | None = None) -> str:
+    """The PR tracking number: <ENTITY>-<YYYY>-<MMDD>-<NNN>, e.g. HSSB-2026-1203-079.
+    NNN is one running number across all entities and years, continuing the
+    Google Sheet tracker (AP_PR_SEQ_START). Older APEX references
+    (PR-HSSB-2026-0001) don't count."""
+    seqs = [int(m.group(1)) for m in (_TRACKING_RE.match(str(r)) for r in existing_refs) if m]
+    seq = max(seqs + [AP_PR_SEQ_START if start is None else start]) + 1
+    return f"{entity}-{submitted:%Y}-{submitted:%m%d}-{seq:03d}"
 
 
 def quotes_required(total_base: float, bands=None) -> int:
@@ -118,6 +126,10 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
     fund_type = str(form.get("fund_type") or "").strip().lower()
     if fund_type not in AP_FUND_TYPES:
         errors.append("Choose a fund type")
+    department = next((d for d in AP_PR_DEPARTMENTS
+                       if d.lower() == " ".join(str(form.get("department") or "").split()).lower()), "")
+    if not department:
+        errors.append("Choose your department")
     purpose = " ".join(str(form.get("business_purpose") or "").split())
     if len(purpose) < MIN_PURPOSE_CHARS:
         errors.append(f"Business justification must be at least {MIN_PURPOSE_CHARS} characters")
@@ -196,7 +208,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
         return None, errors
     return {
         "entity": entity, "entity_name": org["name"], "zoho_org_id": org["id"],
-        "title": title, "business_purpose": purpose, "fund_type": fund_type,
+        "title": title, "business_purpose": purpose, "fund_type": fund_type, "department": department,
         "needed_by": needed.isoformat(), "currency": currency, "exchange_rate": rate,
         "vendor_id": vendor["id"] if vendor else None, "vendor_name": vendor["name"] if vendor else None,
         "lines": lines, "tags": chosen_tags, "subtotal": subtotal, "tax_total": tax_total,
@@ -209,7 +221,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
 def po_payload(pr: dict, vendor_id: str, today: date) -> dict:
     """The Zoho Purchase Order for an approved PR: the PR reference as Ref#."""
     approvals = " → ".join(n for n in (pr.get("prepared_by_name"), pr.get("reviewer_name"),
-                                       pr.get("final_approver_name")) if n)
+                                       pr.get("first_approver_name"), pr.get("final_approver_name")) if n)
     tags = [{"tag_id": t["tag_id"], "tag_option_id": t["option_id"]} for t in pr.get("tags") or []]
     items = []
     for l in pr["lines"]:
@@ -226,7 +238,9 @@ def po_payload(pr: dict, vendor_id: str, today: date) -> dict:
         "reference_number": pr["reference"],
         "date": today.isoformat(),
         "line_items": items,
-        "notes": (f"{pr['reference']} – {pr['title']}\n{pr.get('business_purpose', '')}\n"
+        "notes": (f"{pr['reference']} – {pr['title']}"
+                  + (f" ({pr['department']})" if pr.get("department") else "")
+                  + f"\n{pr.get('business_purpose', '')}\n"
                   f"Approved in APEX: {approvals}")[:1000],
     }
     if needed and needed >= today.isoformat():

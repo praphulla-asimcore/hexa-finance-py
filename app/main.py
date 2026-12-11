@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.config import PUBLIC_DIR, TEMPLATES_DIR
 from app.deps import try_get_user
-from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments, ap_recurring, ap_pr
+from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments, ap_recurring, ap_pr, ap_approvers
 from app.jobs import aria_sync, hexaflow_events_sync, ap_daily
 
 # Surface app logs (email send/fail, approval-token errors) in the Vercel
@@ -32,6 +32,7 @@ app.include_router(ingest.router)
 app.include_router(ap_payments.router)  # before ap: /ap/payments is not an AP request id
 app.include_router(ap_recurring.router)  # before ap: /ap/recurring likewise
 app.include_router(ap_pr.router)  # before ap: /ap/pr likewise
+app.include_router(ap_approvers.router)  # before ap: /ap/approvers likewise
 app.include_router(ap.router)
 app.include_router(aria_sync.router)
 app.include_router(ap_daily.router)
@@ -39,7 +40,7 @@ app.include_router(hexaflow_events_sync.router)
 
 # AP preparers (people across the company who raise vendor bills) see the AP
 # module only — never payroll, CSI or consultant data.
-_AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/login", "/logout", "/accept-invite", "/api/auth/",
+_AP_PREPARER_PATHS = ("/ap", "/api/ap/", "/settings", "/login", "/logout", "/accept-invite", "/api/auth/",
                       "/css/", "/hexa-logo.png", "/api/health")
 
 

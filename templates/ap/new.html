@@ -58,7 +58,7 @@
               <datalist id="ap-vendor-list"></datalist>
               <input type="hidden" name="vendor_id" id="ap-vendor">
               <div class="hint" id="ap-vendor-hint">Type to search the vendor list</div></div>
-            <div class="apf-field"><label>Purchase order <span style="font-weight:400;color:var(--text-muted)">(if there is one)</span></label>
+            <div class="apf-field"{% if user.role not in ['admin','preparer','approver'] %} style="display:none"{% endif %}><label>Purchase order <span style="font-weight:400;color:var(--text-muted)">(if there is one)</span></label>
               <select name="pr_id" id="ap-pr" onchange="apPickPO()" disabled><option value="">No purchase order</option></select>
               <div class="hint" id="ap-pr-hint">Open POs of the entity from approved purchase requests</div></div>
             <div class="apf-field"><label id="ap-inv-label">Vendor invoice number</label>
@@ -109,6 +109,7 @@
               <div class="apf-seg"><label><input type="radio" name="vendor_registration" value="yes">Yes</label><label><input type="radio" name="vendor_registration" value="no">No</label><label><input type="radio" name="vendor_registration" value="not_required">Not required</label></div></div>
           </div>
         </section>
+        {% set rp = 'ap' %}{% include "ap/_route_picker.html" %}
         {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
       </div>
 
@@ -131,7 +132,7 @@
           <div id="ap-po-match" class="apf-pill" style="display:none;margin-top:10px;width:100%;justify-content:center"></div>
           <ul class="apf-check" id="ap-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="ap-submit" type="submit">Submit for approval</button>
-          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the entity's reviewer, and to the final approver above the entity's limit.</p>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you choose, then finance approval. A bill within its PO goes to finance only.</p>
         </section>
       </aside>
     </div>
@@ -197,6 +198,7 @@
     vs.disabled = true; vs.value = ''; $('ap-vendor').value = ''; $('ap-vendor-list').innerHTML = '';
     document.querySelector('#ap-lines tbody').innerHTML = '';
     apState.pos = [];
+    apxRouteFill('ap', null);
     if (!entity) { vs.placeholder = 'Choose the entity first'; apVendorChanged(); return; }
     vs.placeholder = 'Loading vendors from Zoho…'; $('ap-vendor-hint').textContent = 'Loading…';
     const [vr, ar, sr] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
@@ -205,6 +207,7 @@
     if (!vr.ok || !ar.ok) { apErrors([vj.error || aj.error || 'Could not read Zoho']); vs.placeholder = 'Zoho unavailable'; return; }
     apState.vendors = vj.vendors; apState.accounts = aj.accounts; apState.base = aj.baseCurrency;
     apState.taxes = sj.taxes; apState.tags = sj.tags; apState.wht = sj.wht;
+    apxRouteFill('ap', sj.approvers || null);
     $('ap-vendor-list').innerHTML = apState.vendors.map(v => `<option value="${esc(vLabel(v))}">`).join('');
     $('ap-wht').innerHTML = '<option value="">None</option>' + sj.wht.map(w => `<option value="${esc(w.code)}">${esc(w.label)}</option>`).join('');
     $('ap-tags').innerHTML = sj.tags.map(t => `<div class="apf-field"><label>${esc(t.tag_name)}</label>
@@ -351,9 +354,10 @@
     if (po && apState.gross > 0) {
       const over = r2(apState.gross - po.remaining), ok = over <= r2(po.total_amount * PO_TOL / 100);
       pm.style.display = 'flex'; pm.className = 'apf-pill ' + (ok ? 'ok' : 'err');
-      pm.textContent = ok ? `Within PO ${po.zoho_po_number || po.reference}: ${po.currency} ${fmt(po.remaining)} left — reviewer approval only`
-                          : `Over PO by ${po.currency} ${fmt(over)} — goes through full approval`;
-    } else pm.style.display = 'none';
+      pm.textContent = ok ? `Within PO ${po.zoho_po_number || po.reference}: ${po.currency} ${fmt(po.remaining)} left — finance approval only`
+                          : `Over PO by ${po.currency} ${fmt(over)} — goes through the full approval route`;
+      apxRouteMode('ap', ok);
+    } else { pm.style.display = 'none'; apxRouteMode('ap', false); }
     apCheck();
   };
   window.apCheck = function () {
@@ -371,6 +375,7 @@
       ['Fund type and compliance answers', !!(form.fund_type.value && form.contract_on_file.value && form.vendor_registration.value)],
     ];
     if ($('ap-rate-box').style.display !== 'none') items.splice(2, 0, ['Exchange rate', num($('ap-rate').value) > 0]);
+    items.push(apxRouteCheck('ap'));
     const lim = PR_LIMITS[$('ap-entity').value], rate = num($('ap-rate').value) || 1;
     if (!adv && lim !== undefined && apState.gross * rate > lim)
       items.push([`Purchase order (bills above ${apState.base} ${fmt(lim)} need one)`, !!$('ap-pr').value]);

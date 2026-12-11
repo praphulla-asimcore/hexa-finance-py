@@ -11,7 +11,7 @@ from app.routers import ap_payments as pr
 from app.routers import ap_recurring
 from app.services import ap as rules
 
-from test_ap import _client, _submit, _token, env  # noqa: F401
+from test_ap import _approve_all, _client, _submit, _token, env  # noqa: F401
 
 
 def test_recurring_due_rules():
@@ -36,7 +36,7 @@ def test_check_recurring_form():
 def _approved_bill(env):
     c = _client()
     assert _submit(c).status_code == 200
-    _client("reviewer", "rv").post(f"/ap/approve/{_token(env, 'reviewer')}", data={"action": "approve"})
+    _approve_all(env)
     req = env["db"].tables["ap_requests"][0]
     assert req["status"] == rules.BILL_CREATED
     return c, req
@@ -59,10 +59,19 @@ def test_set_up_and_raise_monthly(env, monkeypatch):
     assert new["invoice_number"] == "ACME-RENT-2027-01" and new["invoice_date"] == "2027-01-03"
     assert new["due_date"] == "2027-02-02"                     # same 30-day terms as the source bill
     assert new["status"] == rules.PENDING_REVIEW and new["recurring_id"]
+    # the same 1st approver as the template's bill; the reviewer list is asked afresh
+    assert new["approval_route"] == {k: v for k, v in req["approval_route"].items() if k != "reviewer"}
     assert new["prepared_by_id"] == req["prepared_by_id"] and new["amount_check"]["status"] == "recurring"
     assert env["sent"][sent_before][0] == "approval"
     # Same day again: nothing new.
     assert asyncio.run(ap_daily.run_ap_daily(date(2027, 1, 3)))["raised"] == []
+
+    # The 1st approver is taken off the list: next month's bill is not raised, the owner is told.
+    adam = next(r for r in env["db"].tables["ap_approvers"] if r["id"] == "ap1")
+    adam["active"] = False
+    out = asyncio.run(ap_daily.run_ap_daily(date(2027, 2, 3)))
+    assert out["raised"] == [] and "no longer a 1st approver" in out["failed"][0]["error"]
+    adam["active"] = True
 
     tpl = env["db"].tables["ap_recurring"][0]
     assert _client("preparer", "someone").post(f"/api/ap/recurring/{tpl['id']}/deactivate").status_code == 200
@@ -100,12 +109,13 @@ def test_reminders(env, monkeypatch):
     sent = len(env["sent"])
     # Token made "2026-12-08" (fake DB): nothing on day 1, a reminder on day 2, then every 2 days.
     assert ap_daily.run_reminders(env["db"], date(2026, 12, 9))["billReminders"] == 0
-    assert ap_daily.run_reminders(env["db"], date(2026, 12, 10))["billReminders"] == 1
+    # both reviewers on the list hold a link, so both are reminded
+    assert ap_daily.run_reminders(env["db"], date(2026, 12, 10))["billReminders"] == 2
     assert env["sent"][sent][0] == "approval"
-    tok = env["db"].tables["ap_approval_tokens"][0]
-    tok["reminded_at"] = "2026-12-10T01:00:00"
+    for tok in env["db"].tables["ap_approval_tokens"]:
+        tok["reminded_at"] = "2026-12-10T01:00:00"
     assert ap_daily.run_reminders(env["db"], date(2026, 12, 11))["billReminders"] == 0
-    assert ap_daily.run_reminders(env["db"], date(2026, 12, 12))["billReminders"] == 1
+    assert ap_daily.run_reminders(env["db"], date(2026, 12, 12))["billReminders"] == 2
 
     env["db"].tables.setdefault("ap_payment_batches", []).append(
         {"id": "PB1", "reference": "APPAY-HCSSB-2026-0001", "entity": "HCSSB", "status": "approved",
