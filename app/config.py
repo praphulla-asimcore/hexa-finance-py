@@ -181,9 +181,9 @@ AP_WHT_TYPES: dict = {
         {"code": "PPH26_20", "label": "PPh 26 — foreign vendor 20%", "rate": 20.0, "accounts": ["PPh 26 Payable", "Tax Payable - PPh 26"]},
     ],
     "NP": [
-        {"code": "TDS_1_5", "label": "TDS — service, VAT-registered vendor 1.5%", "rate": 1.5, "accounts": ["TDS Payable"]},
-        {"code": "TDS_15", "label": "TDS — service, non-VAT vendor 15%", "rate": 15.0, "accounts": ["TDS Payable"]},
-        {"code": "TDS_10_RENT", "label": "TDS — rent 10%", "rate": 10.0, "accounts": ["TDS Payable"]},
+        {"code": "TDS_1_5", "label": "TDS — service, VAT-registered vendor 1.5%", "rate": 1.5, "accounts": ["TDS Payable- Other Expenses", "TDS Payable"]},
+        {"code": "TDS_15", "label": "TDS — service, non-VAT vendor 15%", "rate": 15.0, "accounts": ["TDS Payable- Other Expenses", "TDS Payable"]},
+        {"code": "TDS_10_RENT", "label": "TDS — rent 10%", "rate": 10.0, "accounts": ["TDS on House Rent", "TDS Payable"]},
     ],
     "MY": [
         {"code": "WHT_109B_10", "label": "WHT s.109B — non-resident services 10%", "rate": 10.0, "accounts": ["Withholding Tax Payable"]},

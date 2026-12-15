@@ -606,3 +606,13 @@ def test_pages_refresh_themselves_when_an_email_approval_lands(env):
     assert c.get(f"/api/ap/live?what=bill&id={req['id']}").json()["stamp"] != before
     assert c.get("/api/ap/live?what=bills").json()["stamp"] != listed
     assert c.get("/api/ap/live?what=nope").status_code == 400
+
+def test_nepal_tds_books_to_the_sub_account_then_falls_back_to_parent():
+    from app.services.ap import wht_account, wht_types
+    accts = [{"id": "P", "name": "TDS Payable"}, {"id": "O", "name": "TDS Payable- Other Expenses"},
+             {"id": "R", "name": "TDS on House Rent"}]
+    by = {w["code"]: w for w in wht_types("HNPL")}
+    assert wht_account(by["TDS_1_5"], accts)["id"] == "O"
+    assert wht_account(by["TDS_15"], accts)["id"] == "O"
+    assert wht_account(by["TDS_10_RENT"], accts)["id"] == "R"
+    assert wht_account(by["TDS_10_RENT"], accts[:1])["id"] == "P"
