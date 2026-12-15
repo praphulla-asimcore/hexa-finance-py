@@ -246,9 +246,9 @@ def test_one_journal_per_client_and_one_per_huawei_ic(entities):
 
 
 def test_unknown_client_is_resolved_by_name_or_refused():
-    ids, problems = ida.resolve_id_accounts([{"id": "W1", "name": "Salary CTC - Wipro"}],
-                                            ["expense:wipro", "expense:acme", "pph21"])
-    assert ids == {"expense:wipro": "W1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
+    ids, problems = ida.resolve_id_accounts([{"id": "M1", "name": "Salary CTC - Mercans"}],
+                                            ["expense:mercans", "expense:acme", "pph21"])
+    assert ids == {"expense:mercans": "M1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
     assert problems == ["no Zoho account named 'Salary CTC - acme'"]
 
 
@@ -401,12 +401,24 @@ def test_revenue_accrual_skips_clients_already_posted(monkeypatch):
     assert res["success"] and res["posted"] == 0 and posted == []
 
 
-def test_revenue_account_missing_from_chart_blocks_posting(monkeypatch):
-    posted = []
-    _zoho(monkeypatch, posted)
-    kase = _case([{"sheetName": "x", "employees": [_billed("Wipro", 1_000_000)]}])
-    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
-    assert not res["success"] and "Revenue - Wipro" in res["error"] and posted == []
+def test_revenue_account_missing_from_chart_is_refused():
+    ids, problems = ida.resolve_id_accounts([], ["revenue:acme"])
+    assert ids == {} and problems == ["no Zoho account named 'Revenue - acme'"]
+
+
+def test_wipro_is_novartis_and_books_to_sky_systems():
+    """Wipro is the client, Novartis its project (finance, 15 Dec 2026)."""
+    emp = _billed("Wipro", 1_000_000)
+    assert ida.expense_key(emp) == "expense:wipro"
+    assert ida._pinned_id("expense:wipro") == ida.ID_CLIENT_EXPENSE["novartis"][1]
+    groups, other, _ = ida.id_revenue_journals([emp], "2026-11")
+    assert other == {} and [(g["key"], g["amount"]) for g in groups] == [("revenue:wipro", 1_000_000)]
+    assert ida._pinned_id("revenue:wipro") == ida._pinned_id("revenue:novartis") == "3002805000009902002"
+
+
+def test_huawei_leavers_revenue_goes_to_revenue_huawei_resigned():
+    assert ida._pinned_id("revenue:huawei") == "3002805000009592024"
+    assert ida.account_label("revenue:huawei") == "Revenue - Huawei - Resigned"
 
 
 def _mandiri_records(xlsx_bytes):

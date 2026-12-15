@@ -77,9 +77,10 @@ invoiced in the month is accrued, client-wise:
     CR Revenue - <client>             (under Employer of Record Services (EOR))
 
 Huawei: only people leaving in the month (their total_billing; regular
-consultants are invoiced in advance through the BRD). Huawei IC: ctc_hexa,
-on Revenue - Huawei IC. Ericsson, Novartis (Revenue - Sky Systems): everyone's
-total_billing. Amdocs, Link Net, Mercans, Subex/HSPL, xFusion, QualityKiosk
+consultants are invoiced in advance through the BRD), on Revenue - Huawei -
+Resigned. Huawei IC: ctc_hexa, on Revenue - Huawei IC. Ericsson, and Wipro /
+Novartis (Wipro is the client, Novartis its project; Salary CTC and Revenue -
+Sky Systems): everyone's total_billing. Amdocs, Link Net, Mercans, Subex/HSPL, xFusion, QualityKiosk
 and Multiplier are invoiced: no accrual. The uploaded pay file has no billing,
 so a pay-file case accrues no revenue. A client on neither list is not
 accrued and is named in the result for finance.
@@ -220,8 +221,10 @@ ID_CLIENT_EXPENSE: dict = {
     "huawei ic":    ("Salary CTC - Huawei IC",    "3002805000009029006"),
     "xfusion":      ("Salary CTC - xFusion",      "3002805000009029010"),
     "ericsson":     ("Salary CTC - Ericsson",     "3002805000009029014"),
-    # Novartis consultants are Sky Systems' (finance, 11 Dec 2026).
+    # Wipro is the client, Novartis its project: both are Sky Systems'
+    # (finance, 11 and 15 Dec 2026).
     "novartis":     ("Salary CTC - Sky Systems",  "3002805000010053022"),
+    "wipro":        ("Salary CTC - Sky Systems",  "3002805000010053022"),
     "sky systems":  ("Salary CTC - Sky Systems",  "3002805000010053022"),
     "qualitykiosk": ("Salary CTC - QualityKiosk", "3002805000009029022"),
     "multiplier":   ("Salary CTC - Multiplier",   "3002805000009029026"),
@@ -242,19 +245,22 @@ ID_CLIENT_EXPENSE: dict = {
 # Clients invoiced in the month get no accrual; any other client is reported,
 # not guessed.
 ID_REVENUE_ACCRUAL_CLIENTS: dict = {
-    "huawei":      ("Revenue - Huawei",),
+    "huawei":      ("Revenue - Huawei - Resigned",),   # leavers only (finance, 15 Dec 2026)
     "huawei ic":   ("Revenue - Huawei IC",),
     "ericsson":    ("Revenue - Ericsson",),
-    "novartis":    ("Revenue - Sky Systems",),     # follows the cost (Salary CTC - Sky Systems)
+    # Wipro (client) / Novartis (project): Revenue - Sky Systems from the
+    # Sep 2026 payroll on (finance, 15 Dec 2026).
+    "novartis":    ("Revenue - Sky Systems",),
+    "wipro":       ("Revenue - Sky Systems",),
     "sky systems": ("Revenue - Sky Systems",),
-    "wipro":       ("Revenue - Wipro",),           # not in the November tracker; kept from finance's entries sheet
 }
 ID_REVENUE_BASIS: dict = {"huawei": "leavers", "huawei ic": "ctc"}   # others: "billing"
 ID_REVENUE_ACCOUNT_IDS: dict = {                 # pinned from the live chart, 2026-12-15
-    "huawei":      "3002805000009114309",
+    "huawei":      "3002805000009592024",      # Revenue - Huawei - Resigned
     "huawei ic":   "3002805000009114312",
     "ericsson":    "3002805000009114318",
     "novartis":    "3002805000009902002",
+    "wipro":       "3002805000009902002",
     "sky systems": "3002805000009902002",
 }
 ID_INVOICED_CLIENTS = frozenset({"xfusion", "subex", "qualitykiosk", "multiplier", "hspl",
