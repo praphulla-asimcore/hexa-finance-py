@@ -105,7 +105,7 @@ def test_lohans_sample_maps_onto_the_pay_file_fields():
 
 def test_ingest_accepts_the_sample_and_groups_by_client(client, state):
     other = _person(consultant_id="HEX-0001", name="Second", cost_centre="Huawei",
-                    engagement_type="independent_consultant", pay_group="IC")
+                    engagement_type="independent_consultant", pay_group="IC", end_date="2027-06-30")
     r = _post(client, _run([SAMPLE, other]))
     assert r.status_code == 201, r.json()
     pd = state.last_parsed
@@ -141,15 +141,26 @@ def test_runs_apex_cannot_book_are_refused_before_storing(client, state, change,
 
 def test_usd_consultant_books_usd_net_at_the_rate():
     fx = 16_000.0
-    usd = _person(pay_currency="USD", pay_group="USD", pay_fx_rate="16000.0000",
+    usd = _person(pay_currency="USD", pay_group="USD", pay_fx_rate="16000.0000", tax_fx_rate="16250.0000",
                   net_salary_pay_currency="613.32", net_salary="9813110.00")
     emp, problems = employee_from_feed(usd, 0)
     assert problems == []
     assert emp["payNet"] == 613.32 and emp["netSalary"] == round(613.32 * fx, 2) and emp["fxRate"] == fx
+    assert emp["journalFxRate"] == 16_250.0
     assert ida.id_person_lines(emp)[2] is None   # within half a US cent of the parts
+    journals, problems = ida.id_accrual_journals([emp])
+    assert problems == [] and journals[0]["fx"] == 16_250.0     # posted at the Minister of Finance rate
 
     _emp, problems = employee_from_feed({**usd, "net_salary_pay_currency": "700.00"}, 0)
     assert any("disagree" in p for p in problems)
+
+
+def test_usd_consultant_without_tax_fx_rate_refuses_the_run():
+    usd = _person(pay_currency="USD", pay_group="USD", pay_fx_rate="16000.0000",
+                  net_salary_pay_currency="613.32", net_salary="9813110.00")
+    _emp, problems = employee_from_feed(usd, 0)
+    assert any("no tax_fx_rate" in p for p in problems)
+    assert employee_from_feed(SAMPLE, 0)[0]["journalFxRate"] is None     # IDR people need none
 
 
 def test_merged_bpjs_tk_accepted_but_not_together_with_its_parts():
@@ -235,7 +246,7 @@ def test_feed_case_bank_file_uses_finance_profiles(monkeypatch):
 
 
 def test_prior_accrual_setoff_is_read_from_the_feed():
-    emp, problems = employee_from_feed(_person(cost_centre="Huawei", prior_accrual_setoff={
+    emp, problems = employee_from_feed(_person(cost_centre="Huawei", end_date=None, prior_accrual_setoff={
         "accrual_month": "2026-10", "eoc": "5000000.00", "leave_encashment": "1000000.00"}), 0)
     assert problems == []
     assert emp["priorAccrualSetoff"] == {"accrualMonth": "2026-10", "eoc": 5_000_000, "leaveEncashment": 1_000_000}
@@ -254,7 +265,7 @@ def test_bad_prior_accrual_setoff_refuses_the_run():
 
 # ── Non-Taxable Deduction types (finance's list, Dec 2026) ────────────────────
 def _with_deductions(*items):
-    c = _person()
+    c = _person(cost_centre="Huawei", end_date=None)
     c["pay_components"] = c["pay_components"] + [
         {"code": "NONTAX_DEDUCTION", "amount": a, **({"type": t} if t is not None else {})} for t, a in items]
     c["net_salary"] = f"{9_813_110 - sum(float(a) for _t, a in items):.2f}"
@@ -266,16 +277,26 @@ def test_nontax_deduction_types_go_to_their_own_accounts():
                                                         ("Garuda travel", "30000"), (None, "20000")), 0)
     assert problems == []
     assert emp["nonTaxableDeduction"] == 200_000
-    assert emp["nonTaxableDeductions"] == {"nontax_project": 100_000, "ee_bpjs": 50_000,
-                                           "nontax_travel": 30_000, "kitas_advance": 20_000}
+    assert emp["nonTaxableDeductions"] == {"transport": 100_000, "ee_bpjs": 50_000,
+                                           "travel": 30_000, "kitas_advance": 20_000}
     lines, _c, problem = ida.id_person_lines(emp)
     assert problem is None
     tot = {}
     for k, a, _l in lines:
         tot[k] = tot.get(k, 0) + a
-    assert tot["nontax_project"] == -100_000 and tot["nontax_travel"] == -30_000
+    assert tot["transport:huawei"] == -100_000 and tot["travel:huawei"] == -30_000
     assert tot["kitas_advance"] == -20_000 and tot["ee_bpjs"] == -150_000       # 100k employee BPJS + 50k family
     assert round(sum(tot.values()), 2) == 0
+
+
+def test_new_nontax_deduction_types_are_accepted():
+    emp, problems = employee_from_feed(_with_deductions(
+        ("Other receivable", "1000"), ("Laptop repair", "2000"), ("Family WP", "3000"),
+        ("Salary overpayment", "4000"), ("Laptop rental", "5000"), ("Other", "6000"), ("KITAS", "7000")), 0)
+    assert problems == []
+    assert emp["nonTaxableDeductions"] == {"other_receivable": 3000, "immigration": 10_000,
+                                           "accrued_salaries": 4000, "laptop": 5000, "salary_ctc": 6000}
+    assert ida.id_person_lines(emp)[2] is None
 
 
 def test_unmapped_nontax_deduction_type_refuses_the_run():
@@ -286,5 +307,25 @@ def test_unmapped_nontax_deduction_type_refuses_the_run():
 def test_untyped_nontax_deduction_stays_on_kitas_advance():
     assert ida.nontax_deduction_key("") == "kitas_advance"
     assert ida.nontax_deduction_key("KITAS / Hanwha claim") == "kitas_advance"
-    assert ida.nontax_deduction_key("KITAS") == "nontax_immigration"
-    assert ida.nontax_deduction_key("Other") == "nontax_other"
+    assert ida.nontax_deduction_key("KITAS") == "immigration"
+    assert ida.nontax_deduction_key("Other") == "salary_ctc"
+
+
+# ── end_date (revenue accrual: Huawei people leaving in the month) ───────────
+def test_end_date_is_read_and_required_for_huawei():
+    emp, problems = employee_from_feed(_person(cost_centre="Huawei", end_date="2026-11-30"), 0)
+    assert problems == [] and emp["endDate"] == "2026-11-30"
+    emp, problems = employee_from_feed(_person(cost_centre="Huawei", end_date=None), 0)
+    assert problems == [] and emp["endDate"] is None                # null: no end date
+    _emp, problems = employee_from_feed(_person(cost_centre="Huawei"), 0)
+    assert any("no end_date" in p for p in problems)                # a CSI from before HexaFlow's change
+    _emp, problems = employee_from_feed(_person(cost_centre="Huawei", end_date="30/11/2026"), 0)
+    assert any("not YYYY-MM-DD" in p for p in problems)
+    assert employee_from_feed(SAMPLE, 0)[1] == []                   # other clients may leave it out
+
+
+def test_feed_huawei_leaver_is_revenue_accrued():
+    people = [employee_from_feed(_person(consultant_id=f"H{i}", cost_centre="Huawei", end_date=d), i)[0]
+              for i, d in enumerate(("2026-11-30", "2027-06-30", None))]
+    journals, _other, _seen = ida.id_revenue_journals(people, "2026-11")
+    assert [(j["key"], j["amount"], j["count"]) for j in journals] == [("revenue:huawei", 11_972_720, 1)]

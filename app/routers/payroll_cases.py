@@ -25,8 +25,8 @@ from app.services.zoho import (
 )
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
 from app.services.id_accounting import (
-    ID_ACCOUNT_IDS, ID_ACCOUNT_NAMES, ID_CLIENT_EXPENSE, ID_REVENUE_ACCRUAL_CLIENTS, ID_USD_CURRENCY_ID,
-    id_accrual_journals, id_person_lines, id_revenue_journals, month_end_accrual, resolve_id_accounts,
+    ID_USD_CURRENCY_ID, account_label as _id_account_label, id_accrual_journals, id_person_lines,
+    id_revenue_journals, is_pinned as _id_is_pinned, journal_fx, resolve_id_accounts,
 )
 from app.services.bank_files import (
     generate_and_store_bank_files_payroll, get_bank_file_generator,
@@ -1482,12 +1482,8 @@ async def _auto_book_accruals_np(kase: dict, db, internal: bool) -> dict:
 
 async def _id_accounts(org_id: str, keys) -> tuple[dict, str | None]:
     """PTHIT account IDs: pinned ones, else 'Salary CTC - <Client>' etc. by name."""
-    def pinned(k):
-        if k.startswith(("expense:", "recovery:")):
-            return k.split(":", 1)[1] in ID_CLIENT_EXPENSE
-        return bool(ID_ACCOUNT_IDS.get(k))
     accounts = []
-    if not all(pinned(k) for k in keys):
+    if not all(_id_is_pinned(k) for k in keys):
         try:
             accounts = await fetch_accounts(org_id)
         except Exception as e:
@@ -1497,16 +1493,6 @@ async def _id_accounts(org_id: str, keys) -> tuple[dict, str | None]:
         return {}, ("PTHIT Zoho account(s) not found (nothing posted): " + "; ".join(problems)
                     + ". Create the account in Zoho, or pin it in id_accounting.")
     return ids, None
-
-
-def _id_account_label(key: str) -> str:
-    if key.startswith(("expense:", "recovery:")):
-        ck = key.split(":", 1)[1]
-        return ID_CLIENT_EXPENSE.get(ck, (f"Salary CTC - {ck}",))[0]
-    if key.startswith("revenue:"):
-        ck = key.split(":", 1)[1]
-        return ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))[0]
-    return ID_ACCOUNT_NAMES.get(key, key)
 
 
 async def _id_customer_tag(org_id: str, labels) -> tuple[dict | None, dict, str | None]:
@@ -1619,19 +1605,25 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
 async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
     """PTHIT revenue accrual (id_accounting.id_revenue_journals): one journal
     per accrual client — DR Accrued Sales | SOFP / CR Revenue - <client> —
-    dated like the cost accrual. Invoice-raised clients get none. A pay-file
-    case carries no billing, so there is nothing to accrue."""
+    dated like the cost accrual. Invoiced clients get none. A pay-file case
+    carries no billing, so there is nothing to accrue. already_posted holds
+    journal labels ("HUAWEI", "HUAWEI IC", …)."""
     people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
-    journals, other, seen = id_revenue_journals(people)
+    try:
+        yr, mo, _cycle = _parse_period(kase.get("period", ""))
+        journals, other, seen = id_revenue_journals(people, f"{yr:04d}-{mo:02d}")
+    except ValueError as e:
+        return {"success": False, "error": f"Revenue accrual not posted — {e}"}
     other_note = ("Billing for client(s) not on finance's accrual or invoiced list, not accrued: "
                   + ", ".join(f"{c} {a:,.2f}" for c, a in sorted(other.items()))) if other else ""
     if not seen:
         return {"success": True, "not_applicable": True,
                 "note": "No billing amounts in this PTHIT run — revenue accrual not posted."}
-    journals = [j for j in journals if j["client"] not in already_posted]
+    journals = [j for j in journals if j["label"] not in already_posted]
     if not journals:
         return {"success": True, "posted": 0, "journal_ids": [], "posted_clients": [], "failed": [],
-                "note": "Nothing (left) to accrue — invoiced clients are not accrued."
+                "note": "Nothing (left) to accrue — invoiced clients, and Huawei consultants not "
+                        "leaving this month, are not accrued."
                         + (f" {other_note}" if other_note else "")}
 
     org_id = get_entity_org(kase.get("entity", "")).get("id")
@@ -1651,16 +1643,16 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
     mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
     journal_ids, posted_clients, failed = [], [], []
     for j in journals:
-        client = j["client"]
+        client, label = j["client"], j["label"]
         option = tag_options.get(client.lower()) if cust_tag else None
-        extra = {"description": f"{entity_code}_EOR_Revenue_Accrual_{client}_{mmm_yy}",
+        extra = {"description": f"{entity_code}_EOR_Revenue_Accrual_{label}_{mmm_yy}",
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
         try:
             journal = await post_journal_entry(org_id, {
-                # Same date as the client's cost accrual (Huawei ICs bill under Huawei).
-                "journal_date":     _id_accrual_date(kase, month_end_accrual(client)),
-                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(client)}-{str(kase['id'])[-8:]}",
-                "notes": f"Revenue Accrual – {kase.get('period')} – {client} – {j['count']} consultant(s) – Ref: {kase['reference']}",
+                # Same date as the client's cost accrual.
+                "journal_date":     _id_accrual_date(kase, j["monthEnd"]),
+                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(label)}-{str(kase['id'])[-8:]}",
+                "notes": f"Revenue Accrual – {kase.get('period')} – {label} – {j['count']} consultant(s) – Ref: {kase['reference']}",
                 "line_items": [
                     {"account_id": ids["accrued_sales"], "debit_or_credit": "debit",  "amount": j["amount"], **extra},
                     {"account_id": ids[j["key"]],        "debit_or_credit": "credit", "amount": j["amount"], **extra},
@@ -1668,9 +1660,9 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
             })
             if journal.get("journal_id"):
                 journal_ids.append(journal["journal_id"])
-                posted_clients.append(client)
+                posted_clients.append(label)
         except Exception as e:
-            failed.append({"client": client, "error": str(e)})
+            failed.append({"client": label, "error": str(e)})
 
     if journal_ids and db is not None:
         fresh = db.from_("payroll_cases").select("zoho_journal_ids").eq("id", kase["id"]).single().execute()
@@ -1705,7 +1697,8 @@ def _payment_excluded_ids(kase: dict) -> set:
 async def _auto_book_payment_id(kase: dict, db) -> dict:
     """PTHIT payment, client-wise like the accrual: DR Accrued Salaries and
     Wages / CR Bank_Mandiri_IDR per client for IDR payees; USD payees (paid
-    from Bank_Mandiri_USD) in a USD journal at the file's MoF rate."""
+    from Bank_Mandiri_USD) in a USD journal at the MoF rate the accrual used
+    (id_accounting.journal_fx)."""
     org_id = get_entity_org(kase.get("entity", "")).get("id") or kase.get("zoho_org_id")
     if not org_id:
         return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
@@ -1719,7 +1712,7 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
             if str(emp.get("employeeId", "")) in excluded or _round2(emp.get("netSalary")) <= 0:
                 continue
             ccy = (emp.get("payCurrency") or "IDR").upper()
-            key = ((emp.get("costCentre") or "").strip(), ccy, float(emp.get("fxRate") or 1) if ccy != "IDR" else 1.0)
+            key = ((emp.get("costCentre") or "").strip(), ccy, (journal_fx(emp) or 1.0) if ccy != "IDR" else 1.0)
             g = groups.setdefault(key, [0.0, 0.0, 0])
             g[0] += float(emp.get("netSalary") or 0)
             g[1] += float(emp.get("payNet") or emp.get("netSalary") or 0)

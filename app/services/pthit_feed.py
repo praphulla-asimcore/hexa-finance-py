@@ -16,14 +16,23 @@ same CANNOT_ACCRUE flag an uploaded pay file gets.
 
 Amounts arrive in IDR as two-decimal strings. USD-paid consultants also carry
 ``pay_currency: "USD"``, ``pay_fx_rate`` (the rate their IDR figures were
-converted at) and the exact USD net to pay (``net_salary_pay_currency``). The
-net is booked as USD × rate so the USD payment clears the accrual exactly, as
-for the pay file's USD sheet.
+converted at), the exact USD net to pay (``net_salary_pay_currency``) and
+``tax_fx_rate``, the Minister of Finance rate their journals are posted at
+(finance, Dec 2026). The USD figures come back from IDR at pay_fx_rate, so
+they are exactly the salary advice's.
 
-Huawei EOCs and leave encashment accrued in an earlier month and paid in this
-run come as ``prior_accrual_setoff: {"accrual_month": "2026-10", "eoc": "…",
-"leave_encashment": "…"}`` (IDR). Those amounts debit the accrued liabilities
-instead of Salary CTC (id_accounting).
+``end_date`` (YYYY-MM-DD or null: the resignation date if any, else the
+contract end) decides Huawei's revenue accrual: only people leaving in the
+month are accrued (id_accounting.id_revenue_journals).
+
+EOCs and leave encashment accrued in an earlier month and paid in this run
+(Huawei; Amdocs EOC only) come as ``prior_accrual_setoff: {"accrual_month":
+"2026-10", "eoc": "…", "leave_encashment": "…"}`` (IDR). Those amounts debit
+the accrued liabilities instead of Salary CTC (id_accounting).
+
+A CSI generated before HexaFlow added tax_fx_rate and end_date does not carry
+them: a USD person without tax_fx_rate, or a Huawei person without end_date,
+refuses the run rather than being guessed.
 """
 import re
 
@@ -51,6 +60,7 @@ _COMPONENT_FIELDS: dict = {
 _PAY_CURRENCIES = ("IDR", "USD")
 _IC_ENGAGEMENTS = {"independent_consultant", "independent_contractor", "ic"}
 _NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def is_pthit_feed(entity: str, body: dict) -> bool:
@@ -156,12 +166,17 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         ccy = "IDR"
     if ccy not in _PAY_CURRENCIES:
         problems.append(f"{who}: pay_currency {ccy!r} — PTHIT pays in IDR or USD only")
-    fx, pay_net, net = 1.0, net_idr, net_idr
+    fx, journal_fx, pay_net, net = 1.0, None, net_idr, net_idr
     if ccy == "USD":
         fx = amt(c.get("pay_fx_rate"), "pay_fx_rate")
         usd = c.get("net_salary_pay_currency")
         if fx <= 0:
             problems.append(f"{who}: USD-paid but no pay_fx_rate")
+        # The journals are posted at the Minister of Finance rate (finance, Dec 2026).
+        journal_fx = amt(c.get("tax_fx_rate"), "tax_fx_rate")
+        if journal_fx <= 0:
+            problems.append(f"{who}: USD-paid but no tax_fx_rate (the Minister of Finance rate the journals "
+                            "are posted at) — regenerate the CSI in HexaFlow")
         if usd in (None, ""):
             problems.append(f"{who}: USD-paid but no net_salary_pay_currency (the exact USD net to pay)")
         if fx > 0 and usd not in (None, ""):
@@ -187,6 +202,17 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
     if not client:
         problems.append(f"{who}: no cost_centre (client) — PTHIT accrues client by client")
 
+    # end_date: resignation date if any, else the contract end; null = none.
+    from app.services.id_accounting import client_key
+    end_date = c.get("contract_end")
+    if "end_date" in c:
+        end_date = c.get("end_date")
+        if end_date not in (None, "") and not _DATE_RE.match(str(end_date).strip()):
+            problems.append(f"{who}: end_date {end_date!r} is not YYYY-MM-DD")
+    elif client_key(client) == "huawei":
+        problems.append(f"{who}: no end_date — Huawei's revenue accrual needs it (people leaving in the "
+                        "month) — regenerate the CSI in HexaFlow")
+
     engagement = str(c.get("engagement_type") or "").strip().lower()
     is_ic = engagement in _IC_ENGAGEMENTS or (not engagement and pay_group == "IC")
     bpjs_tk_ee, bpjs_tk_er = _r2(stat["tkEe"]), _r2(stat["tkEr"])
@@ -205,7 +231,8 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         "engagementType": engagement, "payGroup": pay_group,
         "isIC":          is_ic,
         "idNumber":      str(c.get("id_number") or ""), "npwp": "", "maritalStatus": str(c.get("ptkp_status") or ""),
-        "joinDate": c.get("contract_start"), "endDate": c.get("contract_end"), "resignDate": None,
+        "joinDate": c.get("contract_start"),
+        "endDate": str(end_date).strip() if end_date not in (None, "") else None, "resignDate": None,
         "remarks":       "",
         "basicSalary":   _r2(basic), "allowance": _r2(comp["allowance"]),
         "monthlyGross":  _r2(basic + comp["allowance"]),
@@ -224,7 +251,7 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         "priorAccrualSetoff": ({"accrualMonth": str(setoff.get("accrual_month") or "").strip(),
                                 "eoc": setoff_eoc, "leaveEncashment": setoff_leave}
                                if (setoff_eoc or setoff_leave) else None),
-        "payCurrency":   ccy, "payNet": pay_net, "fxRate": fx,
+        "payCurrency":   ccy, "payNet": pay_net, "fxRate": fx, "journalFxRate": journal_fx,
         # Bank details normally come from the finance profile (filled in when
         # the bank file is built); a run that carries them is used as sent.
         "bankName":      " ".join(str(c.get("bank_name") or "").split()),
@@ -238,8 +265,7 @@ def employee_from_feed(c: dict, ci: int) -> tuple[dict | None, list]:
         "socsoEmployee": bpjs_tk_ee, "socsoEmployer": bpjs_tk_er,
         "healthEmployee": kes_ee, "healthEmployer": kes_er,
         "mtd":           pph21,
-        # Billing is carried for reference; PTHIT revenue accrual stays off
-        # until finance confirms it (payroll_cases._auto_book_revenue_accruals).
+        # Billing drives the revenue accrual (id_accounting.id_revenue_journals).
         "ctcClient":     _r2(amt(c.get("ctc_client"), "ctc_client")),
         "totalBilling":  _r2(amt(c.get("total_billing"), "total_billing")),
         "mgmtFee": 0, "favouriteBeneficiaryCode": "", "clientType": "",
