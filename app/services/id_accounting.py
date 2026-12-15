@@ -14,7 +14,8 @@ Each person contributes, in IDR:
     CR Employer Contribution- BPJS    BPJS Kesehatan 4%
     CR Consultant Salary Advance      Advance Deduction
     CR KITAS(DP) Advance              Non-Taxable Deduction (by type when the
-                                      HexaFlow feed sends one: see
+                                      HexaFlow feed sends one, mostly to the
+                                      client's own cost account: see
                                       ID_NONTAX_DEDUCTION_TYPES)
     CR Accrued Salaries and Wages     Net Transfer
 
@@ -30,17 +31,20 @@ well, so the P&L cost is unchanged (debit − the separate credit = the row's
 cost). The sheet names the credit "Consultant Salaries", the parent of the
 Salary CTC accounts; #2669 books it to the client's own Salary CTC account.
 
-Prior-month set-off (finance, 8 Dec 2026; journal #2669): Huawei EOCs and
-leave encashment accrued in an earlier month (revenue accrued then) and paid
-in this payroll are not expensed again. Per person, the set-off amounts
-(HexaFlow "prior_accrual_setoff") move that part of the cost off Salary CTC:
+Prior-month set-off (finance, 8 and 11 Dec 2026; journal #2669): EOCs and
+leave encashment accrued in an earlier month and paid in this payroll are not
+expensed again. Per person, the set-off amounts (HexaFlow
+"prior_accrual_setoff") move that part of the cost off Salary CTC
+(ID_SETOFF_ACCOUNTS):
 
-    DR Accrued liabilities - Huawei EOC                 EOC set-off
-    DR Accrued liabilities - Huawei Leave Compensation  leave set-off
-    (Salary CTC - Huawei debit reduced by the same)
+    Huawei, Huawei IC   DR Accrued liabilities - Huawei EOC                 EOC set-off
+                        DR Accrued liabilities - Huawei Leave Compensation  leave set-off
+    Amdocs              DR Accrued liabilities - EOC 2025                   EOC set-off (no leave set-off)
+    (the client's Salary CTC debit reduced by the same)
 
-The person's tax, BPJS and net lines are unchanged. Set-offs are Huawei
-only, and may not exceed the person's cost; anything else is refused.
+The person's tax, BPJS and net lines are unchanged. A set-off above the
+person's cost is allowed: their Salary CTC line goes negative by the
+difference. Any other client, or a leave set-off for Amdocs, is refused.
 
 The client's lines are netted per account, so a person with a negative Gross
 Income (a recovery) just lowers the client's Salary CTC debit.
@@ -52,32 +56,38 @@ their final payroll late, and Huawei ICs are paid at month end, so on a 25th
 payout their journals are dated the month's last day; every other client is
 dated the 25th. Any other cycle books everything on the month's last day.
 
-Currency (finance, 7 Dec 2026): people paid in USD (Subex/HSPL today) are
-accrued in USD, exactly as the payroll states it, at the payroll's MoF (KMK)
-rate, in their own journal per client — so the USD payment at the same rate
-clears Accrued Salaries and Wages to zero. Each line is the IDR figure ÷ the
-rate, to the cent; Accrued Salaries carries the exact USD net, and the Salary
-CTC line takes the sub-cent rounding so the journal balances.
+Currency (finance, 7 and 11 Dec 2026): people paid in USD (Subex/HSPL today)
+are accrued in USD, exactly as the salary advice states it, in their own
+journal per client. Each line is the IDR figure ÷ the salary's own rate
+(fxRate, feed pay_fx_rate), to the cent; Accrued Salaries carries the exact
+USD net, and the Salary CTC line takes the sub-cent rounding so the journal
+balances. The journal is posted at the Minister of Finance rate (journal_fx:
+feed tax_fx_rate; the pay file's USD sheet is already at it), and so is the
+USD payment, which therefore clears Accrued Salaries and Wages to zero.
 
 Not automated (no figures for them in the pay file or the feed): Huawei's
 "Accrued Salaries and Wages (Accrued in previous month)" and "Accrued
 liabilities - Huawei EOC (Accrued in previous month)" lines, and the HSPL
 intercompany entries (cash received from HSPL, HSPL invoices settled).
 
-Revenue: invoice-raised clients (xFusion, Subex-BSS, QualityKiosk,
-Multiplier, HSPL) get no accrual — the invoice is raised before month end.
-Huawei, Applications (Amdocs), Wipro and Ericsson are accrued client-wise:
+Revenue (finance's Revenue Accrual Tracker, Dec 2026): only what is not
+invoiced in the month is accrued, client-wise:
 
-    DR Accrued Sales | SOFP           client's billing
+    DR Accrued Sales | SOFP           the accrued amount
     CR Revenue - <client>             (under Employer of Record Services (EOR))
 
-from the consultants' billing (HexaFlow feed "total_billing"). The uploaded
-pay file has no billing, so a pay-file case accrues no revenue. A client on
-neither list is not accrued and is named in the result for finance.
+Huawei: only people leaving in the month (their total_billing; regular
+consultants are invoiced in advance through the BRD), on Revenue - Huawei -
+Resigned. Huawei IC: ctc_hexa, on Revenue - Huawei IC. Ericsson, and Wipro /
+Novartis (Wipro is the client, Novartis its project; Salary CTC and Revenue -
+Sky Systems): everyone's total_billing. Amdocs, Link Net, Mercans, Subex/HSPL, xFusion, QualityKiosk
+and Multiplier are invoiced: no accrual. The uploaded pay file has no billing,
+so a pay-file case accrues no revenue. A client on neither list is not
+accrued and is named in the result for finance.
 
 Payment: per client and pay currency — DR Accrued Salaries and Wages,
 CR Bank_Mandiri_IDR (IDR payees) or Bank_Mandiri_USD (USD payees, in USD at
-the file's MoF rate, which is the rate the accrual used).
+the MoF rate, which is the rate the accrual was posted at).
 
 Statutory remittance: DR the employee and employer liability accounts of the
 scheme, CR Bank_Mandiri_IDR.
@@ -99,6 +109,8 @@ ID_ACCOUNT_IDS: dict = {
     "accrued_salaries": "3002805000002222001",  # Accrued Salaries and Wages
     "bank_idr":         "3002805000000196003",  # ACC-1000A Bank_Mandiri_IDR
     "bank_usd":         "3002805000000196009",  # ACC-1000B Bank_Mandiri_USD (USD)
+    # Pinned 2026-12-15 from the live chart (search; the list hides sub-accounts).
+    "eoc_2025_accrued":    "3002805000008792272",  # Accrued liabilities - EOC 2025 (Amdocs set-off)
     # Not pinned yet: looked up by name (ID_ACCOUNT_NAMES) in the live chart.
     "other_receivable":    "",                  # Other Receivables (negative net)
     "huawei_eoc_accrued":  "",                  # Accrued liabilities - Huawei EOC
@@ -116,35 +128,79 @@ ID_ACCOUNT_NAMES: dict = {
     "other_receivable": "Other Receivables",
     "huawei_eoc_accrued": "Accrued liabilities - Huawei EOC",
     "huawei_leave_accrued": "Accrued liabilities - Huawei Leave Compensation",
+    "eoc_2025_accrued": "Accrued liabilities - EOC 2025",
     "accrued_sales": "Accrued Sales | SOFP",
-    "nontax_immigration": "Cost of Immigration",
-    "nontax_project": "Project Expenditure",
-    "nontax_travel": "Travel Expenses- Consultants",
-    "nontax_other": "Consultant Salaries",
+}
+
+# Per-client cost accounts a Non-Taxable Deduction is credited to, as
+# "<kind>:<client key>". Name pattern, then the IDs pinned from the live chart
+# (2026-12-15). A client with no pinned ID is looked up by name and refused if
+# Zoho has no such account.
+ID_CLIENT_ACCOUNT_NAMES: dict = {
+    "immigration": "Cost of Immigration - {}",
+    "travel":      "Travel & Accommodation Expenses - {}",
+    "laptop":      "Laptop Rental - {}",
+    "transport":   "Transportation Expenses (Taxi/Grab) - {}",
+}
+ID_CLIENT_ACCOUNTS: dict = {
+    "immigration": {
+        "huawei":       ("Cost of Immigration - Huawei",       "3002805000009029074"),
+        "xfusion":      ("Cost of Immigration - xFusion",      "3002805000009029078"),
+        "qualitykiosk": ("Cost of Immigration - QualityKiosk", "3002805000009029082"),
+        "subex":        ("Cost of Immigration - Subex",        "3002805000009029086"),
+        "hspl":         ("Cost of Immigration - Subex",        "3002805000009029086"),
+        "multiplier":   ("Cost of Immigration - Multiplier",   "3002805000009029090"),
+        "amdocs":       ("Cost of Immigration - Amdocs",       "3002805000009029094"),
+        "applications": ("Cost of Immigration - Amdocs",       "3002805000009029094"),
+        "mercans":      ("Cost of Immigration - Mercans",      "3002805000009038120"),
+    },
+    "travel": {
+        "huawei":       ("Travel & Accommodation Expenses - Huawei", "3002805000002692031"),
+        "amdocs":       ("Travel & Accommodation Expenses - Amdocs", "3002805000009556469"),
+        "applications": ("Travel & Accommodation Expenses - Amdocs", "3002805000009556469"),
+    },
+    "laptop": {
+        "huawei":       ("Laptop Rental - Huawei",   "3002805000002700442"),
+        "link net":     ("Laptop Rental - Link Net", "3002805000009060068"),
+    },
+    "transport": {
+        # Zoho's name has an en dash: "… (Taxi/Grab) – Huawei".
+        "huawei":       ("Transportation Expenses (Taxi/Grab) - Huawei", "3002805000010047339"),
+    },
 }
 
 # Non-Taxable Deduction type (HexaFlow pay_components[].type on
-# NONTAX_DEDUCTION) → the account it is credited to, per finance's list
-# (Dec 2026). Types are matched case- and punctuation-blind. A deduction with
-# no type (the pay file has none) goes to KITAS(DP) Advance, as in finance's
-# final accrual sheet; a type not listed here refuses the run.
+# NONTAX_DEDUCTION) → where it is credited, per finance's answers of 10–12 Dec
+# 2026. Types are matched case- and punctuation-blind. The value is a fixed
+# account key, a per-client kind (ID_CLIENT_ACCOUNTS: "<kind>:<client>"), or
+# "salary_ctc": the person's own Salary CTC debit is lowered by it ("adjust
+# the existing Salary cost directly"). A deduction with no type (the pay file
+# has none) goes to KITAS(DP) Advance; a type not listed here refuses the run.
 ID_NONTAX_DEDUCTION_TYPES: dict = {
     "kitas hanwha claim": "kitas_advance",     # KITAS / Hanwha claim → KITAS(DP) Advance
     "kitas advance": "kitas_advance",
-    "kitas": "nontax_immigration",             # KITAS as a P&L item → Cost of Immigration
-    "bluebird": "nontax_project",              # Bluebird car → Project Expenditure
-    "bluebird car": "nontax_project",
+    "kitas": "immigration",                    # → Cost of Immigration - <client>
+    "family wp": "immigration",                # family work permit → Cost of Immigration - <client>
+    "family work permit": "immigration",
+    "bluebird": "transport",                   # → Transportation Expenses (Taxi/Grab) - <client>
+    "bluebird car": "transport",
     "bpjs family": "ee_bpjs",                  # BPJS for family members → Employee Contribution- BPJS
-    "travel": "nontax_travel",                 # Garuda flights / travel → Travel Expenses- Consultants
-    "garuda": "nontax_travel",
-    "garuda travel": "nontax_travel",
-    "other": "nontax_other",                   # anything else → Consultant Salaries
+    "travel": "travel",                        # → Travel & Accommodation Expenses - <client>
+    "garuda": "travel",
+    "garuda travel": "travel",
+    "laptop rental": "laptop",                 # → Laptop Rental - <client>
+    "other receivable": "other_receivable",    # e.g. laptop repair → Other Receivables
+    "others receivable": "other_receivable",
+    "laptop repair": "other_receivable",
+    "salary overpayment": "accrued_salaries",  # last month's overpayment → Accrued Salaries and Wages
+    "other": "salary_ctc",                     # e.g. lost card → Salary CTC - <client>
 }
 
 
 def nontax_deduction_key(dtype: str) -> str | None:
-    """Account key for a Non-Taxable Deduction type; '' (no type) → KITAS(DP)
-    Advance; None for a type finance has not mapped."""
+    """Where a Non-Taxable Deduction type is credited (see
+    ID_NONTAX_DEDUCTION_TYPES); '' (no type) → KITAS(DP) Advance; None for a
+    type finance has not mapped."""
     k = " ".join(re.sub(r"[^a-z0-9]+", " ", (dtype or "").lower()).split())
     if not k:
         return "kitas_advance"
@@ -165,7 +221,11 @@ ID_CLIENT_EXPENSE: dict = {
     "huawei ic":    ("Salary CTC - Huawei IC",    "3002805000009029006"),
     "xfusion":      ("Salary CTC - xFusion",      "3002805000009029010"),
     "ericsson":     ("Salary CTC - Ericsson",     "3002805000009029014"),
-    "novartis":     ("Salary CTC - Novartis",     "3002805000009029018"),
+    # Wipro is the client, Novartis its project: both are Sky Systems'
+    # (finance, 11 and 15 Dec 2026).
+    "novartis":     ("Salary CTC - Sky Systems",  "3002805000010053022"),
+    "wipro":        ("Salary CTC - Sky Systems",  "3002805000010053022"),
+    "sky systems":  ("Salary CTC - Sky Systems",  "3002805000010053022"),
     "qualitykiosk": ("Salary CTC - QualityKiosk", "3002805000009029022"),
     "multiplier":   ("Salary CTC - Multiplier",   "3002805000009029026"),
     "amdocs":       ("Salary CTC - Amdocs",       "3002805000009029030"),
@@ -175,17 +235,46 @@ ID_CLIENT_EXPENSE: dict = {
     "hspl":         ("Salary CTC - HSPL",         "3002805000009029038"),
 }
 
-# Revenue (finance's PTHIT entries, item 1). Client key → names its
-# "Revenue - <x>" account may carry. Clients invoiced before month end get no
-# accrual; any other client is reported, not guessed.
+# Revenue (finance's "Revenue Accrual Tracker", 2026 COGS Accrual Working
+# Vr.4): only what is not invoiced in the month is accrued. Revenue key →
+# (what is accrued, names its "Revenue - <x>" account may carry):
+#   leavers  total_billing of people whose end date falls in the month
+#            (regular Huawei consultants are invoiced in advance via the BRD)
+#   ctc      ctc_hexa, the PO value, no fee (Huawei ICs)
+#   billing  everyone's total_billing
+# Clients invoiced in the month get no accrual; any other client is reported,
+# not guessed.
 ID_REVENUE_ACCRUAL_CLIENTS: dict = {
-    "huawei":       ("Revenue - Huawei",),
-    "applications": ("Revenue - Applications", "Revenue - Amdocs"),
-    "amdocs":       ("Revenue - Applications", "Revenue - Amdocs"),
-    "wipro":        ("Revenue - Wipro",),
-    "ericsson":     ("Revenue - Ericsson",),
+    "huawei":      ("Revenue - Huawei - Resigned",),   # leavers only (finance, 15 Dec 2026)
+    "huawei ic":   ("Revenue - Huawei IC",),
+    "ericsson":    ("Revenue - Ericsson",),
+    # Wipro (client) / Novartis (project): Revenue - Sky Systems from the
+    # Sep 2026 payroll on (finance, 15 Dec 2026).
+    "novartis":    ("Revenue - Sky Systems",),
+    "wipro":       ("Revenue - Sky Systems",),
+    "sky systems": ("Revenue - Sky Systems",),
 }
-ID_INVOICED_CLIENTS = frozenset({"xfusion", "subex", "qualitykiosk", "multiplier", "hspl"})
+ID_REVENUE_BASIS: dict = {"huawei": "leavers", "huawei ic": "ctc"}   # others: "billing"
+ID_REVENUE_ACCOUNT_IDS: dict = {                 # pinned from the live chart, 2026-12-15
+    "huawei":      "3002805000009592024",      # Revenue - Huawei - Resigned
+    "huawei ic":   "3002805000009114312",
+    "ericsson":    "3002805000009114318",
+    "novartis":    "3002805000009902002",
+    "wipro":       "3002805000009902002",
+    "sky systems": "3002805000009902002",
+}
+ID_INVOICED_CLIENTS = frozenset({"xfusion", "subex", "qualitykiosk", "multiplier", "hspl",
+                                 "applications", "amdocs", "link net", "mercans"})
+
+# Prior-month set-off (HexaFlow prior_accrual_setoff): the client's expense
+# key → (account the EOC set-off debits, account the leave set-off debits, or
+# None when finance has no leave set-off for the client).
+ID_SETOFF_ACCOUNTS: dict = {
+    "expense:huawei":       ("huawei_eoc_accrued", "huawei_leave_accrued"),
+    "expense:huawei ic":    ("huawei_eoc_accrued", "huawei_leave_accrued"),
+    "expense:amdocs":       ("eoc_2025_accrued", None),
+    "expense:applications": ("eoc_2025_accrued", None),
+}
 
 # Booked on the month's last day even on a 25th payout (finance, 7 Dec 2026).
 ID_MONTH_END_CLIENTS = frozenset({"link net", "amdocs", "applications"})
@@ -213,11 +302,41 @@ def client_key(client: str) -> str:
             "subex bss": "subex", "sky system": "sky systems", "skysystems": "sky systems"}.get(k, k)
 
 
-def revenue_key(client: str) -> str:
-    """Revenue groups by client: Huawei ICs bill under Huawei; Amdocs is
-    finance's "Applications"."""
+def revenue_key(client: str, is_ic: bool = False) -> str:
+    """Revenue groups by client: Huawei ICs on their own (Revenue - Huawei
+    IC); Amdocs is finance's "Applications"."""
     k = client_key(client)
+    if is_ic and k == "huawei":
+        return "huawei ic"
     return "applications" if k == "amdocs" else k
+
+
+def _pinned_id(key: str) -> str:
+    """The pinned Zoho account ID for a key, or '' when it is looked up by name."""
+    kind, _, ck = key.partition(":")
+    if kind in ("expense", "recovery"):
+        return ID_CLIENT_EXPENSE.get(ck, ("", ""))[1]
+    if kind == "revenue":
+        return ID_REVENUE_ACCOUNT_IDS.get(ck, "")
+    if kind in ID_CLIENT_ACCOUNTS:
+        return ID_CLIENT_ACCOUNTS[kind].get(ck, ("", ""))[1]
+    return ID_ACCOUNT_IDS.get(key, "")
+
+
+def is_pinned(key: str) -> bool:
+    return bool(_pinned_id(key))
+
+
+def account_label(key: str) -> str:
+    """The account's name, for journal line descriptions and messages."""
+    kind, _, ck = key.partition(":")
+    if kind in ("expense", "recovery"):
+        return ID_CLIENT_EXPENSE.get(ck, (f"Salary CTC - {ck}",))[0]
+    if kind == "revenue":
+        return ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))[0]
+    if kind in ID_CLIENT_ACCOUNTS:
+        return ID_CLIENT_ACCOUNTS[kind].get(ck, (ID_CLIENT_ACCOUNT_NAMES[kind].format(ck),))[0]
+    return ID_ACCOUNT_NAMES.get(key, key)
 
 
 def expense_key(emp: dict) -> str:
@@ -241,18 +360,16 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
     recover = {k for k in keys if k.startswith("recovery:")}
     keys = (keys - recover) | {"expense:" + k.split(":", 1)[1] for k in recover}
     for key in sorted(keys):
-        if key.startswith("expense:"):
-            ck = key.split(":", 1)[1]
-            if ck in ID_CLIENT_EXPENSE:
-                ids[key] = ID_CLIENT_EXPENSE[ck][1]
-                continue
-            wants = (f"Salary CTC - {ck}",)
-        elif key.startswith("revenue:"):
-            ck = key.split(":", 1)[1]
-            wants = ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))
-        elif ID_ACCOUNT_IDS.get(key):
-            ids[key] = ID_ACCOUNT_IDS[key]
+        if _pinned_id(key):
+            ids[key] = _pinned_id(key)
             continue
+        kind, _, ck = key.partition(":")
+        if kind == "expense":
+            wants = (f"Salary CTC - {ck}",)
+        elif kind == "revenue":
+            wants = ID_REVENUE_ACCRUAL_CLIENTS.get(ck, (f"Revenue - {ck}",))
+        elif kind in ID_CLIENT_ACCOUNT_NAMES:
+            wants = (ID_CLIENT_ACCOUNT_NAMES[kind].format(ck),)
         else:
             wants = ID_ACCOUNT_ALIASES.get(key, (ID_ACCOUNT_NAMES[key],))
         # Names are tried in order: the first that matches decides, so an
@@ -274,14 +391,29 @@ def resolve_id_accounts(accounts: list, keys) -> tuple[dict, list]:
     return ids, problems
 
 
+def _nontax_account(kind: str, emp: dict) -> str:
+    """A deduction's ID_NONTAX_DEDUCTION_TYPES value → the account key for this
+    person: per-client kinds take the client (Huawei ICs: Huawei's account);
+    "salary_ctc" is the person's own Salary CTC."""
+    if kind == "salary_ctc":
+        return expense_key(emp)
+    if kind in ID_CLIENT_ACCOUNTS:
+        return f"{kind}:{client_key(emp.get('costCentre') or '')}"
+    return kind
+
+
 def _nontax_credits(emp: dict, total: float) -> list:
     """The Non-Taxable Deduction, split by type when the feed sent types
-    (emp["nonTaxableDeductions"] = {account key: amount}); else all to
-    KITAS(DP) Advance."""
+    (emp["nonTaxableDeductions"] = {ID_NONTAX_DEDUCTION_TYPES value: amount});
+    else all to KITAS(DP) Advance."""
     split = {k: _r2(v) for k, v in (emp.get("nonTaxableDeductions") or {}).items() if _r2(v)}
     if not split or abs(_r2(sum(split.values())) - total) > 0.005:
         return [("kitas_advance", total, "Non-Taxable Deduction")]
-    return [(k, a, f"Non-Taxable Deduction ({ID_ACCOUNT_NAMES.get(k, k)})") for k, a in sorted(split.items())]
+    out = []
+    for kind, a in sorted(split.items()):
+        key = _nontax_account(kind, emp)
+        out.append((key, a, f"Non-Taxable Deduction ({account_label(key)})"))
+    return out
 
 
 def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
@@ -321,20 +453,24 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     carried = _r2(carried)
     so = emp.get("priorAccrualSetoff") or {}
     eoc_so, leave_so = _r2(so.get("eoc")), _r2(so.get("leaveEncashment"))
+    eoc_acct = leave_acct = None
     if eoc_so or leave_so:
         if eoc_so < 0 or leave_so < 0:
             return [], 0.0, f"{name}: negative prior-month set-off — check the set-off amounts"
-        if ek not in ("expense:huawei", "expense:huawei ic"):
+        if ek not in ID_SETOFF_ACCOUNTS:
             return [], 0.0, (f"{name}: prior-month EOC / leave set-off sent for {emp.get('costCentre') or '?'} — "
-                             "finance's set-off accounts are Huawei's only")
-        if _r2(eoc_so + leave_so) > cost:
-            return [], 0.0, (f"{name}: set-off {eoc_so + leave_so:,.2f} is more than the cost {cost:,.2f} "
-                             "in this payroll — check the set-off amounts")
+                             "finance's set-off accounts are Huawei's and Amdocs' only")
+        eoc_acct, leave_acct = ID_SETOFF_ACCOUNTS[ek]
+        if leave_so and not leave_acct:
+            return [], 0.0, (f"{name}: prior-month leave set-off sent for {emp.get('costCentre') or '?'} — "
+                             "finance sets off only the EOC for this client")
+    # A set-off above the cost is allowed (finance, 11 Dec 2026): the Salary
+    # CTC line goes negative by the difference; tax, BPJS and net are unchanged.
     lines = [(ek, _r2(cost + carried - eoc_so - leave_so), "Salary CTC")]
     if eoc_so:
-        lines.append(("huawei_eoc_accrued", eoc_so, "EOC accrued in a prior month, set off"))
+        lines.append((eoc_acct, eoc_so, "EOC accrued in a prior month, set off"))
     if leave_so:
-        lines.append(("huawei_leave_accrued", leave_so, "Leave encashment accrued in a prior month, set off"))
+        lines.append((leave_acct, leave_so, "Leave encashment accrued in a prior month, set off"))
     lines += [(k, -a, l) for k, a, l in credits if a]
     if carried:
         # Journal #2669: DR Other Receivables / CR Salary CTC - <client> — the
@@ -369,13 +505,21 @@ def month_end_accrual(client: str, is_ic: bool = False) -> bool:
     return is_ic or client_key(client) in ID_MONTH_END_CLIENTS
 
 
+def journal_fx(emp: dict) -> float:
+    """The exchange rate a USD person's journals are posted at: the Minister
+    of Finance rate (feed tax_fx_rate; finance, Dec 2026). The pay file's USD
+    sheet is already at the MoF rate, so its fxRate serves for both."""
+    return float(emp.get("journalFxRate") or emp.get("fxRate") or 0)
+
+
 def _usd_lines(signed: list, emp: dict) -> list:
-    """One person's IDR lines → USD at the row's rate, to the cent. The net
+    """One person's IDR lines → USD at the salary's own rate (fxRate), to the
+    cent, so the USD figures are exactly the salary advice's. The net
     (Accrued Salaries) is the exact USD the bank pays."""
     fx = float(emp.get("fxRate") or 0)
     out = []
     for k, a, label in signed:
-        if k == "accrued_salaries":
+        if k == "accrued_salaries" and label == "Net Transfer":
             out.append((k, -_r2(emp.get("payNet")), label))
         else:
             out.append((k, _r2(a / fx), label))
@@ -405,11 +549,11 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
         ccy = (emp.get("payCurrency") or "IDR").upper()
         fx = 1.0
         if ccy == "USD":
-            fx = float(emp.get("fxRate") or 0)
-            if fx <= 0:
+            fx = journal_fx(emp)
+            if fx <= 0 or float(emp.get("fxRate") or 0) <= 0:
                 problems.append(f"{emp.get('name') or '?'}: paid in USD but no MoF rate on the row")
                 continue
-            lines, carried = _usd_lines(lines, emp), _r2(carried / fx)
+            lines, carried = _usd_lines(lines, emp), _r2(carried / float(emp["fxRate"]))
         elif ccy != "IDR":
             problems.append(f"{emp.get('name') or '?'}: pay currency {ccy} — PTHIT pays in IDR or USD only")
             continue
@@ -433,27 +577,66 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
     return journals, problems
 
 
-def id_revenue_journals(people: list) -> tuple[list, dict, float]:
-    """people → ([{"client", "key", "amount", "count"}] for the revenue-accrual
-    clients, {client: billing} for clients on neither list, total billing seen).
-    Billing is the feed's totalBilling (IDR, before VAT); rows without it add
-    nothing. Invoice-raised clients are left out on purpose."""
+def _year_month(v) -> str | None:
+    """'YYYY-MM' of a date, datetime or 'YYYY-MM-DD…' string; None when blank.
+    Anything else raises, so a date that cannot be read is never guessed."""
+    if v in (None, ""):
+        return None
+    if hasattr(v, "year") and hasattr(v, "month"):
+        return f"{v.year:04d}-{v.month:02d}"
+    m = re.match(r"^(\d{4})-(\d{2})-\d{2}", str(v).strip())
+    if not m:
+        raise ValueError(f"date {v!r} is not YYYY-MM-DD")
+    return f"{m.group(1)}-{m.group(2)}"
+
+
+def leaving_month(emp: dict) -> str | None:
+    """'YYYY-MM' the person leaves: the resignation date if any, else the
+    contract end date (HexaFlow end_date arrives as endDate)."""
+    return _year_month(emp.get("resignDate")) or _year_month(emp.get("endDate"))
+
+
+def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, float]:
+    """people → ([{"client", "label", "key", "amount", "count", "monthEnd"}]
+    for the revenue-accrual clients, {client: billing} for clients on neither
+    list, total billing seen). period_month is the case's 'YYYY-MM'.
+
+    Per finance's Revenue Accrual Tracker (ID_REVENUE_ACCRUAL_CLIENTS):
+    Huawei accrues only the people leaving in the month, at their
+    totalBilling; Huawei ICs their ctcHexa (PO value); Ericsson and Novartis
+    (Sky Systems) everyone's totalBilling. Billing is the feed's totalBilling
+    (IDR, before VAT); a run with none (a pay file) accrues nothing.
+    Invoiced clients are left out on purpose."""
     groups: dict = {}
     other: dict = {}
     seen = 0.0
     for emp in people:
-        amount = _r2(emp.get("totalBilling"))
-        if amount <= 0:
-            continue
-        seen = _r2(seen + amount)
+        billing = _r2(emp.get("totalBilling"))
+        seen = _r2(seen + max(billing, 0.0))
         client = (emp.get("costCentre") or "").strip()
-        rk = revenue_key(client)
+        is_ic = bool(emp.get("isIC"))
+        rk = revenue_key(client, is_ic)
         if rk in ID_INVOICED_CLIENTS:
+            continue
+        basis = ID_REVENUE_BASIS.get(rk, "billing")
+        if basis == "ctc":
+            amount = _r2(emp.get("ctcHexa"))
+        elif basis == "leavers":
+            try:
+                leaving = leaving_month(emp)
+            except ValueError as e:
+                raise ValueError(f"{emp.get('name') or '?'}: end date — {e}") from None
+            amount = billing if leaving == period_month else 0.0
+        else:
+            amount = billing
+        if amount <= 0:
             continue
         if rk not in ID_REVENUE_ACCRUAL_CLIENTS:
             other[client or "?"] = _r2(other.get(client or "?", 0) + amount)
             continue
-        g = groups.setdefault(rk, {"client": client, "key": f"revenue:{rk}", "amount": 0.0, "count": 0})
+        label = f"{client} IC" if rk == "huawei ic" else client
+        g = groups.setdefault(rk, {"client": client, "label": label, "key": f"revenue:{rk}",
+                                   "amount": 0.0, "count": 0, "monthEnd": month_end_accrual(client, is_ic)})
         g["amount"] = _r2(g["amount"] + amount)
         g["count"] += 1
     return [g for _k, g in sorted(groups.items())], other, seen

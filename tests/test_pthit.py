@@ -189,7 +189,7 @@ def _by_name(lines):
         if k.startswith("recovery:"):
             name = ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] + " (recovery)"
         else:
-            name = (ida.ID_CLIENT_EXPENSE[k.split(":")[1]][0] if k.startswith("expense:") else ida.ID_ACCOUNT_NAMES[k])
+            name = ida.account_label(k)
         out[name] = (dc, a)
     return out
 
@@ -246,9 +246,9 @@ def test_one_journal_per_client_and_one_per_huawei_ic(entities):
 
 
 def test_unknown_client_is_resolved_by_name_or_refused():
-    ids, problems = ida.resolve_id_accounts([{"id": "W1", "name": "Salary CTC - Wipro"}],
-                                            ["expense:wipro", "expense:acme", "pph21"])
-    assert ids == {"expense:wipro": "W1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
+    ids, problems = ida.resolve_id_accounts([{"id": "M1", "name": "Salary CTC - Mercans"}],
+                                            ["expense:mercans", "expense:acme", "pph21"])
+    assert ids == {"expense:mercans": "M1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
     assert problems == ["no Zoho account named 'Salary CTC - acme'"]
 
 
@@ -346,49 +346,79 @@ def _billed(client, billing, **kw):
     return {"name": f"{client} person", "costCentre": client, "totalBilling": billing, **kw}
 
 
-def test_revenue_journals_follow_finance_client_lists():
-    people = [_billed("HUAWEI", 1_000_000), _billed("HUAWEI", 500_000, isIC=True),
-              _billed("Amdocs", 300_000), _billed("Ericsson", 200_000),
-              _billed("xFusion", 9_000_000), _billed("SUBEX-BSS", 9_000_000), _billed("Multiplier", 9_000_000),
-              _billed("QualityKiosk", 9_000_000), _billed("HSPL", 9_000_000),
-              _billed("Link Net", 700_000), _billed("HUAWEI", 0)]
-    journals, other, seen = ida.id_revenue_journals(people)
-    assert [(j["key"], j["amount"], j["count"]) for j in journals] == [
-        ("revenue:applications", 300_000, 1), ("revenue:ericsson", 200_000, 1), ("revenue:huawei", 1_500_000, 2)]
-    assert other == {"Link Net": 700_000}       # on neither list: reported, not accrued
-    assert seen == 47_700_000
+REV = ida.ID_REVENUE_ACCOUNT_IDS
+
+
+def test_revenue_journals_follow_finance_tracker():
+    # Finance's Revenue Accrual Tracker (Dec 2026): accrue only what is not
+    # invoiced in the month.
+    people = [_billed("HUAWEI", 1_000_000, endDate="2026-11-30"),                  # contract ends: accrued
+              _billed("HUAWEI", 400_000, endDate="2027-03-31", resignDate="2026-11-14"),   # resigned: accrued
+              _billed("HUAWEI", 2_000_000, endDate="2027-03-31"),                  # regular: invoiced via the BRD
+              _billed("HUAWEI", 3_000_000),                                        # no end date: regular
+              _billed("HUAWEI", 500_000, isIC=True, ctcHexa=450_000),              # IC: PO value, no fee
+              _billed("Ericsson", 200_000), _billed("Novartis", 25_800_000),
+              _billed("Amdocs", 9), _billed("Applications", 9), _billed("Link Net", 9), _billed("Mercans", 9),
+              _billed("xFusion", 9), _billed("SUBEX-BSS", 9), _billed("Multiplier", 9),
+              _billed("QualityKiosk", 9), _billed("HSPL", 9),
+              _billed("Acme", 70), _billed("HUAWEI", 0, endDate="2026-11-30")]
+    journals, other, seen = ida.id_revenue_journals(people, "2026-11")
+    assert [(j["key"], j["label"], j["amount"], j["count"]) for j in journals] == [
+        ("revenue:ericsson", "Ericsson", 200_000, 1), ("revenue:huawei", "HUAWEI", 1_400_000, 2),
+        ("revenue:huawei ic", "HUAWEI IC", 450_000, 1), ("revenue:novartis", "Novartis", 25_800_000, 1)]
+    assert other == {"Acme": 70}                # on neither list: reported, not accrued
+    assert seen == 32_900_000 + 9 * 9 + 70
+    assert ida.account_label("revenue:novartis") == "Revenue - Sky Systems"
+
+
+def test_unreadable_huawei_end_date_is_refused_not_guessed():
+    with pytest.raises(ValueError, match="not YYYY-MM-DD"):
+        ida.id_revenue_journals([_billed("HUAWEI", 1, endDate="30/11/2026")], "2026-11")
 
 
 def test_revenue_accrual_posts_accrued_sales_against_client_revenue(monkeypatch):
     posted = []
     _zoho(monkeypatch, posted)
-    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000), _billed("Applications", 300_000),
-                                                    _billed("xFusion", 5_000_000), _billed("Link Net", 70)]}])
+    kase = _case([{"sheetName": "x", "employees": [
+        _billed("HUAWEI", 1_000_000, endDate="2026-09-30"), _billed("HUAWEI", 7_000_000),
+        _billed("Ericsson", 300_000), _billed("xFusion", 5_000_000), _billed("Acme", 70)]}])
     res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
     assert res["success"] and res["posted"] == 2 and res["total"] == 1_300_000, res
-    assert "Link Net" in res["note"]
+    assert "Acme" in res["note"]
     by_rev = {p["line_items"][1]["account_id"]: p for p in posted}
-    assert set(by_rev) == {"A-RH", "A-RA"}
-    h = by_rev["A-RH"]["line_items"]
+    assert set(by_rev) == {REV["huawei"], REV["ericsson"]}
+    h = by_rev[REV["huawei"]]["line_items"]
     assert h[0]["account_id"] == "A-AS" and h[0]["debit_or_credit"] == "debit"
     assert h[0]["amount"] == h[1]["amount"] == 1_000_000 and h[1]["debit_or_credit"] == "credit"
-    assert by_rev["A-RH"]["journal_date"] == "2026-09-30"
+    assert by_rev[REV["huawei"]]["journal_date"] == "2026-09-30"
 
 
 def test_revenue_accrual_skips_clients_already_posted(monkeypatch):
     posted = []
     _zoho(monkeypatch, posted)
-    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000)]}])
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000, endDate="2026-09-30")]}])
     res = asyncio.run(pc._auto_book_revenue_accrual(kase, None, {"HUAWEI"}))
     assert res["success"] and res["posted"] == 0 and posted == []
 
 
-def test_revenue_account_missing_from_chart_blocks_posting(monkeypatch):
-    posted = []
-    _zoho(monkeypatch, posted)
-    kase = _case([{"sheetName": "x", "employees": [_billed("Wipro", 1_000_000)]}])
-    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
-    assert not res["success"] and "Revenue - Wipro" in res["error"] and posted == []
+def test_revenue_account_missing_from_chart_is_refused():
+    ids, problems = ida.resolve_id_accounts([], ["revenue:acme"])
+    assert ids == {} and problems == ["no Zoho account named 'Revenue - acme'"]
+
+
+def test_wipro_is_novartis_and_books_to_sky_systems():
+    """Wipro is the client, Novartis its project (finance, 15 Dec 2026)."""
+    emp = _billed("Wipro", 1_000_000)
+    assert ida.expense_key(emp) == "expense:wipro"
+    assert ida._pinned_id("expense:wipro") == ida.ID_CLIENT_EXPENSE["novartis"][1]
+    groups, other, _ = ida.id_revenue_journals([emp], "2026-11")
+    assert other == {} and [(g["key"], g["amount"]) for g in groups] == [("revenue:wipro", 1_000_000)]
+    assert ida._pinned_id("revenue:wipro") == ida._pinned_id("revenue:novartis") == "3002805000009902002"
+
+
+def test_huawei_leavers_revenue_goes_to_revenue_huawei_resigned():
+    assert ida._pinned_id("revenue:huawei") == "3002805000009592024"
+    assert ida.account_label("revenue:huawei") == "Revenue - Huawei - Resigned"
 
 
 def _mandiri_records(xlsx_bytes):
@@ -568,11 +598,15 @@ def test_25th_payout_dates_link_net_amdocs_and_huawei_ics_at_month_end(monkeypat
 
     posted.clear()
     kase["parsed_data"]["entities"].append(
-        {"sheetName": "HUAWEI", "employees": [{"name": "H", "costCentre": "HUAWEI", "totalBilling": 900}]})
+        {"sheetName": "HUAWEI", "employees": [
+            {"name": "H", "costCentre": "HUAWEI", "totalBilling": 900, "endDate": "2026-11-30"},
+            {"name": "I", "costCentre": "HUAWEI", "isIC": True, "totalBilling": 600, "ctcHexa": 500}]})
     res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
     assert res["success"], res
     dates = {p["line_items"][1]["account_id"]: p["journal_date"] for p in posted}
-    assert dates == {"A-RH": "2026-11-25", "A-RA": "2026-11-30"}   # revenue dated like its cost
+    # Revenue dated like its cost; Amdocs and Link Net are invoiced, not accrued.
+    assert dates == {REV["huawei"]: "2026-11-25", REV["huawei ic"]: "2026-11-30"}
+    assert sorted(res["posted_clients"]) == ["HUAWEI", "HUAWEI IC"]
 
 
 def test_mercans_is_a_client_found_by_name():
@@ -600,10 +634,28 @@ def test_prior_month_eoc_and_leave_debit_the_accrued_liabilities():
                    "huawei_leave_accrued": 5_000_000, "pph21": -1_000_000, "accrued_salaries": -44_000_000}
 
 
-def test_set_off_is_refused_outside_huawei_or_above_the_cost():
-    assert "Huawei's only" in ida.id_person_lines(_setoff_person("xFusion", eoc=1))[2]
-    assert "more than the cost" in ida.id_person_lines(_setoff_person(eoc=46_000_000))[2]
+def test_set_off_is_refused_outside_huawei_and_amdocs():
+    assert "Huawei's and Amdocs' only" in ida.id_person_lines(_setoff_person("xFusion", eoc=1))[2]
+    assert "only the EOC" in ida.id_person_lines(_setoff_person("Applications", leave=1))[2]
     assert "negative" in ida.id_person_lines(_setoff_person(leave=-1))[2]
+
+
+def test_set_off_above_the_cost_turns_salary_ctc_negative():
+    # Finance, 11 Dec 2026 (leave tab): allowed; tax and net unchanged.
+    lines, _c, problem = ida.id_person_lines(_setoff_person(eoc=46_000_000))
+    assert problem is None
+    got = {k: a for k, a, _l in lines}
+    assert got == {"expense:huawei": -1_000_000, "huawei_eoc_accrued": 46_000_000,
+                   "pph21": -1_000_000, "accrued_salaries": -44_000_000}
+
+
+def test_amdocs_eoc_set_off_debits_eoc_2025():
+    for client in ("Amdocs", "Applications"):
+        lines, _c, problem = ida.id_person_lines(_setoff_person(client, eoc=30_000_000))
+        assert problem is None
+        got = {k: a for k, a, _l in lines}
+        assert got["eoc_2025_accrued"] == 30_000_000 and "huawei_eoc_accrued" not in got
+    assert ida.ID_ACCOUNT_IDS["eoc_2025_accrued"] == "3002805000008792272"
 
 
 def test_set_off_posts_to_the_huawei_liability_accounts(monkeypatch):
@@ -625,3 +677,91 @@ def test_preferred_account_name_wins_over_its_alternative():
     assert ids == {"other_receivable": "S"} and problems == []
     ids, problems = ida.resolve_id_accounts(chart[:1] * 2, ["other_receivable"])
     assert problems and "more than one" in problems[0]
+
+
+# ── Finance, 10–12 Dec 2026: Novartis → Sky Systems; USD at the MoF rate ─────
+def test_novartis_books_to_salary_ctc_sky_systems():
+    emp = {"name": "N", "employeeId": "N1", "costCentre": "Novartis", "grossSalary": 100, "netSalary": 100}
+    journals, problems = ida.id_accrual_journals([emp])
+    assert problems == []
+    assert _by_name(journals[0]["lines"]) == {"Salary CTC - Sky Systems": ("debit", 100),
+                                             "Accrued Salaries and Wages": ("credit", 100)}
+    ids, problems = ida.resolve_id_accounts([], ["expense:novartis"])
+    assert ids == {"expense:novartis": "3002805000010053022"} and problems == []
+
+
+def _usd_person(**kw):
+    # Salary advice: USD 1,000.00 gross, USD 100.00 PPh 21, USD 900.00 net, converted at 18,032.
+    pay = 18_032.0
+    return {"name": "U", "employeeId": "U1", "costCentre": "SUBEX", "payCurrency": "USD", "fxRate": pay,
+            "grossSalary": 1000 * pay, "pph21": 100 * pay, "netSalary": 900 * pay, "payNet": 900.0, **kw}
+
+
+def test_usd_journal_posts_at_the_mof_rate_with_the_salary_advice_amounts():
+    journals, problems = ida.id_accrual_journals([_usd_person(journalFxRate=18_263.0)])
+    assert problems == []
+    j = journals[0]
+    assert j["fx"] == 18_263.0                                     # the journal's exchange rate
+    assert _by_name(j["lines"]) == {"Salary CTC - HSPL": ("debit", 1000.0),          # USD as the advice states
+                                    "Income Tax Payable - PPH21": ("credit", 100.0),
+                                    "Accrued Salaries and Wages": ("credit", 900.0)}
+    # The pay file's USD sheet is already at the MoF rate: it serves for both.
+    assert ida.id_accrual_journals([_usd_person()])[0][0]["fx"] == 18_032.0
+
+
+def test_usd_accrual_and_payment_both_post_at_the_mof_rate(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    ents = [{"sheetName": "SUBEX", "employees": [_usd_person(journalFxRate=18_263.0)]}]
+    asyncio.run(pc._auto_book_accruals(_case(ents), _DB()))
+    asyncio.run(pc._auto_book_payment(_case(ents, payment_date="2026-10-01"), _DB()))
+    assert [p["exchange_rate"] for p in posted] == [18_263.0, 18_263.0]
+    assert posted[1]["line_items"][0]["amount"] == 900.0
+
+
+# ── Finance, 10–11 Dec 2026: Non-Taxable Deduction types ──────────────────────
+def _deducted(client, **split):
+    total = sum(split.values())
+    return {"name": "D", "employeeId": "D1", "costCentre": client, "grossSalary": 10_000_000,
+            "nonTaxableDeduction": total, "nonTaxableDeductions": split, "netSalary": 10_000_000 - total}
+
+
+def test_nontax_deductions_go_to_the_clients_own_accounts():
+    lines, _c, problem = ida.id_person_lines(_deducted(
+        "HUAWEI", immigration=100, transport=200, travel=300, laptop=400, other_receivable=500,
+        accrued_salaries=600, salary_ctc=700, ee_bpjs=800))
+    assert problem is None
+    tot = {}
+    for k, a, _l in lines:
+        tot[k] = tot.get(k, 0) + a
+    assert tot == {"expense:huawei": 10_000_000 - 700, "immigration:huawei": -100, "transport:huawei": -200,
+                   "travel:huawei": -300, "laptop:huawei": -400, "other_receivable": -500, "ee_bpjs": -800,
+                   "accrued_salaries": -(10_000_000 - 3600) - 600}
+    ids, problems = ida.resolve_id_accounts([], [k for k in tot if ":" in k])
+    assert problems == []
+    assert ids["transport:huawei"] == "3002805000010047339"       # "… (Taxi/Grab) – Huawei"
+    assert ids["laptop:huawei"] == "3002805000002700442"
+    # "Other" (lost card) lowers the Salary CTC debit itself; no separate line.
+    j = ida.id_accrual_journals([_deducted("HUAWEI", salary_ctc=700)])[0][0]
+    assert _by_name(j["lines"])["Salary CTC - Huawei"] == ("debit", 10_000_000 - 700)
+
+
+def test_huawei_ic_deductions_use_huaweis_accounts_but_their_own_salary_ctc():
+    emp = {**_deducted("HUAWEI", immigration=100, salary_ctc=50), "isIC": True}
+    keys = {k for k, _a, _l in ida.id_person_lines(emp)[0]}
+    assert {"immigration:huawei", "expense:huawei ic"} <= keys
+
+
+def test_client_account_missing_from_chart_is_refused():
+    lines, _c, problem = ida.id_person_lines(_deducted("Link Net", immigration=100))
+    assert problem is None
+    ids, problems = ida.resolve_id_accounts([], [k for k, _a, _l in lines if k.startswith("immigration:")])
+    assert problems == ["no Zoho account named 'Cost of Immigration - link net'"]
+
+
+def test_usd_salary_overpayment_is_not_mistaken_for_the_net():
+    pay = 18_032.0
+    emp = _usd_person(nonTaxableDeduction=50 * pay, nonTaxableDeductions={"accrued_salaries": 50 * pay},
+                      netSalary=850 * pay, payNet=850.0)
+    j = ida.id_accrual_journals([emp])[0][0]
+    assert _by_name(j["lines"])["Accrued Salaries and Wages"] == ("credit", 900.0)   # 850 net + 50 overpayment
