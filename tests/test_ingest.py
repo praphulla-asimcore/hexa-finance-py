@@ -470,29 +470,56 @@ def make_hspl_payload(statutory, run_ref="HEXA-CSI:2026-12:EOM:HSPL:test"):
     }
 
 
-def test_sg_statutory_lines_reach_the_buckets(client, state):
-    r = client.post("/api/apex/ingest", headers=_hdr(), json=make_hspl_payload([
+def test_sg_statutory_as_hexaflow_sends_it(client, state):
+    # Lohan, 2026-12-18: CPF, SHG, SDL, AWS for every consultant; flat fields 0.00.
+    p = make_hspl_payload([
         {"code": "CPF", "employee": "950.00", "employer": "807.50"},
-        {"code": "SDL", "employee": "0", "employer": "11.25"},
-        {"code": "CDAC", "employee": "1.50", "employer": "0"},
-    ]))
+        {"code": "SHG", "employee": "1.50", "employer": "0.00"},
+        {"code": "SDL", "employee": "0.00", "employer": "11.25"},
+        {"code": "AWS", "employee": "0.00", "employer": "459.90"},
+    ])
+    p["consultants"][0].update({"epf_employee": "0.00", "epf_employer": "0.00", "hrdf": "0.00"})
+    r = client.post("/api/apex/ingest", json=p, headers=_hdr())
     assert r.status_code == 201, r.json()
     emp = state.last_parsed["entities"][0]["employees"][0]
     assert (emp["epfEmployee"], emp["epfEmployer"], emp["hrdf"], emp["shg"]) == (950.0, 807.5, 11.25, 1.5)
-    # gross − net is exactly the employee CPF + CDAC now
+    # gross − net is exactly the employee CPF + SHG
     assert round(4750 - 3798.5 - emp["epfEmployee"] - emp["shg"], 2) == 0
+    # the 13th-month provision is kept but is not a statutory component
+    assert emp["awsAccrual"] == 459.9
+    from app.routers import payroll_cases as pc
+    assert "awsAccrual" not in dict(pc._csi_components(emp))
 
 
-def test_mm_employer_borne_lines(client, state):
+def test_sg_aws_zero_is_accepted(client, state):
+    r = client.post("/api/apex/ingest", headers=_hdr(), json=make_hspl_payload([
+        {"code": "CPF", "employee": "950", "employer": "807.5"},
+        {"code": "AWS", "employee": "0.00", "employer": "0.00"},
+    ]))
+    assert r.status_code == 201, r.json()
+
+
+def test_mm_statutory_as_hexaflow_sends_it(client, state):
+    # SSB, INCOME_TAX, SSB_EE_ER; income tax ALSO in the flat mtd — booked once.
     p = make_hspl_payload([
-        {"code": "SSB_ER", "employer": "9000"},
-        {"code": "SSB_EE_ER", "employer": "6000"},
-        {"code": "PIT_ER", "employer": "30409"},
+        {"code": "SSB", "employee": "0.00", "employer": "9000.00"},
+        {"code": "INCOME_TAX", "employee": "0.00", "employer": "30409.00"},
+        {"code": "SSB_EE_ER", "employee": "0.00", "employer": "6000.00"},
     ], run_ref="HEXA-CSI:2026-12:EOM:HMCL:test")
+    p["entity"] = "HMCL"
+    p["consultants"][0]["mtd"] = "30409.00"
+    assert client.post("/api/apex/ingest", json=p, headers=_hdr()).status_code == 201
+    emp = state.last_parsed["entities"][0]["employees"][0]
+    assert (emp["socsoEmployee"], emp["socsoEmployer"], emp["mtd"]) == (0.0, 15000.0, 30409.0)
+
+
+def test_mm_line_names_also_accepted(client, state):
+    p = make_hspl_payload([{"code": "SSB_ER", "employer": "9000"}, {"code": "PIT_ER", "employer": "100"}],
+                          run_ref="HEXA-CSI:2026-12:EOM:HMCL:lines")
     p["entity"] = "HMCL"
     assert client.post("/api/apex/ingest", json=p, headers=_hdr()).status_code == 201
     emp = state.last_parsed["entities"][0]["employees"][0]
-    assert (emp["socsoEmployee"], emp["socsoEmployer"], emp["mtd"]) == (0, 15000.0, 30409.0)
+    assert (emp["socsoEmployer"], emp["mtd"]) == (9000.0, 100.0)
 
 
 def test_unknown_statutory_code_refuses_the_run(client, state):
@@ -509,8 +536,16 @@ def test_sg_run_without_any_statutory_is_refused(client, state):
     assert r.status_code == 422 and "no statutory figures" in r.json()["errors"][0]
 
 
-def test_flat_and_list_for_the_same_bucket_refused(client, state):
-    p = make_hspl_payload([{"code": "CPF", "employee": "950", "employer": "807.5"}])
-    p["consultants"][0]["cpf_employee"] = "950"
-    r = client.post("/api/apex/ingest", json=p, headers=_hdr())
-    assert r.status_code == 422 and "both as a flat field" in r.json()["errors"][0]
+def test_aws_alone_does_not_count_as_statutory(client, state):
+    r = client.post("/api/apex/ingest", headers=_hdr(),
+                    json=make_hspl_payload([{"code": "AWS", "employer": "459.90"}]))
+    assert r.status_code == 422 and "no statutory figures" in r.json()["errors"][0]
+
+
+def test_malaysian_statutory_list_is_not_read(client, state):
+    # MY keeps its flat fields; a statutory[] (any codes) neither refuses nor double-counts.
+    p = make_hexaflow_payload()
+    p["consultants"][0]["statutory"] = [{"code": "SOCSO_EIS", "employee": "9", "employer": "21"}]
+    assert client.post("/api/apex/ingest", json=p, headers=_hdr()).status_code == 201
+    alice = state.last_parsed["entities"][0]["employees"][0]
+    assert (alice["epfEmployer"], alice["socsoEmployer"]) == (130.0, 17.0)

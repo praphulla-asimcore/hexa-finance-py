@@ -145,18 +145,21 @@ HexaFlow can send each country's own names. Each internal field takes the first 
 
 The Malaysian names (`epf_employee`, `socso_employee`, `mtd`, `hrdf`) are still accepted for every country.
 
-**`statutory[]` lines (2026-12-18).** HexaFlow calculates SG, MM and PH statutory itself and sends it as `statutory: [{code, employee, employer}]`. The flat-field mapping never read that list, so every HSPL and HMCL case from October and November 2026 reached APEX with all statutory at 0, and their accruals booked net pay only. `app/services/feed_statutory.py` now maps the list. A code can be a scheme name (`CPF`) or one of HexaFlow's line names (`CPF_EE`, `CPF_ER`):
+**`statutory[]` lines (2026-12-18).** HexaFlow calculates SG and MM statutory itself. It sends the figures only in `statutory: [{code, employee, employer}]` and leaves the flat fields at 0.00. The one exception is MM income tax, which also comes in `mtd`. APEX read only the flat fields, so every HSPL and HMCL case from October and November 2026 had all statutory at 0, and their accruals booked net pay only. `app/services/feed_statutory.py` now maps the list for SG, MM and PH. Malaysia keeps its flat fields, and a Malaysian `statutory[]` is not read.
+
+What HexaFlow sends (Lohan, 2026-12-18, from `csi_run.py:55-75`). HexaFlow's line names (`CPF_EE`, `PIT_ER`, `SSB_ER`, …) are also accepted.
 
 | Country | Codes |
 |---|---|
-| MY | `EPF`, `SOCSO`, `EIS` (each also `_EE`/`_ER`), `HRDF`, `MTD`/`PCB`, `LINDUNG` |
-| SG | `CPF` (`_EE`/`_ER`), `SDL`, `CDAC`/`ECF`/`MBMF`/`SINDA`/`SHG`/`FWL` |
-| MM | `SSB`/`SSC` (`_EE`/`_ER`), `SSB_EE_ER` (employee share the employer bears), `PIT`, `PIT_ER` |
-| PH | `SSS` (`_EE`/`_ER`), `SSS_EC`/`EC`, `PHILHEALTH`/`PHIC`, `HDMF`/`PAGIBIG` (each `_EE`/`_ER`), `WHT` |
+| SG | `CPF`, `SHG`, `SDL`, `AWS`. AWS is the 13th-month provision, sent on the employer side for everyone (0.00 when there is none). It is kept as `awsAccrual` and **not booked**, because there is no account for it yet. |
+| MM | `SSB`, `INCOME_TAX`, `SSB_EE_ER`. SSB_EE_ER is the employee share that the employer bears, so it is an employer cost. |
+| PH | No HexaFlow run yet. The accepted codes are APEX's guess: `SSS`, `SSS_EC`, `PHILHEALTH`/`PHIC`, `HDMF`/`PAGIBIG`, `WHT`. |
+
+A bucket from `statutory[]` replaces its flat field, so MM tax is booked once. Running totals (`CPF_OW_SUBJECT`, `SG_TOTAL_WAGES`, `MM_TAXABLE_INCOME`, …) are never sent.
 
 Each of these refuses the whole run (422 `STATUTORY_FEED_INVALID`):
-- a code that is not listed for the entity's country
-- a bucket sent both as a flat field and in `statutory[]`
+- an unknown code for the country
+- an amount that isn't a number
 - a PH/SG/MM consultant with no statutory figure whose CTC exceeds gross
 
 ### Bank files
