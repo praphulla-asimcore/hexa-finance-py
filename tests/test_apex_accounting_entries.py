@@ -118,12 +118,14 @@ def _case(cycle_code="7TH", entity="HSSB", employees=None):
                 {"sheetName": entity, "employees": employees or []}]}}
 
 
+# socsoLindungSent marks current-format pay data (see _with_client_types).
+_NEW = {"socsoLindungSent": True}
 EMPS = [
-    {"costCentre": "AcmeCo", "clientType": "CC",  "totalBilling": 1000.0},
-    {"costCentre": "AcmeCo", "clientType": "CC",  "totalBilling": 500.25},
-    {"costCentre": "BetaCo", "clientType": "APC", "totalBilling": 9999.0},   # APC: billed in advance
-    {"costCentre": "GammaCo",                     "totalBilling": 300.0},    # missing type → CC
-    {"costCentre": "DeltaCo", "clientType": "CC", "totalBilling": 0},
+    {"costCentre": "AcmeCo", "clientType": "CC",  "totalBilling": 1000.0, **_NEW},
+    {"costCentre": "AcmeCo", "clientType": "CC",  "totalBilling": 500.25, **_NEW},
+    {"costCentre": "BetaCo", "clientType": "APC", "totalBilling": 9999.0, **_NEW},   # APC: billed in advance
+    {"costCentre": "GammaCo", "clientType": "CC", "totalBilling": 300.0, **_NEW},
+    {"costCentre": "DeltaCo", "clientType": "CC", "totalBilling": 0, **_NEW},
 ]
 
 
@@ -131,13 +133,106 @@ def test_revenue_grouped_per_non_apc_client():
     assert pc._revenue_accrual_by_client(EMPS) == {"AcmeCo": 1500.25, "GammaCo": 300.0}
 
 
-@pytest.mark.parametrize("cycle,date", [("25TH", "2026-08-25"), ("EOM", "2026-08-31"),
-                                        ("7TH", "2026-08-31"), ("15TH", "2026-08-31")])
-def test_revenue_accrued_every_payout_on_the_cost_accrual_date(zoho, cycle, date):
+@pytest.mark.parametrize("cycle", ["7TH", "15TH"])
+def test_revenue_accrued_for_7th_and_15th_payouts_at_month_end(zoho, cycle):
     kase = _case(cycle, employees=EMPS)
     res = asyncio.run(pc._auto_book_revenue_accrual(kase, _FakeDB()))
     assert res["success"] and res["posted"] == 2 and res["cycle"] == cycle
-    assert {j["journal_date"] for j in zoho} == {date} == {pc._accrual_date(kase)}
+    assert {j["journal_date"] for j in zoho} == {"2026-08-31"} == {pc._accrual_date(kase)}
+
+
+@pytest.mark.parametrize("cycle", ["25TH", "EOM"])
+def test_no_revenue_accrual_for_25th_and_eom_payouts(zoho, cycle):
+    """Finance, 2026-12-17: 25th and EOM clients are invoiced by month end."""
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(cycle, employees=EMPS), _FakeDB()))
+    assert res["success"] and res["not_applicable"] and zoho == []
+
+
+def test_revenue_refuses_client_with_no_type(zoho):
+    emps = EMPS + [{"costCentre": "EpsilonCo", "totalBilling": 50.0, **_NEW}]
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(employees=emps), _FakeDB()))
+    assert not res["success"] and "EpsilonCo" in res["error"] and zoho == []
+
+
+def test_legacy_default_cc_is_not_trusted():
+    """Cases built before 2026-12-18 stored CC when nothing said so."""
+    out = pc._with_client_types([{"costCentre": "OldCo", "clientType": "CC"},
+                                 {"costCentre": "OldApc", "clientType": "APC"}], None, "HSSB")
+    assert [(e["clientType"], e["clientTypeSource"]) for e in out] == [("", "unset"), ("APC", "pay data")]
+
+
+class _ProfileDB:
+    """client_document_profiles rows for the profile table, a case row otherwise."""
+    def __init__(self, profiles):
+        self.profiles, self.updates, self._t = profiles, [], None
+    def from_(self, t):
+        self._t = t
+        return self
+    def select(self, *_a):
+        return self
+    def eq(self, *_a):
+        return self
+    def single(self):
+        return self
+    def update(self, payload):
+        self.updates.append(payload)
+        return self
+    def execute(self):
+        data = (self.profiles if self._t == "client_document_profiles"
+                else {"zoho_journal_ids": ["COST1"], "parsed_data": {"cycle_code": "7TH"}})
+        return type("R", (), {"data": data})()
+
+
+def _profile(client, entity, invoicing_from, client_type=None):
+    return {"client_name_csi": client, "entity": entity, "invoicing_from": invoicing_from,
+            "client_type": client_type, "effective_to": None}
+
+
+def test_revenue_booked_in_the_invoicing_entity_not_the_cost_entity(zoho, monkeypatch):
+    """Finance, 2026-12-17: HCSSB consultants' clients are invoiced by HSSB."""
+    orgs = []
+    async def fake_post(org_id, payload):
+        orgs.append(org_id)
+        zoho.append(payload)
+        return {"journal_id": f"J{len(zoho)}"}
+    monkeypatch.setattr(pc, "post_journal_entry", fake_post)
+    db = _ProfileDB([_profile("AcmeCo", "HSSB", "Hexamatics Servcomm Sdn Bhd", "CC"),
+                     _profile("GammaCo", "KISB", "Karya Indah Sdn Bhd", "CC")])
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(entity="HCSSB", employees=EMPS), db))
+    assert res["success"] and res["revenue_entities"] == {"AcmeCo": "HSSB", "GammaCo": "HEDU"}
+    assert orgs == [ORGS["HEDU"]["id"], ORGS["HSSB"]["id"]]
+    hssb = pc._REVENUE_ACCOUNTS[ORGS["HSSB"]["id"]]
+    acme = next(j for j in zoho if "AcmeCo" in j["notes"])
+    assert acme["line_items"][0]["account_id"] == hssb["wip"] and "cost entity HCSSB" in acme["notes"]
+    # Other-org journals are kept with their org, not in the case's own list.
+    upd = db.updates[-1]
+    assert "zoho_journal_ids" not in upd
+    assert {(j["entity"], j["org_id"]) for j in upd["parsed_data"]["crossOrgJournals"]} == {
+        ("HSSB", ORGS["HSSB"]["id"]), ("HEDU", ORGS["HEDU"]["id"])}
+
+
+def test_revenue_stays_in_cost_entity_without_invoicing_from(zoho):
+    db = _ProfileDB([_profile("AcmeCo", "HSSB", "", "CC")])
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(entity="Datacrats", employees=EMPS), db))
+    assert res["success"] and set(res["revenue_entities"].values()) == {"Datacrats"}
+    assert db.updates[-1]["zoho_journal_ids"] == ["COST1", "J1", "J2"]
+
+
+def test_revenue_refuses_unknown_invoicing_entity(zoho):
+    db = _ProfileDB([_profile("AcmeCo", "HSSB", "Some Other Co Ltd", "CC")])
+    res = asyncio.run(pc._auto_book_revenue_accrual(_case(employees=EMPS), db))
+    assert not res["success"] and "Some Other Co Ltd" in res["error"] and zoho == []
+
+
+def test_lindung_missing_refuses_malaysian_accrual():
+    kase = _case(entity="HSSB")
+    sent = {"name": "A", "socsoEmployee": 29.75, "socsoLindung": 44.65, "socsoLindungSent": True}
+    zero = {"name": "B", "socsoEmployee": 29.75, "socsoLindung": 0, "socsoLindungSent": True}
+    missing = {"name": "C", "socsoEmployee": 29.75, "socsoLindung": 0, "socsoLindungSent": False}
+    no_socso = {"name": "D", "socsoEmployee": 0}
+    assert pc._lindung_problem(kase, [sent, zero, no_socso]) is None
+    assert "C" in pc._lindung_problem(kase, [sent, missing])
+    assert pc._lindung_problem(_case(entity="HCI"), [missing]) is None     # Malaysia only
 
 
 def test_payroll_case_gets_no_revenue_accrual():
@@ -223,3 +318,16 @@ def test_revenue_fails_closed_when_account_missing(zoho, monkeypatch):
     monkeypatch.setitem(pc._REVENUE_ACCOUNTS, ORGS["DATACRATS"]["id"], {"wip": None, "revenue": "R"})
     res = asyncio.run(pc._auto_book_revenue_accrual(_case(entity="Datacrats", employees=EMPS), _FakeDB()))
     assert not res["success"] and "Work In Progress_Sales" in res["error"] and zoho == []
+
+
+def test_csi_file_lindung_column_and_client_type_parsed():
+    from app.services import parser
+    hdr = ["Entity", "Employee ID", "Name", "Client", "Gross Salary", "Net Salary", "SOCSO Employee",
+           "SOCSO Lindung 24 Jam", "CTC Hexa", "Margin Type"]
+    cm = parser._build_col_map(hdr)
+    row = ["HSSB", "HEX-1", "A", "AcmeCo", 6000, 5000, 29.75, 44.65, 6200, "Percentage"]
+    emp = parser._parse_employee_my(row, cm)
+    assert emp["socsoLindung"] == 44.65 and emp["socsoLindungSent"]
+    assert emp["clientType"] == ""            # a margin type is not APC/CC → unset, never CC
+    old = parser._parse_employee_my(row[:7] + row[8:], parser._build_col_map(hdr[:7] + hdr[8:]))
+    assert old["socsoLindung"] == 0 and not old["socsoLindungSent"]

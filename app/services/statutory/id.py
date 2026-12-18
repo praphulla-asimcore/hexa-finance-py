@@ -8,5 +8,5 @@ are; nothing is recomputed here, the same as Nepal (statutory/np.py).
 """
 
 
-def enrich(entities, airtable_list=None) -> None:
+def enrich(entities, airtable_list=None, period=None) -> None:
     return None

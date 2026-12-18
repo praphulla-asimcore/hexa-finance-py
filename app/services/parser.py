@@ -59,6 +59,19 @@ def _get_str(row, col_map, *keys) -> str:
     return ""
 
 
+def _get_raw(row, col_map, *keys) -> str:
+    """A date cell as ISO YYYY-MM-DD (JSON-safe), else its text; "" if absent."""
+    import datetime as _dt
+    for key in keys:
+        idx = col_map.get(key)
+        if idx is not None and idx < len(row) and row[idx] not in (None, ""):
+            v = row[idx]
+            if isinstance(v, (_dt.datetime, _dt.date)):
+                return v.strftime("%Y-%m-%d")
+            return str(v).strip()
+    return ""
+
+
 def _build_col_map(header_row) -> dict:
     """name → column index. A repeated name keeps mapping to its last column
     (as before), and its columns are also keyed "name#1", "name#2"… in order
@@ -74,6 +87,15 @@ def _build_col_map(header_row) -> dict:
         if len(idxs) > 1:
             col_map.update({f"{name}#{n}": idx for n, idx in enumerate(idxs, 1)})
     return col_map
+
+
+_LINDUNG_COLUMNS = ("SOCSO Lindung 24 Jam", "SOCSO Lindung", "Lindung 24 Jam", "Lindung L24")
+
+
+def _client_type(value) -> str:
+    """'APC' | 'CC' when the value says so, otherwise '' (unset)."""
+    v = str(value or "").strip().upper()
+    return v if v in ("APC", "CC") else ""
 
 
 def _parse_employee_my(row, col_map) -> dict | None:
@@ -95,6 +117,10 @@ def _parse_employee_my(row, col_map) -> dict | None:
         # New template uses "Name"; old uses "Nickname / Name"
         "name":          _get_str(row, col_map, "Nickname / Name", "Name"),
         "nationality":   _get_str(row, col_map, "Nationality"),
+        # Age for EPF 60+ / SOCSO Category 2 / EIS (statutory_enrich): the
+        # Date of Birth wins over a typed Age. Neither column → under 60.
+        "age":           _get_str(row, col_map, "Age"),
+        "dateOfBirth":   _get_raw(row, col_map, "Date of Birth", "DOB", "Date Of Birth"),
         # New template uses "Client"; old uses "Cost Centre"
         "costCentre":    _get_str(row, col_map, "Cost Centre", "Client"),
         # Maybank CMS Favourite Beneficiary/Biller Code — written into col 4 of the
@@ -104,7 +130,10 @@ def _parse_employee_my(row, col_map) -> dict | None:
             row, col_map,
             "Favourite Beneficiary Code", "Favorite Beneficiary Code",
             "Favourite Beneficiary/Biller Code", "Favorite Beneficiary/Biller Code"),
-        "clientType":    _get_str(row, col_map, "Client Type", "Margin Type").upper() or "CC",
+        # APC / CC only when the file says so. Anything else (blank, or a
+        # Margin Type such as "Percentage") stays unset: the accrual refuses
+        # an unset client rather than book it as CC (finance, 2026-12-17).
+        "clientType":    _client_type(_get_str(row, col_map, "Client Type", "Margin Type")),
         "grossSalary":   _get(row, col_map, "Gross Salary"),
         "basicSalary":   _get(row, col_map, "Basic Pay", "Basic Salary"),
         # New template uses "Claims Amount"; old uses "Claim"
@@ -121,6 +150,11 @@ def _parse_employee_my(row, col_map) -> dict | None:
         "eisEmployer":   _get(row, col_map, "EIS Employer"),
         "socsoEmployee": _get(row, col_map, "SOCSO Employee"),
         "socsoEmployer": _get(row, col_map, "SOCSO Employer"),
+        # E-SOCSO Lindung 24 Jam: deducted from the consultant's pay and
+        # remitted with SOCSO, so it is part of the COGS accrual. The flag
+        # records that the file carries the column, so a 0 is a real 0.
+        "socsoLindung":  _get(row, col_map, *_LINDUNG_COLUMNS),
+        "socsoLindungSent": any(c in col_map for c in _LINDUNG_COLUMNS),
         "hrdf":          _get(row, col_map, "HRDF"),
         "mtd":           _get(row, col_map, "MTD"),
         "ctcHexa":       ctc_hexa,

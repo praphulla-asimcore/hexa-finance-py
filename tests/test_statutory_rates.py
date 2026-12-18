@@ -13,9 +13,25 @@ def test_epf_local_under_60_bracket():
     assert sr.epf_contribution(3000, age=30, nationality="Malaysian") == (330.0, 390.0)
 
 
-def test_epf_local_60_plus_reduced_rate():
-    # 60+ reduced rates: employer 6.5% = 195, employee 5.5% = 165.
-    assert sr.epf_contribution(3000, age=62, nationality="Malaysian") == (165.0, 195.0)
+def test_epf_local_60_plus_part_e():
+    # Malaysian/PR 60+ (Third Schedule Part E, HexaFlow MY-STAT-2026-01):
+    # employer 4% of the bracket = 120, employee nil — both wage bands.
+    assert sr.epf_contribution(3000, age=62, nationality="Malaysian") == (0.0, 120.0)
+    assert sr.epf_contribution(8000, age=62, nationality="Malaysian") == (0.0, 320.0)
+
+
+def test_socso_category_2_band_600_matches_hexaflow():
+    # 500.01–600.00, age 60+: employer-only 6.90 (was mistyped 6.60).
+    assert sr.socso_contribution(550, age=61) == (0.0, 6.90)
+
+
+def test_floward_expat_employer_epf_12pct_from_sep_2026():
+    f = sr.floward_expat_epf_employer
+    assert f(10000.5, "Indian", "Floward Technology Malaysia Sdn. Bhd.", "202611") == 1201.0
+    assert f(10000, "Indian", "Floward Technology Malaysia", "2026-09") == 1200.0
+    assert f(10000, "Indian", "Floward Technology Malaysia", "202608") is None     # before Sep 2026
+    assert f(10000, "Malaysian", "Floward Technology Malaysia", "202611") is None  # locals: schedule
+    assert f(10000, "Indian", "Another Client", "202611") is None
 
 
 def test_epf_foreign_flat_2pct():
@@ -87,3 +103,17 @@ def test_eligibility_helpers():
     assert sr.is_local_national("Pakistani") is False
     assert sr.is_eis_eligible(30, "Malaysian") is True
     assert sr.is_eis_eligible(65, "Malaysian") is False
+
+
+def test_enrich_ages_from_date_of_birth_and_applies_floward():
+    from app.services.statutory_enrich import enrich_entities_statutory
+    senior = {"grossSalary": 3000, "nationality": "Malaysian", "dateOfBirth": "1966-10-15"}
+    young = {"grossSalary": 3000, "nationality": "Malaysian", "dateOfBirth": "1966-12-15"}
+    expat = {"grossSalary": 10000, "nationality": "Indian", "costCentre": "Floward Technology Malaysia"}
+    enrich_entities_statutory([{"employees": [senior, young, expat]}], [], period="202612")
+    # 60 by 30 Nov 2026 → December is a 60+ month: EPF 4%/nil, SOCSO Cat 2, no EIS
+    assert (senior["age"], senior["epfEmployee"], senior["epfEmployer"]) == (60, 0.0, 120.0)
+    assert (senior["socsoEmployee"], senior["eisEmployer"]) == (0.0, 0.0)
+    # turns 60 in December → still under 60 for December wages
+    assert (young["age"], young["epfEmployer"]) == (59, 390.0)
+    assert (expat["epfEmployee"], expat["epfEmployer"], expat["epfBasis"]) == (200.0, 1200.0, "floward_expat_12")

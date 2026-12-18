@@ -1,6 +1,6 @@
 """Country-dispatched statutory calculation.
 
-Each submodule exposes ``enrich(entities, airtable_list=None) -> None``,
+Each submodule exposes ``enrich(entities, airtable_list=None, period=None) -> None``,
 mutating each employee dict in place with statutory contribution figures and
 a recomputed CTC — mirroring app.services.statutory_enrich's existing
 Malaysian contract exactly, so callers don't need to know which country's

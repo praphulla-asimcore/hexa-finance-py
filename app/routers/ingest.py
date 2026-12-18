@@ -25,12 +25,12 @@ from psycopg.types.json import Jsonb
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.config import APEX_INGEST_API_KEY, DATABASE_URL
+from app.config import APEX_INGEST_API_KEY, DATABASE_URL, get_entity_country
 from app.services.db import get_db
 from app.routers.payroll_cases import _audit_log, _get_ip, _now, _sha256
 from app.services.statutory_rates import is_local_national
 from app.services.hexaflow_finance_profiles import pull_finance_profiles
-from app.services import hnpl_feed, pthit_feed
+from app.services import feed_statutory, hnpl_feed, pthit_feed
 
 router = APIRouter()
 logger = logging.getLogger("hexa.ingest")
@@ -93,6 +93,20 @@ _ADDITIVE: dict = {
 }
 
 
+# E-SOCSO Lindung 24 Jam: the contract field is socso_lindung; the others are
+# accepted so a differently named field isn't silently dropped.
+_LINDUNG_KEYS = ("socso_lindung", "socso_lindung_24jam", "lindung_24jam", "lindung_24_jam",
+                 "lindung", "socso_l24", "lindung_l24")
+
+
+def _first_present(c: dict, keys):
+    """The first of keys that c carries with a non-blank value, else None."""
+    for k in keys:
+        if c.get(k) not in (None, ""):
+            return c.get(k)
+    return None
+
+
 def _stat_value(c: dict, key: str) -> float:
     total = 0.0
     for alias in _STAT_ALIASES.get(key, ()):
@@ -100,6 +114,39 @@ def _stat_value(c: dict, key: str) -> float:
             total = _safe_float(c.get(alias))
             break
     return total + sum(_safe_float(c.get(a)) for a in _ADDITIVE.get(key, ()))
+
+
+def _flat_bucket(c: dict, bucket: str) -> float:
+    """A statutory bucket as sent in the flat fields (what the employee dict reads)."""
+    if bucket in ("eisEmployee", "eisEmployer"):
+        return _safe_float(c.get("eis_employee" if bucket == "eisEmployee" else "eis_employer"))
+    if bucket == "socsoLindung":
+        return _safe_float(_first_present(c, _LINDUNG_KEYS))
+    return _stat_value(c, bucket)
+
+
+def _feed_statutory(consultants: list, country: str) -> tuple[list, list]:
+    """Per consultant, the statutory[] buckets to add to the flat figures, and
+    the problems that refuse the run (feed_statutory). PH/SG/MM: a consultant
+    whose CTC exceeds gross with no statutory figure at all means HexaFlow's
+    statutory didn't reach APEX — refuse rather than book net pay only."""
+    per, problems = [], []
+    for ci, c in enumerate(consultants):
+        who = f"consultants[{ci}] {' '.join(str(c.get('name') or '').split()) or c.get('consultant_id') or '?'}"
+        buckets, errs = feed_statutory.statutory_buckets(c, country, who)
+        problems += errs
+        for b, v in buckets.items():
+            if v and _flat_bucket(c, b):
+                problems.append(f"{who}: {b} sent both as a flat field and in statutory[]")
+        per.append(buckets)
+        if country in ("PH", "SG", "MM"):
+            any_stat = any(buckets.values()) or any(_flat_bucket(c, b) for b in feed_statutory.BUCKETS)
+            gross, ctc = _safe_float(c.get("gross")), _safe_float(c.get("ctc_hexa"))
+            if not any_stat and ctc > gross + 0.01:
+                problems.append(
+                    f"{who}: no statutory figures, yet CTC ({ctc:,.2f}) exceeds gross ({gross:,.2f}) — "
+                    f"send the {country} statutory (statutory[] or the flat fields)")
+    return per, problems
 
 
 def _validate(body: dict) -> list[str]:
@@ -193,6 +240,15 @@ async def apex_ingest(request: Request):
             return _json(422, {"error_code": f"{feed_mapper[0]}_FEED_INVALID",
                                "message": f"{feed_mapper[0]} run cannot be booked as sent — nothing was stored",
                                "errors": feed_errors[:50]})
+
+    # ── Step 1c: other countries — HexaFlow's statutory[] lines (feed_statutory).
+    feed_stat: list = []
+    if not feed_mapper and isinstance(body.get("consultants"), list):
+        feed_stat, stat_errors = _feed_statutory(body["consultants"], get_entity_country(_entity))
+        if stat_errors:
+            return _json(422, {"error_code": "STATUTORY_FEED_INVALID",
+                               "message": "Statutory cannot be booked as sent — nothing was stored",
+                               "errors": stat_errors[:50]})
 
     run_ref       = str(body["run_ref"]).strip()
     entity        = str(body["entity"]).strip()
@@ -355,10 +411,13 @@ async def apex_ingest(request: Request):
                         "costCentre":   c.get("cost_centre", ""),
                         # APC (advance-paying) vs CC (credit) client, sent by
                         # HexaFlow per consultant — drives the APC-/CC- expense
-                        # accounts and the 7th-payout revenue accrual. Missing
-                        # or unrecognised → CC, same default as the CSI parser.
-                        "clientType":   ("APC" if str(c.get("client_type") or c.get("margin_type") or "")
-                                         .strip().upper() == "APC" else "CC"),
+                        # accounts and the revenue accrual. Missing or
+                        # unrecognised stays '' (unset): Settings → Client
+                        # Document Profiles must then say, or the accrual
+                        # refuses. Defaulting to CC is what booked every APC
+                        # client's COGS as CC (finance, 2026-12-17).
+                        "clientType":   (lambda t: t if t in ("APC", "CC") else "")(
+                                            str(c.get("client_type") or c.get("margin_type") or "").strip().upper()),
                         "category":     c.get("category", "Local"),
                         "grossSalary":  _safe_float(c.get("gross")),
                         "basicSalary":  _safe_float(c.get("basic")),
@@ -381,9 +440,13 @@ async def apex_ingest(request: Request):
                         "socsoEmployer":_stat_value(c, "socsoEmployer"),
                         "eisEmployee":  _safe_float(c.get("eis_employee")),
                         "eisEmployer":  _safe_float(c.get("eis_employer")),
-                        # E-SOCSO Lindung (L24) — employer-borne, accrued and
-                        # remitted with SOCSO. Optional; older payloads omit it.
-                        "socsoLindung": _safe_float(c.get("socso_lindung")),
+                        # E-SOCSO Lindung 24 Jam — deducted from pay, accrued
+                        # and remitted with SOCSO. socsoLindungSent records that
+                        # HexaFlow sent the field (0 is then a real 0); without
+                        # it the Malaysian accrual refuses to post, since the
+                        # COGS would be short by the Lindung (finance, 2026-12-17).
+                        "socsoLindung": _safe_float(_first_present(c, _LINDUNG_KEYS)),
+                        "socsoLindungSent": _first_present(c, _LINDUNG_KEYS) is not None,
                         "mtd":          _stat_value(c, "mtd"),
                         "hrdf":         _stat_value(c, "hrdf"),
                         # PhilHealth (PH) and SG self-help-group/FWL — zero for MY.
@@ -398,6 +461,14 @@ async def apex_ingest(request: Request):
                     }
                     for c in consultants
                 ]
+                # statutory[] lines (step 1c) add to the flat figures; a bucket
+                # never arrives both ways (refused in step 1c).
+                stat_by_id = {id(c): b for c, b in zip(body.get("consultants") or [], feed_stat)}
+                for emp, c in zip(employees, consultants):
+                    for b, v in (stat_by_id.get(id(c)) or {}).items():
+                        emp[b] = round(float(emp.get(b) or 0) + v, 2)
+                        if b == "socsoLindung":
+                            emp["socsoLindungSent"] = True
                 entities = [{"sheetName": entity, "employees": employees}]
                 if feed_mapper:
                     # Already validated in step 1b; grouped by client like the template.

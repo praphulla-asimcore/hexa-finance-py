@@ -9,7 +9,7 @@ Every APEX push (`POST /api/apex/ingest`) opens a CSI case. Zoho postings then r
 | Stage | Trigger | Zoho document | Code |
 |---|---|---|---|
 | Cost accrual | Step 3, after check approval (auto-fires `POST /cases/{id}/post-accrual`) | Manual journal, one per consultant, dated by `_accrual_date` | `_auto_book_accruals` |
-| Revenue accrual (every payout) | Same request, straight after the cost accrual | Manual journal, one per non-APC client, same date as the cost accrual | `_auto_book_revenue_accrual` |
+| Revenue accrual (7th / 15th payouts) | Same request, straight after the cost accrual | Manual journal, one per non-APC client, in the client's invoicing entity, same date as the cost accrual | `_auto_book_revenue_accrual` |
 | Salary payment | After payment approval | Expense, one per consultant, dated to the actual payment date | `_auto_book_payment` |
 | Statutory remittance | Statutory page → confirm payment | Manual journal, one per scheme per wage month | `statutory._post_zoho` |
 
@@ -34,8 +34,8 @@ APEX cases carry the payout in `cycle_code` (`25TH`, `EOM`, `7TH`). Manual uploa
 Precedence, highest first:
 
 1. **Settings → Client Document Profiles → Client Type** (APC / CC). A profile for the case's own entity wins; HEDU also reads profiles saved as KISB.
-2. HexaFlow's per-consultant `client_type` (`margin_type` accepted as an alias).
-3. CC.
+2. HexaFlow's per-consultant `client_type` (`margin_type` accepted as an alias), or the CSI file's Client Type column. Only `APC` / `CC` count.
+3. Nothing: the client is **unset**, and the cost and revenue accruals refuse to post until Client Type is set in Settings. (Until 2026-12-18 an unset client was booked as CC. Neither HexaFlow nor the Settings profiles supplied a type, so every APC client's COGS went to CC; finance, 17 Dec.) A CC stored by cases built before then is not trusted, for the same reason.
 
 The resolved type and its source are recorded on the `ZOHO_ACCRUAL_AUTO` audit entry (`client_types`). The `client_type` column self-provisions on first use (`db/add_client_type_to_client_document_profiles.sql`).
 
@@ -64,18 +64,18 @@ Every line carries the consultant as the Zoho contact and the client (cost centr
 ### PDF rectifications applied
 
 1. **Claims** no longer post to a separate "Consultant Claims and Reimbursements" account. They're included in Consultant Salaries & Benefits.
-2. **E-SOCSO Lindung (L24)** is added to the SOCSO/EIS amount in the accrual and in the SOCSO remittance schedule (new column "er Lindung L24"). APEX must send it as `socso_lindung` per consultant on the ingest payload. The field is optional and defaults to 0.
+2. **E-SOCSO Lindung 24 Jam** is added to the SOCSO/EIS amount in the accrual and in the SOCSO remittance schedule (new column "er Lindung L24"). It is deducted from the consultant's pay. HexaFlow must send it as `socso_lindung` per consultant; a CSI file carries it in the "SOCSO Lindung 24 Jam" column. From 2026-12-18, a Malaysian accrual refuses to post when a SOCSO-covered consultant came without it, because the COGS would be short (finance, 17 Dec: HexaFlow wasn't sending it, so it was booked as 0).
 
-## Revenue accrual (every payout)
+## Revenue accrual (7th / 15th payouts)
 
-Changed 2026-10-02: revenue is accrued for **every** payout (25th, EOM, 7th), on the same date as that payout's cost accrual. The PDF's original rule (7th only) is superseded.
+Changed 2026-12-17 (finance, "APEX Accounting Journal Issues – MY"): 25th and EOM clients are invoiced by month end, so only the **7th (and 15th)** payouts are accrued, dated on the period month's last day. This undoes the every-payout rule of 2026-10-02.
+
+**Revenue entity.** Revenue is booked in the entity that invoices the client: Settings → Client Document Profiles → **Invoicing From** (an entity code or legal name, e.g. "Hexamatics Servcomm Sdn Bhd" → HSSB, "Karya Indah Sdn Bhd" → HEDU's org). It is not the cost entity in the CSI's first column. Most HCSSB and Datacrats consultants work for clients HSSB invoices. A client with no Invoicing From stays with the case's entity. An Invoicing From that names no known entity, or profiles that disagree, refuse the revenue accrual. Journals in another entity's org are recorded in the case's `parsed_data.crossOrgJournals` (with their org) and are deleted with the case.
 
 | Client type | Treatment |
 |---|---|
 | APC | No accrual (billed in advance) |
 | CC | Accrued, below |
-
-Because 25th and EOM are now accrued too, finance's invoice for those payouts must also clear WIP (DR AR / CR WIP, plus SST/GST/VAT), not credit revenue again.
 
 The entry is one journal per client: **DR Work In Progress_Sales / CR EOR revenue**. The amount is the sum of the client's consultants' `total_billing`, which is before SST. Each journal is tagged with the client as the "Customer" reporting tag.
 
@@ -145,6 +145,20 @@ HexaFlow can send each country's own names. Each internal field takes the first 
 
 The Malaysian names (`epf_employee`, `socso_employee`, `mtd`, `hrdf`) are still accepted for every country.
 
+**`statutory[]` lines (2026-12-18).** HexaFlow calculates SG, MM and PH statutory itself and sends it as `statutory: [{code, employee, employer}]`. The flat-field mapping never read that list, so every HSPL and HMCL case from October and November 2026 reached APEX with all statutory at 0, and their accruals booked net pay only. `app/services/feed_statutory.py` now maps the list. A code can be a scheme name (`CPF`) or one of HexaFlow's line names (`CPF_EE`, `CPF_ER`):
+
+| Country | Codes |
+|---|---|
+| MY | `EPF`, `SOCSO`, `EIS` (each also `_EE`/`_ER`), `HRDF`, `MTD`/`PCB`, `LINDUNG` |
+| SG | `CPF` (`_EE`/`_ER`), `SDL`, `CDAC`/`ECF`/`MBMF`/`SINDA`/`SHG`/`FWL` |
+| MM | `SSB`/`SSC` (`_EE`/`_ER`), `SSB_EE_ER` (employee share the employer bears), `PIT`, `PIT_ER` |
+| PH | `SSS` (`_EE`/`_ER`), `SSS_EC`/`EC`, `PHILHEALTH`/`PHIC`, `HDMF`/`PAGIBIG` (each `_EE`/`_ER`), `WHT` |
+
+Each of these refuses the whole run (422 `STATUTORY_FEED_INVALID`):
+- a code that is not listed for the entity's country
+- a bucket sent both as a flat field and in `statutory[]`
+- a PH/SG/MM consultant with no statutory figure whose CTC exceeds gross
+
 ### Bank files
 
 | Entity | File |
@@ -166,7 +180,7 @@ Confirming a schedule's payment posts DR liability / CR bank. These schedules ar
 
 ## Notes
 
-- **HexaFlow sends `socso_lindung` and `client_type`** per consultant from now on. Cases pushed before that have Lindung posted as 0 and every consultant treated as CC.
+- **HexaFlow must send `socso_lindung` and `client_type`** per consultant. As of 2026-12-17 it sent neither. Lindung was posted as 0 and every consultant as CC until the 2026-12-18 guards made both refuse instead.
 - **Historical entries are reclassed by finance.** Accruals posted before 2026-09-29 credited statutory amounts to Consultant Salary Payable and claims to the Claims account. Any HSSB statutory remittance posted before then debited *Other payables and accruals* (HSSB-052), because the named "… Payable" accounts it looked for never existed.
 - **Legacy HEDU accounts** (Salary Disbursement (Net), Statutory Deductions (Employee's), Statutory Contributions (Employer's), Consultant Salaries) are left untouched. New postings don't use them.
 - **Unused `POST /cases/{id}/post-zoho`.** A legacy manual-posting route with user-chosen accounts that posts CTC as payment. No UI links to it.

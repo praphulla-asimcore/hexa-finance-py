@@ -26,7 +26,7 @@ Eligibility:
   * EIS (Akta 800) — Malaysian citizens and Permanent Residents under 60 only.
     Foreign workers (any pass type) and employees 60+ are excluded.
   * EPF — Malaysian/PR use the Third Schedule bracket method (Part A under 60;
-    reduced 60+ rates from age 60). Foreign workers contribute a flat 2% employer
+    Part E from age 60: employer 4%, employee nil). Foreign workers contribute a flat 2% employer
     + 2% employee of gross (mandatory from 1 October 2025), rounded up to the
     next ringgit.
 """
@@ -47,7 +47,7 @@ SOCSO: list[tuple[float, float, float, float]] = [
     (300.00, 4.35, 1.25, 3.10),
     (400.00, 6.15, 1.75, 4.40),
     (500.00, 7.85, 2.25, 5.60),
-    (600.00, 9.65, 2.75, 6.60),
+    (600.00, 9.65, 2.75, 6.90),
     (700.00, 11.35, 3.25, 8.10),
     (800.00, 13.15, 3.75, 9.40),
     (900.00, 14.85, 4.25, 10.60),
@@ -255,7 +255,9 @@ EPF_NIL_WAGE = 10.0              # first bracket (wages up to RM10) is NIL/NIL
 
 # Statutory rates by category. (employer_rate_<=5000, employer_rate_>5000, ee_rate)
 EPF_RATE_LOCAL_UNDER_60 = (0.13, 0.12, 0.11)   # Part A
-EPF_RATE_LOCAL_60_PLUS  = (0.065, 0.06, 0.055)  # 60+ reduced rates
+# Malaysian/PR aged 60+: employer 4%, employee 0% (Third Schedule Part E;
+# HexaFlow MY-STAT-2026-01, 2026-12-18). The old 6.5%/6%/5.5% were PR Part C.
+EPF_RATE_LOCAL_60_PLUS  = (0.04, 0.04, 0.0)
 EPF_FOREIGN_RATE = 0.02                          # 2% employer + 2% employee, flat
 EPF_OPTIONAL_RATE = 0.05                         # opted-in flat 5% er + 5% ee (e.g. Reans Consultancy)
 
@@ -333,6 +335,29 @@ def epf_contribution(wage: float, age=None, nationality=None, scheme=None) -> tu
         return (each, each)
 
     return _epf_local_schedule(wage, age)
+
+
+# Floward Technology Malaysia's expatriates: employer EPF 12% of the actual
+# wage (no bracket), from September 2026 wages — the rule HexaFlow applies
+# (work_order_calculator.py:71-116). The employee share is unchanged.
+FLOWARD_EXPAT_EPF_RATE = 0.12
+FLOWARD_EXPAT_EPF_FROM = "2026-09"
+_FLOWARD_NAMES = {"floward technology malaysia", "floward technology malaysia sdn bhd"}
+
+
+def is_floward(client) -> bool:
+    name = " ".join(str(client or "").lower().replace(".", " ").replace(",", " ").split())
+    return name in _FLOWARD_NAMES
+
+
+def floward_expat_epf_employer(wage: float, nationality, client, period) -> float | None:
+    """Employer EPF for a Floward expatriate from Sep 2026 wages, else None."""
+    ym = "".join(ch for ch in str(period or "") if ch.isdigit())[:6]
+    if (wage or 0) <= 0 or is_local_national(nationality) or not is_floward(client):
+        return None
+    if len(ym) < 6 or f"{ym[:4]}-{ym[4:6]}" < FLOWARD_EXPAT_EPF_FROM:
+        return None
+    return _roundup_ringgit(FLOWARD_EXPAT_EPF_RATE * wage)
 
 
 def epf_basis(age=None, nationality=None, scheme=None) -> str:
