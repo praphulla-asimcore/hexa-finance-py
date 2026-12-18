@@ -116,36 +116,31 @@ def _stat_value(c: dict, key: str) -> float:
     return total + sum(_safe_float(c.get(a)) for a in _ADDITIVE.get(key, ()))
 
 
-def _flat_bucket(c: dict, bucket: str) -> float:
-    """A statutory bucket as sent in the flat fields (what the employee dict reads)."""
-    if bucket in ("eisEmployee", "eisEmployer"):
-        return _safe_float(c.get("eis_employee" if bucket == "eisEmployee" else "eis_employer"))
-    if bucket == "socsoLindung":
-        return _safe_float(_first_present(c, _LINDUNG_KEYS))
-    return _stat_value(c, bucket)
-
-
 def _feed_statutory(consultants: list, country: str) -> tuple[list, list]:
-    """Per consultant, the statutory[] buckets to add to the flat figures, and
-    the problems that refuse the run (feed_statutory). PH/SG/MM: a consultant
-    whose CTC exceeds gross with no statutory figure at all means HexaFlow's
+    """Per consultant, the statutory[] buckets that REPLACE the flat figures,
+    and the problems that refuse the run (feed_statutory). Only PH/SG/MM: MY
+    sends its statutory in the flat fields, which APEX reads already.
+
+    A bucket from statutory[] replaces its flat field rather than adding to
+    it: HexaFlow sends MM income tax in both statutory[] and the flat ``mtd``
+    (Lohan, 2026-12-18), and adding them would book it twice. A consultant
+    whose CTC exceeds gross with no statutory at all means HexaFlow's
     statutory didn't reach APEX — refuse rather than book net pay only."""
+    if country not in feed_statutory.CODES:
+        return [{} for _ in consultants], []
     per, problems = [], []
     for ci, c in enumerate(consultants):
         who = f"consultants[{ci}] {' '.join(str(c.get('name') or '').split()) or c.get('consultant_id') or '?'}"
         buckets, errs = feed_statutory.statutory_buckets(c, country, who)
         problems += errs
-        for b, v in buckets.items():
-            if v and _flat_bucket(c, b):
-                problems.append(f"{who}: {b} sent both as a flat field and in statutory[]")
         per.append(buckets)
-        if country in ("PH", "SG", "MM"):
-            any_stat = any(buckets.values()) or any(_flat_bucket(c, b) for b in feed_statutory.BUCKETS)
-            gross, ctc = _safe_float(c.get("gross")), _safe_float(c.get("ctc_hexa"))
-            if not any_stat and ctc > gross + 0.01:
-                problems.append(
-                    f"{who}: no statutory figures, yet CTC ({ctc:,.2f}) exceeds gross ({gross:,.2f}) — "
-                    f"send the {country} statutory (statutory[] or the flat fields)")
+        any_stat = (any(v for b, v in buckets.items() if b in feed_statutory.BUCKETS)
+                    or any(_stat_value(c, b) for b in feed_statutory.BUCKETS))
+        gross, ctc = _safe_float(c.get("gross")), _safe_float(c.get("ctc_hexa"))
+        if not any_stat and ctc > gross + 0.01:
+            problems.append(
+                f"{who}: no statutory figures, yet CTC ({ctc:,.2f}) exceeds gross ({gross:,.2f}) — "
+                f"send the {country} statutory (statutory[] or the flat fields)")
     return per, problems
 
 
@@ -461,14 +456,12 @@ async def apex_ingest(request: Request):
                     }
                     for c in consultants
                 ]
-                # statutory[] lines (step 1c) add to the flat figures; a bucket
-                # never arrives both ways (refused in step 1c).
+                # statutory[] lines (step 1c, PH/SG/MM) replace the flat figure
+                # of the same bucket — never added to it (MM tax comes both ways).
                 stat_by_id = {id(c): b for c, b in zip(body.get("consultants") or [], feed_stat)}
                 for emp, c in zip(employees, consultants):
                     for b, v in (stat_by_id.get(id(c)) or {}).items():
-                        emp[b] = round(float(emp.get(b) or 0) + v, 2)
-                        if b == "socsoLindung":
-                            emp["socsoLindungSent"] = True
+                        emp[b] = v
                 entities = [{"sheetName": entity, "employees": employees}]
                 if feed_mapper:
                     # Already validated in step 1b; grouped by client like the template.

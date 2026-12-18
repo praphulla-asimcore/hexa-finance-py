@@ -1,24 +1,30 @@
-"""HexaFlow ``statutory[]`` lines → APEX's statutory buckets (MY, PH, SG, MM).
+"""HexaFlow ``statutory[]`` lines → APEX's statutory buckets (SG, MM, PH).
 
-PTHIT and HNPL have their own mappers (pthit_feed, hnpl_feed). For the other
-countries APEX read only flat fields (``cpf_employee``, ``ssb_employer``, …).
-HexaFlow computes the statutory for SG, MM and PH itself (its export of
-2026-12-18) and sends it as ``statutory[]`` = ``[{code, employee, employer}]``,
-so every HSPL and HMCL case reached APEX with CPF / SDL / SHG / SSB / PIT at 0
-and the accruals booked net pay only.
+PTHIT and HNPL have their own mappers (pthit_feed, hnpl_feed). Malaysia sends
+its statutory in flat fields (``epf_employee``, ``socso_employer``, …), which
+APEX reads already, so a Malaysian ``statutory[]`` is not read here.
 
-Each code maps to (employee-side bucket, employer-side bucket). The codes are
-HexaFlow's scheme names and its engine's posted-line names (csi_run.py), so
-either ``{"code": "CPF", "employee": …, "employer": …}`` or one line per
-``CPF_EE`` / ``CPF_ER`` books the same way. Employer-borne shares
-(MM ``SSB_EE_ER``, ``PIT_ER``) are employer cost: they are not deducted from
-net, and the accrual debits them to the statutory expense all the same.
+For SG and MM, HexaFlow sends the statutory ONLY in ``statutory[]`` =
+``[{code, employee, employer}]`` and leaves the Malaysian flat fields at 0.00
+(Lohan, 2026-12-18; HexaFlow csi_run.py:55-75). Until 2026-12-18 APEX read
+only the flat fields, so every HSPL and HMCL case booked net pay only.
 
-Fail loud, never guess: a code APEX doesn't know for the entity's country, an
-amount that isn't a number, a bucket sent both as a flat field and in
-``statutory[]``, or a PH/SG/MM consultant whose cost exceeds gross with no
-statutory at all refuses the whole run (422) — booking it would leave CPF,
-SSB, PIT … out of the books, which is what happened in Oct/Nov 2026.
+What HexaFlow sends (Lohan, 2026-12-18):
+  * SG: ``CPF``, ``SHG``, ``SDL``, ``AWS`` — AWS is the 13th-month provision
+    (AWS_ACCRUAL) on the employer side, sent for every consultant (0.00 when
+    none). It is not statutory: it is kept as ``awsAccrual`` and not booked,
+    because finance has no account for it yet.
+  * MM: ``SSB``, ``INCOME_TAX``, ``SSB_EE_ER`` (the employee SSB share the
+    employer bears — employer cost). Income tax also comes in the flat
+    ``mtd``; a bucket from statutory[] replaces its flat field (ingest).
+  * Running totals (CPF_OW_SUBJECT, SG_TOTAL_WAGES, MM_TAXABLE_INCOME, …) are
+    never sent.
+HexaFlow's line names (``CPF_EE``, ``PIT_ER``, …) are accepted as well.
+PH has no HexaFlow run yet; its codes are APEX's guess until one arrives.
+
+Fail loud, never guess: a code APEX doesn't know for the country or an amount
+that isn't a number refuses the whole run (422), and so does a consultant
+whose cost exceeds gross with no statutory at all (ingest).
 """
 from app.services.pthit_feed import _amount
 
@@ -40,20 +46,17 @@ def _one(code: str, bucket: str) -> dict:
 
 
 CODES: dict = {
-    "MY": {
-        **_split("EPF", "epf"), **_split("SOCSO", "socso"), **_split("EIS", "eis"),
-        **_one("HRDF", "hrdf"), **_one("MTD", "mtd"), **_one("PCB", "mtd"),
-        **_one("LINDUNG", "socsoLindung"), **_one("SOCSO_LINDUNG", "socsoLindung"),
-    },
     "SG": {
         **_split("CPF", "epf"), **_one("SDL", "hrdf"),
         **{k: ("shg", "shg") for k in ("CDAC", "ECF", "MBMF", "SINDA", "SHG", "FWL")},
+        # 13th-month provision: kept on the row, not booked (no account yet).
+        **_one("AWS", "awsAccrual"), **_one("AWS_ACCRUAL", "awsAccrual"),
     },
     "MM": {
         **_split("SSB", "socso"), **_split("SSC", "socso"),
         # Employee share the employer bears (HexaFlow SSB_EE_ER): employer cost.
         "SSB_EE_ER": ("socsoEmployer", "socsoEmployer"),
-        **_one("PIT", "mtd"), **_one("PIT_ER", "mtd"),
+        **_one("PIT", "mtd"), **_one("PIT_ER", "mtd"), **_one("INCOME_TAX", "mtd"),
     },
     "PH": {
         **_split("SSS", "socso"),
@@ -64,9 +67,9 @@ CODES: dict = {
     },
 }
 
+# The statutory buckets (the accrual books these). awsAccrual is not one.
 BUCKETS = ("epfEmployee", "epfEmployer", "socsoEmployee", "socsoEmployer",
-           "eisEmployee", "eisEmployer", "healthEmployee", "healthEmployer",
-           "hrdf", "shg", "mtd", "socsoLindung")
+           "healthEmployee", "healthEmployer", "hrdf", "shg", "mtd")
 
 
 def statutory_buckets(c: dict, country: str, who: str) -> tuple[dict, list]:
