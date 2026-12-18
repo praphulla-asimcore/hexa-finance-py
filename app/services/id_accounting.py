@@ -111,11 +111,12 @@ ID_ACCOUNT_IDS: dict = {
     "bank_usd":         "3002805000000196009",  # ACC-1000B Bank_Mandiri_USD (USD)
     # Pinned 2026-12-15 from the live chart (search; the list hides sub-accounts).
     "eoc_2025_accrued":    "3002805000008792272",  # Accrued liabilities - EOC 2025 (Amdocs set-off)
-    # Not pinned yet: looked up by name (ID_ACCOUNT_NAMES) in the live chart.
-    "other_receivable":    "",                  # Other Receivables (negative net)
-    "huawei_eoc_accrued":  "",                  # Accrued liabilities - Huawei EOC
-    "huawei_leave_accrued": "",                 # Accrued liabilities - Huawei Leave Compensation
-    "accrued_sales":       "",                  # Accrued Sales | SOFP
+    # Pinned 2026-12-18 (search): looking these up by name failed whenever the
+    # list endpoint hid them, so nothing posted (finance's PTHIT issue, 17 Dec).
+    "other_receivable":    "3002805000000221353",  # ACC-1003 Other Receivables (negative net)
+    "huawei_eoc_accrued":  "3002805000008705119",  # Accrued liabilities - Huawei EOC
+    "huawei_leave_accrued": "3002805000009134532", # Accrued liabilities - Huawei Leave Compensation
+    "accrued_sales":       "3002805000003651287",  # Accrued Sales | SOFP
 }
 
 ID_ACCOUNT_NAMES: dict = {
@@ -233,6 +234,7 @@ ID_CLIENT_EXPENSE: dict = {
     "link net":     ("Salary CTC - Link Net",     "3002805000009029034"),
     "subex":        ("Salary CTC - HSPL",         "3002805000009029038"),
     "hspl":         ("Salary CTC - HSPL",         "3002805000009029038"),
+    "mercans":      ("Salary CTC - Mercans",      "3002805000010234002"),   # created 2026-12-08
 }
 
 # Revenue (finance's "Revenue Accrual Tracker", 2026 COGS Accrual Working

@@ -17,5 +17,5 @@ file, not a client confirmation, so it isn't assumed here.)
 """
 
 
-def enrich(entities, airtable_list=None) -> None:
+def enrich(entities, airtable_list=None, period=None) -> None:
     return None

@@ -296,8 +296,10 @@ def test_client_type_and_lindung_ingested(client, state):
     payload["consultants"][0]["socso_lindung"] = "12.50"
     client.post("/api/apex/ingest", json=payload, headers=_hdr())
     alice, bob = state.last_parsed["entities"][0]["employees"]
-    assert alice["clientType"] == "APC" and alice["socsoLindung"] == 12.50
-    assert bob["clientType"] == "CC" and bob["socsoLindung"] == 0.0   # omitted → defaults
+    assert alice["clientType"] == "APC" and alice["socsoLindung"] == 12.50 and alice["socsoLindungSent"]
+    # omitted → unset, not CC; Lindung 0 but flagged as not sent, so the
+    # Malaysian accrual refuses rather than book COGS short of it
+    assert bob["clientType"] == "" and bob["socsoLindung"] == 0.0 and not bob["socsoLindungSent"]
 
 
 def test_provided_documents_still_hash_checked(client):
@@ -452,3 +454,63 @@ def test_no_secret_fields_persisted(client, state):
     serialized = repr(state.last_parsed)
     assert "leak-me-not" not in serialized
     assert API_KEY not in serialized
+
+
+# ── statutory[] lines for MY / PH / SG / MM (feed_statutory) ─────────────────
+def make_hspl_payload(statutory, run_ref="HEXA-CSI:2026-12:EOM:HSPL:test"):
+    return {
+        "run_ref": run_ref, "entity": "HSPL", "period_month": "2026-12",
+        "generated_by": "lohan", "generated_at": "2026-12-20T00:00:00Z",
+        "consultants": [
+            {"consultant_id": "HEX-0054", "name": "Janice", "cost_centre": "Nokia",
+             "gross": "4750.00", "basic": "4700.00", "net_salary": "3798.50",
+             "ctc_hexa": "6073.94", "client_type": "CC", "statutory": statutory,
+             "documents": []},
+        ],
+    }
+
+
+def test_sg_statutory_lines_reach_the_buckets(client, state):
+    r = client.post("/api/apex/ingest", headers=_hdr(), json=make_hspl_payload([
+        {"code": "CPF", "employee": "950.00", "employer": "807.50"},
+        {"code": "SDL", "employee": "0", "employer": "11.25"},
+        {"code": "CDAC", "employee": "1.50", "employer": "0"},
+    ]))
+    assert r.status_code == 201, r.json()
+    emp = state.last_parsed["entities"][0]["employees"][0]
+    assert (emp["epfEmployee"], emp["epfEmployer"], emp["hrdf"], emp["shg"]) == (950.0, 807.5, 11.25, 1.5)
+    # gross − net is exactly the employee CPF + CDAC now
+    assert round(4750 - 3798.5 - emp["epfEmployee"] - emp["shg"], 2) == 0
+
+
+def test_mm_employer_borne_lines(client, state):
+    p = make_hspl_payload([
+        {"code": "SSB_ER", "employer": "9000"},
+        {"code": "SSB_EE_ER", "employer": "6000"},
+        {"code": "PIT_ER", "employer": "30409"},
+    ], run_ref="HEXA-CSI:2026-12:EOM:HMCL:test")
+    p["entity"] = "HMCL"
+    assert client.post("/api/apex/ingest", json=p, headers=_hdr()).status_code == 201
+    emp = state.last_parsed["entities"][0]["employees"][0]
+    assert (emp["socsoEmployee"], emp["socsoEmployer"], emp["mtd"]) == (0, 15000.0, 30409.0)
+
+
+def test_unknown_statutory_code_refuses_the_run(client, state):
+    r = client.post("/api/apex/ingest", headers=_hdr(),
+                    json=make_hspl_payload([{"code": "EPF", "employee": "1", "employer": "1"}]))
+    assert r.status_code == 422 and r.json()["error_code"] == "STATUTORY_FEED_INVALID"
+    assert "unknown SG code 'EPF'" in r.json()["errors"][0]
+    assert state.last_parsed is None
+
+
+def test_sg_run_without_any_statutory_is_refused(client, state):
+    # The Oct/Nov HSPL shape: CTC above gross, every statutory figure 0.
+    r = client.post("/api/apex/ingest", headers=_hdr(), json=make_hspl_payload(None))
+    assert r.status_code == 422 and "no statutory figures" in r.json()["errors"][0]
+
+
+def test_flat_and_list_for_the_same_bucket_refused(client, state):
+    p = make_hspl_payload([{"code": "CPF", "employee": "950", "employer": "807.5"}])
+    p["consultants"][0]["cpf_employee"] = "950"
+    r = client.post("/api/apex/ingest", json=p, headers=_hdr())
+    assert r.status_code == 422 and "both as a flat field" in r.json()["errors"][0]

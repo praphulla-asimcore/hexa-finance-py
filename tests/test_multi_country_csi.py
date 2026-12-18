@@ -70,7 +70,7 @@ def test_accrual_date(period, cycle, expected):
     assert pc._accrual_date(kase) == expected
 
 
-# ── APC / CC: Settings profile → HexaFlow → CC ───────────────────────────────
+# ── APC / CC: Settings profile → pay data → unset (refused) ──────────────────
 class _ProfilesDB:
     def __init__(self, rows):
         self.rows = rows
@@ -92,14 +92,15 @@ PROFILES = [
 
 
 def test_client_type_precedence():
-    emps = [{"costCentre": "Elpress BV", "clientType": "CC"},   # profile APC beats HexaFlow CC
-            {"costCentre": "Shared Co", "clientType": "APC"},   # own-entity profile (CC) wins
-            {"costCentre": "Old Co", "clientType": "CC"},       # inactive profile ignored
-            {"costCentre": "Unset Co", "clientType": "APC"},    # profile without type → HexaFlow
-            {"costCentre": "Nobody"}]                           # → CC
+    new = {"socsoLindungSent": False}                    # marks current-format pay data
+    emps = [{"costCentre": "Elpress BV", "clientType": "CC", **new},   # profile APC beats pay-data CC
+            {"costCentre": "Shared Co", "clientType": "APC", **new},   # own-entity profile (CC) wins
+            {"costCentre": "Old Co", "clientType": "CC", **new},       # inactive profile ignored
+            {"costCentre": "Unset Co", "clientType": "APC", **new},    # profile without type → pay data
+            {"costCentre": "Nobody", "clientType": "", **new}]         # → unset, never CC by default
     out = pc._with_client_types(emps, _ProfilesDB(PROFILES), "HCI")
     assert [(e["clientType"], e["clientTypeSource"]) for e in out] == [
-        ("APC", "profile"), ("CC", "profile"), ("CC", "hexaflow"), ("APC", "hexaflow"), ("CC", "default")]
+        ("APC", "profile"), ("CC", "profile"), ("CC", "pay data"), ("APC", "pay data"), ("", "unset")]
 
 
 def test_hedu_profiles_registered_as_kisb_apply():
@@ -142,9 +143,9 @@ def test_apc_profile_client_gets_no_revenue_accrual(monkeypatch):
             return type("R", (), {"data": data})()
 
     kase = {"id": "c-00000001", "type": "CSI", "entity": "HCI", "period": "2026-09", "reference": "R",
-            "parsed_data": {"cycle_code": "EOM", "entities": [{"sheetName": "HCI", "employees": [
-                {"costCentre": "Elpress BV", "clientType": "CC", "totalBilling": 1000},
-                {"costCentre": "Other", "totalBilling": 250}]}]}}
+            "parsed_data": {"cycle_code": "7TH", "entities": [{"sheetName": "HCI", "employees": [
+                {"costCentre": "Elpress BV", "clientType": "CC", "totalBilling": 1000, "socsoLindungSent": False},
+                {"costCentre": "Other", "clientType": "CC", "totalBilling": 250, "socsoLindungSent": False}]}]}}
     res = asyncio.run(pc._auto_book_revenue_accrual(kase, DB(PROFILES)))
     assert res["posted_clients"] == ["Other"]
     assert posted[0]["journal_date"] == "2026-09-30"
@@ -384,7 +385,8 @@ def test_cost_accrual_refuses_unmapped_component(monkeypatch):
     monkeypatch.setattr(pc, "fetch_reporting_tags", boom)
     kase = {"id": "c-00000001", "type": "CSI", "entity": "HSSB", "period": "2026-09", "reference": "R",
             "parsed_data": {"entities": [{"sheetName": "HSSB", "employees": [
-                {"name": "A", "costCentre": "X", "netSalary": 100, "healthEmployer": 5}]}]}}
+                {"name": "A", "costCentre": "X", "clientType": "CC", "socsoLindungSent": True,
+                 "netSalary": 100, "healthEmployer": 5}]}]}}
     res = asyncio.run(pc._auto_book_accruals(kase, None))
     assert not res["success"] and "cc.health" in res["error"]
 

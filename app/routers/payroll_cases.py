@@ -2166,18 +2166,59 @@ def _profile_client_types(db, entity: str) -> dict:
 
 
 def _with_client_types(employees: list, db, entity: str) -> list:
-    """Copies of the employee dicts with clientType resolved (profile →
-    HexaFlow → CC) and clientTypeSource recorded for the audit trail."""
+    """Copies of the employee dicts with clientType resolved — Settings →
+    Client Document Profiles first, then what the pay data says — and
+    clientTypeSource recorded for the audit trail. A client neither names
+    stays clientType '' (source 'unset'); the accruals refuse it rather than
+    book it as CC, which is how every APC client's COGS ended up under CC
+    (finance, 2026-12-17).
+
+    Cases built before that fix stored CC whenever HexaFlow or the file was
+    silent, so a CC in their data isn't trusted; they are recognised by the
+    missing socsoLindungSent key, which every newer case carries."""
     profiles = _profile_client_types(db, entity)
     out = []
     for emp in employees:
         client = (emp.get("costCentre") or "").strip().lower()
         if client in profiles:
             out.append({**emp, "clientType": profiles[client], "clientTypeSource": "profile"})
+            continue
+        ctype = (emp.get("clientType") or "").strip().upper()
+        if ctype == "CC" and "socsoLindungSent" not in emp:
+            ctype = ""                       # legacy default, not a real answer
+        if ctype in ("APC", "CC"):
+            out.append({**emp, "clientType": ctype, "clientTypeSource": "pay data"})
         else:
-            ctype = "APC" if (emp.get("clientType") or "").upper() == "APC" else "CC"
-            out.append({**emp, "clientType": ctype, "clientTypeSource": "hexaflow" if emp.get("clientType") else "default"})
+            out.append({**emp, "clientType": "", "clientTypeSource": "unset"})
     return out
+
+
+def _client_type_problem(employees: list) -> str | None:
+    """Refusal text when any client has no APC/CC type (see _with_client_types)."""
+    unset = sorted({(e.get("costCentre") or "").strip() or "(no client)"
+                    for e in employees if e.get("clientType") not in ("APC", "CC")})
+    if not unset:
+        return None
+    return ("APC/CC client type not set for " + ", ".join(unset) + " — set Client Type in "
+            "Settings → Client Document Profiles (or have HexaFlow send client_type), then retry. "
+            "Nothing posted.")
+
+
+def _lindung_problem(kase: dict, employees: list) -> str | None:
+    """Malaysia: refusal text when SOCSO-covered consultants came without
+    E-SOCSO Lindung 24 Jam. It is deducted from their pay, so booking without
+    it leaves the COGS accrual short (finance, 2026-12-17)."""
+    if get_entity_country(kase.get("entity", "")) != "MY":
+        return None
+    missing = [e for e in employees
+               if float(e.get("socsoEmployee") or 0) > 0
+               and not e.get("socsoLindungSent") and not float(e.get("socsoLindung") or 0)]
+    if not missing:
+        return None
+    names = ", ".join(sorted({(e.get("name") or e.get("employeeId") or "?") for e in missing})[:5])
+    return (f"SOCSO Lindung 24 Jam missing for {len(missing)} SOCSO-covered consultant(s) (e.g. {names}) — "
+            "HexaFlow must send socso_lindung per consultant (the CSI file: the 'SOCSO Lindung 24 Jam' "
+            "column). Re-push or re-upload the run, then retry. Nothing posted.")
 
 
 # ─── Auto accrual booking (Step 2 → 3) ───────────────────────────────────────
@@ -2214,6 +2255,9 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
         {**emp, "entityName": ent["sheetName"]}
         for ent in entities for emp in ent.get("employees", [])
     ], db, kase.get("entity", ""))
+    problem = _client_type_problem(all_employees) or _lindung_problem(kase, all_employees)
+    if problem:
+        return {"success": False, "error": problem}
 
     # Every non-zero component must have both accounts mapped for this org —
     # otherwise that cost would silently drop out of the accrual. Post nothing.
@@ -2327,12 +2371,21 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
                              for e in all_employees}}
 
 
-# ─── Revenue accrual (every payout, non-APC clients) ─────────────────────────
-# Every payout's revenue is accrued on the same date as its cost accrual (25th
-# payout → the 25th; EOM/7th/15th → last day of the period month): DR Work In
-# Progress_Sales / CR EOR revenue, per client, amount = total billing before
-# SST. Finance's invoice (DR AR / CR WIP) clears the WIP, so the app posts no
-# reversal. APC clients are billed in advance and are never accrued.
+# ─── Revenue accrual (7th / 15th payouts, non-APC clients) ───────────────────
+# Finance (APEX Accounting Journal Issues – MY, 2026-12-17): 25th and EOM
+# clients are invoiced by month end and APC clients are billed in advance, so
+# only the 7th (and 15th) payouts accrue revenue — the PDF's original rule,
+# replacing the every-payout accrual of 2026-10-02. Dated like the cost
+# accrual (the period month's last day): DR Work In Progress_Sales / CR EOR
+# revenue, per client, amount = total billing before SST. Finance's invoice
+# (DR AR / CR WIP) clears the WIP, so the app posts no reversal.
+#
+# The revenue is booked in the entity that INVOICES the client (Settings →
+# Client Document Profiles → Invoicing From), not the cost entity in the
+# CSI's first column: HCSSB and Datacrats consultants mostly work for clients
+# HSSB or Karya Indah invoice. No profile → the cost entity, as before.
+_REVENUE_ACCRUAL_CYCLES = {"7TH", "15TH"}
+
 _REVENUE_ACCOUNTS: dict = {
     "762447369": {  # HSSB
         "wip":     "2877958000000096447",  # HSSB-009  Work In Progress_Sales
@@ -2392,9 +2445,67 @@ def _revenue_accrual_by_client(employees: list) -> dict:
     return {c: _round2(a) for c, a in totals.items()}
 
 
+def _norm_entity_name(text: str) -> str:
+    return _re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _entity_from_invoicing(text: str) -> str | None:
+    """'Hexamatics Servcomm Sdn Bhd' | 'HSSB' | 'KISB' … → ORGS entity code."""
+    t = _norm_entity_name(text)
+    if not t:
+        return None
+    for code, org in ORGS.items():
+        if t in (_norm_entity_name(code), _norm_entity_name(org.get("name", ""))):
+            return code
+    alias = _ENTITY_PROFILE_ALIASES.get((text or "").strip().upper())   # KISB → HEDU
+    return alias if alias in ORGS else None
+
+
+def _revenue_entities(db, case_entity: str, clients) -> tuple[dict, list]:
+    """client → entity code its revenue is booked in, from the active
+    profiles' Invoicing From (a profile of the case's own entity wins). A
+    client with no Invoicing From stays with the case's entity. Returns
+    (mapping, problems) — a problem for any Invoicing From that names no
+    known entity, or profiles that disagree."""
+    rows = []
+    if db is not None:
+        try:
+            rows = db.from_("client_document_profiles").select("*").execute().data or []
+        except Exception:
+            rows = []
+    ent = (case_entity or "").upper()
+    own_entities = {ent, _ENTITY_PROFILE_ALIASES.get(ent, ent)}
+    own, other = {}, {}
+    for r in (rows if isinstance(rows, list) else []):
+        if not isinstance(r, dict) or r.get("effective_to") is not None:
+            continue
+        name = (r.get("client_name_csi") or "").strip().lower()
+        inv = (r.get("invoicing_from") or "").strip()
+        if not name or not inv:
+            continue
+        bucket = own if (r.get("entity") or "").upper() in own_entities else other
+        bucket.setdefault(name, set()).add(inv)
+    out, problems = {}, []
+    for client in clients:
+        invs = own.get(client.lower()) or other.get(client.lower()) or set()
+        codes = {_entity_from_invoicing(i) for i in invs}
+        if not invs:
+            out[client] = case_entity
+        elif None in codes:
+            problems.append(f"{client}: Invoicing From '{' / '.join(sorted(invs))}' is not a known entity")
+        elif len(codes) > 1:
+            problems.append(f"{client}: profiles disagree on Invoicing From ({', '.join(sorted(codes))})")
+        else:
+            code = codes.pop()
+            # Same org as the case → keep the case's own spelling (e.g. "Datacrats").
+            out[client] = case_entity if code == ent or get_entity_org(code) == get_entity_org(ent) else code
+    return out, problems
+
+
 async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = frozenset()) -> dict:
-    """One journal per non-APC client for a CSI case, dated like the cost
-    accrual (_accrual_date). already_posted: clients booked by an earlier
+    """One journal per non-APC client of a 7th/15th-payout CSI case, dated
+    like the cost accrual (_accrual_date), in the entity that invoices the
+    client (_revenue_entities). already_posted: clients booked by an earlier
     (partially failed) attempt — skipped so a retry never double-posts.
     Returns {"success", "not_applicable"?, "journal_ids", "posted_clients",
     "failed", "error"?}."""
@@ -2406,8 +2517,11 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
     if get_entity_country(kase.get("entity", "")) == "ID":
         return await _auto_book_revenue_accrual_id(kase, db, already_posted)
 
-    org_id = get_entity_org(kase.get("entity", "")).get("id")
-    if not org_id:
+    cycle = _payout_cycle(kase) or "EOM"
+    if cycle not in _REVENUE_ACCRUAL_CYCLES:
+        return {"success": True, "not_applicable": True, "cycle": cycle,
+                "note": f"{cycle} payout — invoiced by month end, no revenue accrual."}
+    if not get_entity_org(kase.get("entity", "")).get("id"):
         return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
     try:
         journal_date = _accrual_date(kase)
@@ -2417,6 +2531,9 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
     employees = _with_client_types(
         [emp for ent in (kase.get("parsed_data") or {}).get("entities", [])
          for emp in ent.get("employees", [])], db, kase.get("entity", ""))
+    problem = _client_type_problem(employees)
+    if problem:
+        return {"success": False, "error": problem}
     by_client = {c: a for c, a in _revenue_accrual_by_client(employees).items()
                  if c not in already_posted}
     if not by_client:
@@ -2425,64 +2542,88 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
     if "" in by_client:
         return {"success": False, "error": "Consultant(s) with billing but no client/cost centre — cannot tag revenue."}
 
-    accts = _REVENUE_ACCOUNTS.get(org_id) or {}
-    missing = [label for key, label in (("wip", "Work In Progress_Sales"), ("revenue", "EOR revenue"))
-               if not accts.get(key)]
-    if missing:
-        return {"success": False, "error": f"{' and '.join(missing)} account not configured for "
-                f"{kase.get('entity')} — create it in Zoho and add its ID to _REVENUE_ACCOUNTS."}
+    rev_entity, problems = _revenue_entities(db, kase.get("entity", ""), by_client)
+    if problems:
+        return {"success": False, "error": "Revenue entity not resolved (nothing posted): " + "; ".join(problems[:6])}
+
+    # Check every revenue entity's org and accounts before posting anything.
+    targets: dict = {}          # entity code → {"org_id", "accts", "clients": {client: amount}}
+    for client, amount in by_client.items():
+        code = rev_entity[client]
+        org_id = get_entity_org(code).get("id")
+        accts = _REVENUE_ACCOUNTS.get(org_id or "") or {}
+        if not org_id or not accts.get("wip") or not accts.get("revenue"):
+            return {"success": False, "error": f"{client}: revenue entity {code} has no Zoho org or no "
+                    "Work In Progress_Sales / EOR revenue account in _REVENUE_ACCOUNTS (nothing posted)."}
+        targets.setdefault(code, {"org_id": org_id, "accts": accts, "clients": {}})["clients"][client] = amount
 
     # Customer reporting tag per client, mandatory like the cost accrual.
     try:
-        tags = await fetch_reporting_tags(org_id)
-        cust_tag = next((t for t in tags if t["tag_name"].lower() == "customer"), None)
-        if not cust_tag:
-            return {"success": False, "error": "Reporting tag 'Customer' not found in Zoho."}
-        tag_id = cust_tag["tag_id"]
-        tag_options = await fetch_tag_options(org_id, tag_id)
-        for client in by_client:
-            if client.lower() not in tag_options:
-                tag_options[client.lower()] = await create_tag_option(org_id, tag_id, client)
+        for t in targets.values():
+            tags = await fetch_reporting_tags(t["org_id"])
+            cust_tag = next((x for x in tags if x["tag_name"].lower() == "customer"), None)
+            if not cust_tag:
+                raise RuntimeError(f"Reporting tag 'Customer' not found in Zoho org {t['org_id']}.")
+            t["tag_id"] = cust_tag["tag_id"]
+            t["tag_options"] = await fetch_tag_options(t["org_id"], t["tag_id"])
+            for client in t["clients"]:
+                if client.lower() not in t["tag_options"]:
+                    t["tag_options"][client.lower()] = await create_tag_option(t["org_id"], t["tag_id"], client)
     except Exception as e:
         return {"success": False, "error": f"Customer tag resolution failed (nothing posted): {e}"}
 
-    mmm_yy       = _period_mmm_yy(kase.get("period", ""))
-    entity_code  = kase.get("entity", "")
-    cycle        = _payout_cycle(kase) or "EOM"
-    journal_ids, posted_clients, failed = [], [], []
-    for n, (client, amount) in enumerate(sorted(by_client.items()), 1):
-        extra = {"description": f"{entity_code}_EOR_Revenue_Accrual_{client}_{mmm_yy}",
-                 "tags": [{"tag_id": tag_id, "tag_option_id": tag_options[client.lower()]}]}
-        try:
-            journal = await post_journal_entry(org_id, {
-                "journal_date":     journal_date,
-                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{n:03d}-{str(kase['id'])[-8:]}",
-                "notes": f"Revenue Accrual ({cycle} payout) – {kase.get('period')} – {client} – Ref: {kase['reference']}",
-                "line_items": [
-                    {"account_id": accts["wip"],     "debit_or_credit": "debit",  "amount": amount, **extra},
-                    {"account_id": accts["revenue"], "debit_or_credit": "credit", "amount": amount, **extra},
-                ],
-            })
-            if journal.get("journal_id"):
-                journal_ids.append(journal["journal_id"])
-                posted_clients.append(client)
-        except Exception as e:
-            failed.append({"client": client, "error": str(e)})
+    case_org = get_entity_org(kase.get("entity", "")).get("id")
+    mmm_yy   = _period_mmm_yy(kase.get("period", ""))
+    journal_ids, cross_org, posted_clients, failed = [], [], [], []
+    n = 0
+    for code, t in sorted(targets.items()):
+        for client, amount in sorted(t["clients"].items()):
+            n += 1
+            extra = {"description": f"{code}_EOR_Revenue_Accrual_{client}_{mmm_yy}",
+                     "tags": [{"tag_id": t["tag_id"], "tag_option_id": t["tag_options"][client.lower()]}]}
+            cost_note = "" if t["org_id"] == case_org else f" – cost entity {kase.get('entity')}"
+            try:
+                journal = await post_journal_entry(t["org_id"], {
+                    "journal_date":     journal_date,
+                    "reference_number": f"REVACCR-{kase['period']}-{code}-{n:03d}-{str(kase['id'])[-8:]}",
+                    "notes": f"Revenue Accrual ({cycle} payout) – {kase.get('period')} – {client}{cost_note} – "
+                             f"Ref: {kase['reference']}",
+                    "line_items": [
+                        {"account_id": t["accts"]["wip"],     "debit_or_credit": "debit",  "amount": amount, **extra},
+                        {"account_id": t["accts"]["revenue"], "debit_or_credit": "credit", "amount": amount, **extra},
+                    ],
+                })
+                jid = journal.get("journal_id")
+                if jid:
+                    if t["org_id"] == case_org:
+                        journal_ids.append(jid)
+                    else:
+                        cross_org.append({"org_id": t["org_id"], "entity": code, "journal_id": jid})
+                    posted_clients.append(client)
+            except Exception as e:
+                failed.append({"client": client, "entity": code, "error": str(e)})
 
-    if journal_ids:
-        # Append (the cost accrual has just written this column) so case
-        # deletion also removes the revenue journals.
-        fresh = db.from_("payroll_cases").select("zoho_journal_ids").eq("id", kase["id"]).single().execute()
-        existing = (fresh.data or {}).get("zoho_journal_ids") or []
-        db.from_("payroll_cases").update({
-            "zoho_org_id":      org_id,
-            "zoho_journal_ids": existing + journal_ids,
-        }).eq("id", kase["id"]).execute()
-    if failed and not journal_ids:
+    if journal_ids or cross_org:
+        # Append (the cost accrual has just written zoho_journal_ids) so case
+        # deletion also removes the revenue journals. Journals in another
+        # entity's org go to parsed_data.crossOrgJournals, which carries the org.
+        fresh = (db.from_("payroll_cases").select("zoho_journal_ids,parsed_data")
+                 .eq("id", kase["id"]).single().execute().data or {})
+        update = {}
+        if journal_ids:
+            update.update({"zoho_org_id": case_org,
+                           "zoho_journal_ids": (fresh.get("zoho_journal_ids") or []) + journal_ids})
+        if cross_org:
+            pd = fresh.get("parsed_data") or {}
+            update["parsed_data"] = {**pd, "crossOrgJournals": (pd.get("crossOrgJournals") or []) + cross_org}
+        db.from_("payroll_cases").update(update).eq("id", kase["id"]).execute()
+    if failed and not posted_clients:
         return {"success": False, "failed": failed, "posted_clients": [],
                 "error": f"No revenue accrual journals posted. First failure: {failed[0]}"}
-    return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
+    return {"success": not failed, "journal_ids": journal_ids + [j["journal_id"] for j in cross_org],
+            "cross_org_journals": cross_org, "posted": len(posted_clients),
             "posted_clients": posted_clients, "journal_date": journal_date, "cycle": cycle,
+            "revenue_entities": {c: rev_entity[c] for c in by_client},
             "failed": failed, "total": _round2(sum(by_client.values())),
             **({"error": f"{len(failed)} client journal(s) failed: {failed[0]}"} if failed else {})}
 
@@ -3015,7 +3156,8 @@ async def _upload_case_inner(
 
     # Override EPF/EIS/SOCSO/HRDF from the statutory tables using Airtable
     # nationality / contract type / EPF scheme.
-    get_statutory_module(get_entity_country(entity_code)).enrich(parsed_entities, airtable_list)
+    get_statutory_module(get_entity_country(entity_code)).enrich(
+        parsed_entities, airtable_list, period=period_ym)
 
     try:
         # The check file is NOT generated here. CSI cases enter document sighting
@@ -4345,7 +4487,8 @@ async def reupload_case(
         at = await fetch_airtable_consultants()
     except Exception:
         at = []
-    get_statutory_module(get_entity_country(kase.get("entity", ""))).enrich(parsed_entities, at)
+    get_statutory_module(get_entity_country(kase.get("entity", ""))).enrich(
+        parsed_entities, at, period=kase.get("period"))
 
     try:
         airtable_list = build_consultant_list(db, [])
@@ -5432,6 +5575,15 @@ async def delete_case(case_id: str, request: Request):
                     deleted += 1
                 except Exception:
                     failed.append(jid)
+        # Revenue accruals booked in the invoicing entity's org (another org).
+        cross = (kase.get("parsed_data") or {}).get("crossOrgJournals") or []
+        for j in cross:
+            try:
+                await delete_journal_entry(str(j["org_id"]), str(j["journal_id"]))
+                deleted += 1
+            except Exception:
+                failed.append(f"{j.get('entity')}:{j.get('journal_id')}")
+        jids = jids + [str(j.get("journal_id")) for j in cross]
         ref = kase.get("reference", "")
         if failed:
             shown = ", ".join(failed[:8]) + ("…" if len(failed) > 8 else "")

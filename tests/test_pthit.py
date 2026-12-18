@@ -246,9 +246,9 @@ def test_one_journal_per_client_and_one_per_huawei_ic(entities):
 
 
 def test_unknown_client_is_resolved_by_name_or_refused():
-    ids, problems = ida.resolve_id_accounts([{"id": "M1", "name": "Salary CTC - Mercans"}],
-                                            ["expense:mercans", "expense:acme", "pph21"])
-    assert ids == {"expense:mercans": "M1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
+    ids, problems = ida.resolve_id_accounts([{"id": "Z1", "name": "Salary CTC - Zeta"}],
+                                            ["expense:zeta", "expense:acme", "pph21"])
+    assert ids == {"expense:zeta": "Z1", "pph21": ida.ID_ACCOUNT_IDS["pph21"]}
     assert problems == ["no Zoho account named 'Salary CTC - acme'"]
 
 
@@ -388,7 +388,7 @@ def test_revenue_accrual_posts_accrued_sales_against_client_revenue(monkeypatch)
     by_rev = {p["line_items"][1]["account_id"]: p for p in posted}
     assert set(by_rev) == {REV["huawei"], REV["ericsson"]}
     h = by_rev[REV["huawei"]]["line_items"]
-    assert h[0]["account_id"] == "A-AS" and h[0]["debit_or_credit"] == "debit"
+    assert h[0]["account_id"] == ida.ID_ACCOUNT_IDS["accrued_sales"] and h[0]["debit_or_credit"] == "debit"
     assert h[0]["amount"] == h[1]["amount"] == 1_000_000 and h[1]["debit_or_credit"] == "credit"
     assert by_rev[REV["huawei"]]["journal_date"] == "2026-09-30"
 
@@ -614,8 +614,9 @@ def test_mercans_is_a_client_found_by_name():
     journals, problems = ida.id_accrual_journals([emp])
     assert problems == [] and journals[0]["lines"][0][0] == "expense:mercans"
     assert not journals[0]["monthEnd"]                               # Mercans accrues on the 25th
-    ids, problems = ida.resolve_id_accounts([{"id": "MC", "name": "Salary CTC - Mercans"}], ["expense:mercans"])
-    assert ids == {"expense:mercans": "MC"} and problems == []
+    # Pinned 2026-12-18: posting no longer depends on Zoho listing the account.
+    ids, problems = ida.resolve_id_accounts([], ["expense:mercans"])
+    assert ids == {"expense:mercans": "3002805000010234002"} and problems == []
 
 
 # ── Prior-month set-off (journal #2669, finance 8 Dec 2026) ──────────────────
@@ -665,11 +666,13 @@ def test_set_off_posts_to_the_huawei_liability_accounts(monkeypatch):
     res = asyncio.run(pc._auto_book_accruals(kase, _DB()))
     assert res["success"], res
     by_acct = {l["account_id"]: (l["debit_or_credit"], l["amount"]) for l in posted[0]["line_items"]}
-    assert by_acct["A-HE"] == ("debit", 30_000_000) and by_acct["A-HL"] == ("debit", 5_000_000)
+    assert by_acct[ida.ID_ACCOUNT_IDS["huawei_eoc_accrued"]] == ("debit", 30_000_000)
+    assert by_acct[ida.ID_ACCOUNT_IDS["huawei_leave_accrued"]] == ("debit", 5_000_000)
     assert by_acct[ida.ID_CLIENT_EXPENSE["huawei"][1]] == ("debit", 10_000_000)
 
 
-def test_preferred_account_name_wins_over_its_alternative():
+def test_preferred_account_name_wins_over_its_alternative(monkeypatch):
+    monkeypatch.setitem(ida.ID_ACCOUNT_IDS, "other_receivable", "")   # exercise the name lookup
     chart = [{"id": "P", "name": "Other Receivables"}, {"id": "S", "name": "Other Receivable"}]
     ids, problems = ida.resolve_id_accounts(chart, ["other_receivable"])
     assert ids == {"other_receivable": "P"} and problems == []
@@ -765,3 +768,10 @@ def test_usd_salary_overpayment_is_not_mistaken_for_the_net():
                       netSalary=850 * pay, payNet=850.0)
     j = ida.id_accrual_journals([emp])[0][0]
     assert _by_name(j["lines"])["Accrued Salaries and Wages"] == ("credit", 900.0)   # 850 net + 50 overpayment
+
+
+def test_every_fixed_pthit_account_is_pinned():
+    """The Zoho list endpoint hides sub-accounts, so a name lookup can find
+    nothing and the whole accrual refuses (finance, 17 Dec: PTHIT journals
+    could not be published). Every fixed account carries its ID."""
+    assert all(ida.ID_ACCOUNT_IDS.values()), [k for k, v in ida.ID_ACCOUNT_IDS.items() if not v]
