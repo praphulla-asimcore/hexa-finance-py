@@ -1280,6 +1280,12 @@ _CSI_ACCOUNTS: dict = {
             "hrdf":      "2725179000005306787",  # 2.6.2.10.4  CC - HRDF, SDL
             "shg":       "2725179000005306791",  # 2.6.2.10.5  CC - CDAC, SINDA, MBMF, FWL
             "mtd":       "2725179000005306799",  # 2.6.2.10.7  CC - TDS, PCB/MTD, PIT
+            # CC - Consultant 13th Month Salary, created by Finance 2026-12-21
+            # (they gave its code as 2.6.2.1, which is Consultant Salaries and
+            # Benefits above — ID still to confirm). Unset: an HSPL accrual with
+            # AWS refuses rather than drop the 13th month. No APC version:
+            # Finance says no APC consultant has a 13th month.
+            "aws":       None,
         },
         "statutory": {   # created 2026-10-02 under "Statutory Liabilities"
             "epf":       "2725179000005894002",  # Statutory Liabilities - EPF, SSF, CPF, Pag-IBIG/HDMF
@@ -1332,16 +1338,113 @@ def _csi_components(emp: dict) -> list:
         ("hrdf",      _round2(emp.get("hrdf", 0))),
         ("shg",       _round2(emp.get("shg", 0))),
         ("mtd",       _round2(emp.get("mtd", 0))),
+        # SG 13th month (AWS) provision, HexaFlow statutory[] code AWS: DR
+        # 13th Month Salary / CR the salary payable (Accrued Consultant Salary
+        # in HSPL). Booked from January 2027 (_HSPL_APEX_COA_FROM).
+        ("aws",       _round2(emp.get("awsAccrual", 0))),
     ]
 
 
+# HSPL stays on its old chart of accounts (Nokia cost to Consultancy fees)
+# for 2026: Finance books its accruals by hand and APEX posts none before
+# January 2027, when HSPL moves to the APC/CC heads (Finance, 2026-12-21).
+_HSPL_ORG = "753289306"
+_HSPL_APEX_COA_FROM = (2027, 1)
+
+
+def _aws_payout(emp: dict, components: list) -> dict | None:
+    """The 13th month paid this month (HexaFlow aws_payout), or None.
+
+    The payout is already inside net and the CPF / SDL statutory lines, so the
+    accrual must not cost it again: its wage, employer CPF and SDL come off
+    the salary, CPF and SDL cost lines and are debited to Accrued Consultant
+    Salary instead, up to the provision accrued (Finance, 2026-12-21). The
+    credits stay whole, so the payable and CPF liability are unchanged.
+      * paid more than accrued: the shortfall is cost of the month, DR 13th
+        Month Salary;
+      * paid less: the leftover is reversed, DR Accrued Consultant Salary /
+        CR 13th Month Salary — never to income (credit notes are approved by
+        the regional directors, outside APEX).
+    Either difference waits for Finance's review (_aws_review_problem).
+
+    The wage comes off the salary line, then bonus; whatever it exceeds them
+    by is the employee CPF on a payout-only month, taken off the CPF line.
+
+    Returns {reductions: {component: amount}, release, shortfall, leftover,
+    problem}."""
+    p = emp.get("awsPayout")
+    if not p:
+        return None
+    amounts = dict(components)
+    wage, er_cpf, sdl = (_round2(p.get(k) or 0) for k in ("wage", "employerCpf", "sdl"))
+    balance = _round2(p.get("provisionBalance") or 0)
+    red, rest = {}, wage
+    for k in ("basic", "bonus"):
+        red[k] = min(rest, amounts.get(k, 0))
+        rest = _round2(rest - red[k])
+    red["epf"] = _round2(rest + er_cpf)
+    red["hrdf"] = sdl
+    problem = None
+    for k, label in (("epf", "CPF"), ("hrdf", "SDL")):
+        if red[k] > amounts.get(k, 0) + 0.005:
+            problem = (f"13th month payout needs {red[k]:,.2f} off the {label} line, which is only "
+                       f"{amounts.get(k, 0):,.2f} — HexaFlow's aws_payout and statutory[] disagree")
+    payout = _round2(wage + er_cpf + sdl)
+    return {"reductions": {k: _round2(v) for k, v in red.items() if v > 0},
+            "payout": payout, "balance": balance,
+            "release": min(payout, balance),
+            "shortfall": _round2(max(payout - balance, 0)),
+            "leftover": _round2(max(balance - payout, 0)),
+            "problem": problem}
+
+
+def _aws_differences(employees: list) -> dict:
+    """{employeeId: {name, paid, accrued, shortfall, leftover}} for every
+    13th month payout that differs from its provision. Finance reviews these
+    before the accrual posts."""
+    out = {}
+    for emp in employees:
+        aws = _aws_payout(emp, _csi_components(emp))
+        if aws and (aws["shortfall"] or aws["leftover"]):
+            out[str(emp.get("employeeId") or emp.get("name") or "?")] = {
+                "name": emp.get("name") or emp.get("employeeId") or "?",
+                "paid": aws["payout"], "accrued": aws["balance"],
+                "shortfall": aws["shortfall"], "leftover": aws["leftover"]}
+    return out
+
+
+def _aws_review_problem(kase: dict, employees: list, db) -> tuple[str | None, dict]:
+    """Refusal text while a 13th month difference is unreviewed. A review
+    (AWS_DIFF_APPROVED) covers exactly the differences it saw: a re-pushed run
+    with other figures needs a new one."""
+    diffs = _aws_differences(employees)
+    if not diffs:
+        return None, {}
+    logs = (db.from_("payroll_audit_log").select("event_type,metadata")
+            .eq("case_id", kase["id"]).execute().data or [])
+    if any(l.get("event_type") == "AWS_DIFF_APPROVED" and (l.get("metadata") or {}).get("differences") == diffs
+           for l in logs):
+        return None, diffs
+    parts = [f"{d['name']}: paid {d['paid']:,.2f}, accrued {d['accrued']:,.2f} → "
+             + (f"shortfall {d['shortfall']:,.2f} booked as cost" if d["shortfall"]
+                else f"leftover {d['leftover']:,.2f} reversed to 13th Month Salary")
+             for d in diffs.values()]
+    return ("13th month paid differs from the amount accrued — Finance must review before posting: "
+            + "; ".join(parts) + ". Nothing posted."), diffs
+
+
 def _accrual_lines(components: list, expense_map: dict, salary_payable: str,
-                   statutory_map: dict, line_extra: dict) -> tuple[list, list]:
+                   statutory_map: dict, line_extra: dict, aws: dict | None = None) -> tuple[list, list]:
     """Balanced DR/CR pairs for one person's accrual journal. Statutory
     components credit their Statutory Liabilities account; everything else
     credits the salary payable. Returns (line_items, unmapped component keys);
-    callers count unmapped keys as skipped."""
+    callers count unmapped keys as skipped.
+
+    aws (_aws_payout) moves the 13th month paid this month off the cost
+    debits onto Accrued Consultant Salary (= salary_payable), plus any
+    shortfall / leftover against the 13th Month Salary account."""
     lines, unmapped = [], []
+    red = (aws or {}).get("reductions") or {}
     for comp_key, amount in components:
         if amount <= 0:
             continue
@@ -1350,8 +1453,24 @@ def _accrual_lines(components: list, expense_map: dict, salary_payable: str,
         if not dr_id or not cr_id:
             unmapped.append(comp_key)
             continue
-        lines.append({"account_id": dr_id, "debit_or_credit": "debit",  "amount": amount, **line_extra})
+        dr_amount = _round2(amount - red.get(comp_key, 0))
+        if dr_amount > 0:
+            lines.append({"account_id": dr_id, "debit_or_credit": "debit", "amount": dr_amount, **line_extra})
         lines.append({"account_id": cr_id, "debit_or_credit": "credit", "amount": amount, **line_extra})
+    if aws:
+        if aws["release"] > 0:
+            lines.append({"account_id": salary_payable, "debit_or_credit": "debit",
+                          "amount": aws["release"], **line_extra})
+        for amount, dr_id, cr_id in ((aws["shortfall"], expense_map.get("aws"), None),
+                                     (aws["leftover"], salary_payable, expense_map.get("aws"))):
+            if amount <= 0:
+                continue
+            if not expense_map.get("aws"):
+                unmapped.append("aws")
+                continue
+            lines.append({"account_id": dr_id, "debit_or_credit": "debit", "amount": amount, **line_extra})
+            if cr_id:
+                lines.append({"account_id": cr_id, "debit_or_credit": "credit", "amount": amount, **line_extra})
     return lines, unmapped
 
 
@@ -2250,6 +2369,16 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
     if not accts:
         return {"success": False, "error": f"CSI account map not configured for org {org_id}. Add it to _CSI_ACCOUNTS."}
 
+    if org_id == _HSPL_ORG:
+        try:
+            yr, mo, _cycle = _parse_period(kase.get("period", ""))
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        if (yr, mo) < _HSPL_APEX_COA_FROM:
+            return {"success": True, "manual": True, "journal_ids": [], "posted": 0,
+                    "note": "HSPL accruals before January 2027 are booked manually by Finance on the "
+                            "old chart of accounts — APEX posts none (Finance, 2026-12-21)."}
+
     entities = (kase.get("parsed_data") or {}).get("entities", [])
     all_employees = _with_client_types([
         {**emp, "entityName": ent["sheetName"]}
@@ -2266,10 +2395,26 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
         for e in all_employees for k, amt in _csi_components(e) if amt > 0
         if not accts["apc" if e["clientType"] == "APC" else "cc"].get(k)
         or (k in _STATUTORY_COMPONENTS and not accts["statutory"].get(k))
+    } | {
+        f"{'apc' if e['clientType'] == 'APC' else 'cc'}.aws"
+        for e in all_employees if str(e.get("employeeId") or e.get("name") or "?") in _aws_differences([e])
+        if not accts["apc" if e["clientType"] == "APC" else "cc"].get("aws")
     })
     if unmapped:
-        return {"success": False, "error": f"No Zoho account mapped for {', '.join(unmapped)} in "
+        names = ", ".join(u + (" (13th Month Salary)" if u.endswith(".aws") else "") for u in unmapped)
+        return {"success": False, "error": f"No Zoho account mapped for {names} in "
                 f"{kase.get('entity')} — add it to _CSI_ACCOUNTS (nothing posted)."}
+
+    # 13th month paid this month: the figures must fit the run, and any
+    # difference from the provision waits for Finance's review.
+    aws_by_emp = {id(e): _aws_payout(e, _csi_components(e)) for e in all_employees}
+    aws_problems = [f"{e.get('name') or e.get('employeeId')}: {a['problem']}"
+                    for e in all_employees for a in [aws_by_emp[id(e)]] if a and a["problem"]]
+    if aws_problems:
+        return {"success": False, "error": "; ".join(aws_problems[:6]) + ". Nothing posted."}
+    review, diffs = _aws_review_problem(kase, all_employees, db)
+    if review:
+        return {"success": False, "error": review, "aws_review": diffs}
 
     # ── Resolve the "Customer" reporting tag and Zoho contacts (mandatory) ────
     CUSTOMER_TAG = "Customer"
@@ -2337,6 +2482,7 @@ async def _auto_book_accruals(kase: dict, db) -> dict:
         line_items, unmapped = _accrual_lines(
             _csi_components(emp), accts["apc" if is_apc else "cc"], accts["payable"], accts["statutory"],
             {"description": desc, "customer_id": contact_id, "tags": line_tags},
+            aws=aws_by_emp.get(id(emp)),
         )
         skipped += len(unmapped)
 
@@ -4732,6 +4878,30 @@ async def post_accrual_manual(case_id: str, request: Request):
                          user.get("name") or user.get("email"), user.get("id"),
                          _get_ip(request), revenue_result)
 
+    return await _refresh_detail(case_id, db, request, user, 3)
+
+
+# ─── Step 3a3: Finance review of 13th month (AWS) payout differences ─────────
+
+@router.post("/cases/{case_id}/approve-aws-diff")
+async def approve_aws_diff(case_id: str, request: Request):
+    """Finance confirms the 13th month paid-vs-accrued differences
+    (_aws_review_problem) so the accrual can post. The review records the
+    exact differences it saw; preparers (arrangers) can't give it."""
+    user = get_current_user(request)
+    db = get_db()
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data
+    if not kase:
+        return HTMLResponse('<div class="error-msg">Case not found.</div>')
+    if user.get("role") == "arranger":
+        return HTMLResponse('<div class="error-msg">The 13th month difference must be reviewed by Finance, '
+                            'not the preparer.</div>')
+    employees = [emp for ent in (kase.get("parsed_data") or {}).get("entities", [])
+                 for emp in ent.get("employees", [])]
+    diffs = _aws_differences(employees)
+    if diffs:
+        await _audit_log(db, case_id, "AWS_DIFF_APPROVED", user.get("name") or user.get("email"),
+                         user.get("id"), _get_ip(request), {"differences": diffs})
     return await _refresh_detail(case_id, db, request, user, 3)
 
 
