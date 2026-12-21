@@ -3,7 +3,7 @@ Run: python -m pytest tests/test_ap_pr.py
 """
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -159,6 +159,8 @@ def penv(env, monkeypatch):
 
 
 def _raise_pr(client, amount="1000", qty="5", vendor="V1", approver_id="ap1", **kw):
+    # The route checks needed-by against the real date, so keep it in the future.
+    kw.setdefault("needed_by", (date.today() + timedelta(days=30)).isoformat())
     data = {k: v for k, v in _form(vendor_id=vendor, **kw).items() if k != "lines"}
     data.update(approver_id=approver_id)
     data["lines"] = json.dumps([{"account_id": "A2", "description": "Laptop", "quantity": qty, "rate": amount}])
