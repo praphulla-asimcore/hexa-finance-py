@@ -485,10 +485,48 @@ def test_sg_statutory_as_hexaflow_sends_it(client, state):
     assert (emp["epfEmployee"], emp["epfEmployer"], emp["hrdf"], emp["shg"]) == (950.0, 807.5, 11.25, 1.5)
     # gross − net is exactly the employee CPF + SHG
     assert round(4750 - 3798.5 - emp["epfEmployee"] - emp["shg"], 2) == 0
-    # the 13th-month provision is kept but is not a statutory component
+    # the 13th-month provision is not statutory: it is its own accrual line
     assert emp["awsAccrual"] == 459.9
     from app.routers import payroll_cases as pc
-    assert "awsAccrual" not in dict(pc._csi_components(emp))
+    assert dict(pc._csi_components(emp))["aws"] == 459.9
+    assert "aws" not in pc._STATUTORY_COMPONENTS
+    assert "awsPayout" not in emp
+
+
+def _hspl_with_payout(payout):
+    p = make_hspl_payload([
+        {"code": "CPF", "employee": "950.00", "employer": "807.50"},
+        {"code": "AWS", "employee": "0.00", "employer": "459.19"},
+    ])
+    p["consultants"][0]["aws_payout"] = payout
+    return p
+
+
+def test_sg_aws_payout_is_read(client, state):
+    r = client.post("/api/apex/ingest", headers=_hdr(), json=_hspl_with_payout(
+        {"wage": "4,700.00", "employer_cpf": "799.00", "sdl": "0.00", "provision_balance": "5510.28"}))
+    assert r.status_code == 201, r.json()
+    emp = state.last_parsed["entities"][0]["employees"][0]
+    assert emp["awsPayout"] == {"wage": 4700.0, "employerCpf": 799.0, "sdl": 0.0, "provisionBalance": 5510.28}
+
+
+@pytest.mark.parametrize("payout,needle", [
+    ({"wage": "-1", "employer_cpf": "0", "sdl": "0", "provision_balance": "10"}, "negative wage"),
+    ({"wage": "100", "employer_cpf": "0", "sdl": "0"}, "missing provision_balance"),
+    ({"wage": "9999", "employer_cpf": "0", "sdl": "0", "provision_balance": "10"}, "more than gross"),
+    ("4700", "must be an object"),
+])
+def test_sg_aws_payout_refusals(client, state, payout, needle):
+    r = client.post("/api/apex/ingest", headers=_hdr(), json=_hspl_with_payout(payout))
+    assert r.status_code == 422
+    assert any(needle in e for e in r.json()["errors"]), r.json()
+
+
+def test_aws_payout_only_for_singapore():
+    from app.services import feed_statutory as fs
+    out, problems = fs.aws_payout({"aws_payout": {"wage": "1"}}, "MM", "c")
+    assert out is None and "only for Singapore" in problems[0]
+    assert fs.aws_payout({}, "SG", "c") == (None, [])
 
 
 def test_sg_aws_zero_is_accepted(client, state):

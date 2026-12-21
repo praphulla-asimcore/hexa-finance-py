@@ -59,7 +59,12 @@
   {% set can_post_accrual = kase.status in ['check_approval_sent','check_reviewer_approved','check_approved',
       'bank_file_generated','bank_uploaded','payment_approval_sent','payment_approved','payment_rejected','zoho_posted'] %}
 
-  {% if accrual_ok %}
+  {% if accrual_ok and (audit_accrual.metadata or {}).get('manual') %}
+  <div class="pf-info-banner pf-banner-ok" style="margin-bottom:16px">
+    Accrual not posted by APEX — {{ (audit_accrual.metadata or {}).get('note') }}
+  </div>
+
+  {% elif accrual_ok %}
   {% set meta = audit_accrual.metadata or {} %}
   <div class="pf-info-banner pf-banner-ok" style="margin-bottom:16px">
     ✓ Accrual journal posted to Zoho Books
@@ -74,6 +79,15 @@
       ⚠ Accrual not posted to Zoho Books
     </div>
     <div style="font-size:12px;color:#78350f;margin-bottom:10px">{{ meta.get('error', 'Unknown error') }}</div>
+    {% if meta.get('aws_review') %}
+    <button class="btn btn-secondary btn-sm" style="margin-right:8px"
+        hx-post="/cases/{{ kase.id }}/approve-aws-diff"
+        hx-target="#case-detail-inner"
+        hx-swap="innerHTML"
+        hx-confirm="Confirm, as Finance, the 13th month difference(s) above? Retry posts them.">
+      Finance: approve 13th month difference
+    </button>
+    {% endif %}
     <button class="btn btn-primary btn-sm"
         hx-post="/cases/{{ kase.id }}/post-accrual"
         hx-target="#case-detail-inner"
