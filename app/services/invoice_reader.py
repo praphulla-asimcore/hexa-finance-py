@@ -21,6 +21,8 @@ SCHEMA = {
     "properties": {
         "vendor_name": {"type": "string", "description": "The seller / supplier issuing the invoice"},
         "vendor_registration_no": {"type": "string", "description": "Company registration or tax number of the seller, '' if none"},
+        "buyer_name": {"type": "string", "description": "The company the invoice is billed to, as printed, '' if not shown"},
+        "buyer_registration_no": {"type": "string", "description": "Registration or tax number of the buyer, '' if none"},
         "invoice_number": {"type": "string"},
         "invoice_date": {"type": "string", "description": "YYYY-MM-DD, '' if not shown"},
         "due_date": {"type": "string", "description": "YYYY-MM-DD, '' if not shown"},
@@ -37,7 +39,7 @@ SCHEMA = {
             "required": ["description", "amount"], "additionalProperties": False}},
         "is_invoice": {"type": "boolean", "description": "false if the document is not a vendor invoice or bill"},
     },
-    "required": ["vendor_name", "vendor_registration_no", "invoice_number", "invoice_date", "due_date",
+    "required": ["vendor_name", "vendor_registration_no", "buyer_name", "buyer_registration_no", "invoice_number", "invoice_date", "due_date",
                  "currency", "subtotal", "tax_amount", "total_amount", "bank_name", "bank_account_number",
                  "bank_account_name", "line_items", "is_invoice"],
     "additionalProperties": False,

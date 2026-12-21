@@ -234,6 +234,26 @@ AP_PR_DEPARTMENTS: list = ["Admin", "Facility Assistant", "Finance", "HR Departm
 # The MMDD in a PR number is the submission date where the entity is.
 COUNTRY_TIMEZONES: dict = {"MY": "Asia/Kuala_Lumpur", "SG": "Asia/Singapore", "PH": "Asia/Manila",
                            "ID": "Asia/Jakarta", "NP": "Asia/Kathmandu", "MM": "Asia/Yangon"}
+# ─── AP Inbox (vendor invoices emailed to the procurement mailbox) ─────────
+# The Gmail script (scripts/gmail_intake/Code.gs) sends each attachment to
+# APEX with this key in the X-Apex-Inbox-Key header. Empty ⇒ intake is off.
+# A credential: read at request time only, never logged.
+AP_INBOX_API_KEY: str = os.getenv("AP_INBOX_API_KEY", "")
+# Who is emailed when an invoice is ready or needs attention, by entity.
+# Entity missing → its Finance Executives (AP → Approvers), else
+# AP_INBOX_FALLBACK. Invoices whose entity is unclear go to AP_INBOX_FALLBACK.
+AP_INBOX_NOTIFY: dict = {
+    # "HSSB": ["someone@hexamatics.com"],
+}
+AP_INBOX_FALLBACK: list = [e.strip() for e in os.getenv("AP_INBOX_FALLBACK", "").split(",") if e.strip()]
+# Names on invoices that mean an entity but don't look like its legal name
+# (old names, trading names, abbreviations): "name on invoice" → entity code.
+AP_INBOX_ENTITY_ALIASES: dict = {
+    # "Hexamatics Consulting Services": "HCSSB",
+}
+# The Gmail script reports in every minute; no report for this long → the
+# AP Inbox page shows a warning and the daily AP job emails AP_INBOX_FALLBACK.
+AP_INBOX_STALE_MINUTES: int = 30
 AP_FUND_TYPES: dict = {
     "eor": "EOR", "operational": "Operational", "project": "Project",
     "ipo": "IPO", "statutory": "Statutory",

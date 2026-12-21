@@ -168,12 +168,20 @@ async def ap_live(request: Request, what: str, id: str = "", status: str = ""):
 
 
 @router.get("/ap/new")
-async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str = ""):
+async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str = "", inbox: str = ""):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise AP requests")
-    prefill = None
-    if from_:
+    prefill, inbox_ctx = None, None
+    if inbox:
+        from app.routers import ap_inbox
+        item = ap_inbox.for_form(_db(), inbox)
+        sug = item.get("suggestion") or {}
+        prefill = sug.get("draft") or {"kind": rules.KIND_BILL, "entity": item.get("entity") or "", "lines": []}
+        inbox_ctx = {"id": item["id"], "subject": item.get("subject") or "", "from": item.get("from_name")
+                     or item.get("from_address") or "", "document_name": item.get("document_name") or "",
+                     "notes": ([item["reason"]] if item.get("reason") else []) + list(sug.get("notes") or [])}
+    elif from_:
         src = _resubmittable(_db(), from_, user)
         prefill = {k: v for k, v in src.items() if k not in ("document_data", "invoice_read")}
     pr_pick = None
@@ -181,7 +189,7 @@ async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str
         rows = _db().from_("ap_purchase_requests").select("id,entity,vendor_id").eq("id", pr).limit(1).execute().data or []
         pr_pick = rows[0] if rows else None
     from app.config import AP_PO_TOLERANCE_PCT, AP_PR_REQUIRED_ABOVE
-    return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill, "pr_pick": pr_pick,
+    return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill, "pr_pick": pr_pick, "inbox": inbox_ctx,
                                     "pr_limits": AP_PR_REQUIRED_ABOVE, "po_tol": AP_PO_TOLERANCE_PCT})
 
 
@@ -310,7 +318,7 @@ async def ap_create(
     vendor_registration: str = Form(""), exchange_rate: str = Form(""), lines: str = Form("[]"),
     wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
     kind: str = Form("bill"), amount: str = Form(""), pr_id: str = Form(""),
-    reviewer_id: str = Form(""), approver_id: str = Form(""),
+    reviewer_id: str = Form(""), approver_id: str = Form(""), inbox_id: str = Form(""),
     document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
@@ -328,6 +336,15 @@ async def ap_create(
     if document is not None and document.filename:
         doc = {"data": await document.read(), "name": document.filename,
                "mime": (document.content_type or "").lower()}
+    inbox_item, known_read = None, None
+    if inbox_id and not resubmit_of:
+        from app.routers import ap_inbox
+        try:
+            inbox_item = ap_inbox.for_form(db, inbox_id)
+        except HTTPException as e:
+            return JSONResponse({"errors": [e.detail]}, status_code=e.status_code)
+        if doc is None:
+            doc, known_read = ap_inbox.document(inbox_item), inbox_item.get("invoice_read")
     if resubmit_of:
         src = _resubmittable(db, resubmit_of, user)
         if doc is None and src.get("document_data"):
@@ -379,9 +396,16 @@ async def ap_create(
 
     preparer = {"id": str(user.get("id") or ""), "email": user.get("email", ""),
                 "name": user.get("name") or user.get("email", "")}
-    req, err = await store_request(db, clean, doc, preparer, src=src, ip=_ip(request))
+    req, err = await store_request(db, clean, doc, preparer, src=src, ip=_ip(request), known_read=known_read)
     if err:
         return JSONResponse({"errors": [err[0]]}, status_code=err[1])
+    if inbox_item:
+        from app.routers import ap_inbox
+        ap_inbox.mark_raised(db, inbox_item, req, user)
+        _audit(db, req["id"], "AP_FROM_EMAIL", preparer["name"], preparer["id"] or None, _ip(request),
+               {"from": inbox_item.get("from_address"), "subject": inbox_item.get("subject"),
+                "receivedAt": str(inbox_item.get("received_at") or ""), "file": inbox_item.get("document_name"),
+                "sameFile": known_read is not None or doc.get("data") == ap_inbox.document(inbox_item)["data"]})
     return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
 
 
@@ -410,7 +434,7 @@ def _link_po(db, clean: dict, pr_id: str) -> list:
 
 
 async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict | None = None, ip=None,
-                        recurring: dict | None = None) -> tuple[dict | None, tuple[str, int] | None]:
+                        recurring: dict | None = None, known_read: dict | None = None) -> tuple[dict | None, tuple[str, int] | None]:
     """Save a validated request and send it for approval. Shared by the form
     and the recurring-bill job. Returns (request, None) or (None, (error, status))."""
     same_entity = db.from_("ap_requests").select(
@@ -426,9 +450,9 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
         check = {"status": "recurring",
                  "message": f"Raised by recurring template from {recurring['source_reference']}; "
                             "the invoice file is the template's — attach this month's in Zoho if it differs"}
-    elif invoice_reader.enabled():
-        try:
-            invoice_read = await invoice_reader.read_invoice(doc["data"], doc["mime"])
+    elif known_read or invoice_reader.enabled():
+        try:                                   # known_read: already read when the invoice was emailed in
+            invoice_read = known_read or await invoice_reader.read_invoice(doc["data"], doc["mime"])
             check = invoice_reader.amount_check(clean["gross_amount"], invoice_read.get("total_amount"),
                                                 invoice_read.get("currency", ""), clean["currency"])
             if invoice_read.get("is_invoice") is False:

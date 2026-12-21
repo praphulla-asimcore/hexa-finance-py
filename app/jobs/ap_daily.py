@@ -6,6 +6,8 @@
 2. Overdue payments — an approved batch whose payout date has passed is
    flagged to its maker on the same cadence.
 3. Recurring bills — templates due today raise this month's request.
+4. AP Inbox safety net — reads any emailed invoice the Gmail script left
+   waiting, and emails an alert if the mailbox script has stopped reporting.
 
 Idempotent within a day: reminders record reminded_at, templates last_period.
 """
@@ -129,6 +131,11 @@ async def run_ap_daily(today: date | None = None) -> dict:
     today = today or date.today()
     out = {"ok": True, **run_reminders(db, today)}
     out.update(await ap_recurring.run_recurring(db, today))
+    try:
+        from app.routers import ap_inbox
+        out.update(await ap_inbox.run_daily(db))
+    except Exception:
+        logger.exception("AP daily: inbox sweep failed")
     logger.info("AP daily: %s", out)
     return out
 

@@ -3,7 +3,7 @@
 <div class="pf-screen fade-in apf">
   <div class="apf-head">
     <div>
-      <h1 class="screen-title">New vendor bill</h1>
+      <h1 class="screen-title">{% if inbox %}Vendor bill from email{% else %}New vendor bill{% endif %}</h1>
       <p class="screen-subtitle">Fill in the sections, check the summary on the right, then submit. After approval APEX creates the Open Bill in the entity's Zoho Books.</p>
     </div>
     <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -11,6 +11,13 @@
 
   <form id="ap-form" onsubmit="return apSubmit(event)" novalidate>
     <div id="ap-errors" class="apf-err"></div>
+    {% if inbox %}
+    <div class="card" style="padding:14px 18px;margin-bottom:16px;border-left:4px solid var(--primary, #6366f1)">
+      <b>Prepared by APEX from the email "{{ inbox.subject }}"</b>{% if inbox.from %} from {{ inbox.from }}{% endif %}.
+      Check every field against the invoice on the right, then submit. Nothing goes for approval until you do.
+      {% if inbox.notes %}<ul style="margin:8px 0 0 18px;font-size:13px">{% for n in inbox.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
+    </div>
+    {% endif %}
     <div class="apf-layout">
       <div>
         <!-- 1. Kind -->
@@ -41,7 +48,7 @@
             <button type="button" class="btn btn-primary btn-sm" id="ap-read" onclick="apRead()">✨ Read invoice and fill in</button>
             <span id="ap-read-msg" class="apf-pill">Choose the entity and attach the invoice, then let APEX fill in the form</span>
           </div>
-          {% if prefill %}<p style="font-size:12.5px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }}: leave this empty to reuse its file ({{ prefill.document_name }}).</p>{% endif %}
+          {% if prefill and not inbox %}<p style="font-size:12.5px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }}: leave this empty to reuse its file ({{ prefill.document_name }}).</p>{% endif %}
         </section>
 
         <!-- 3. Vendor & invoice -->
@@ -110,14 +117,15 @@
           </div>
         </section>
         {% set rp = 'ap' %}{% include "ap/_route_picker.html" %}
-        {% if prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
+        {% if inbox %}<input type="hidden" name="inbox_id" value="{{ inbox.id }}">
+        {% elif prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
       </div>
 
       <!-- Side: preview, summary, checklist -->
       <aside class="apf-side">
         <section class="apf-sec">
           <div class="apf-sec-h" style="margin-bottom:12px"><div><h3>Document</h3></div></div>
-          <div class="apf-preview" id="ap-preview">{% if prefill %}<iframe src="/api/ap/requests/{{ prefill.id }}/invoice"></iframe>{% else %}No file attached yet{% endif %}</div>
+          <div class="apf-preview" id="ap-preview">{% if inbox %}<iframe src="/api/ap/inbox/{{ inbox.id }}/file"></iframe>{% elif prefill %}<iframe src="/api/ap/requests/{{ prefill.id }}/invoice"></iframe>{% else %}No file attached yet{% endif %}</div>
         </section>
         <section class="apf-sec">
           <div class="apf-sec-h" style="margin-bottom:10px"><div><h3>Summary</h3></div></div>
@@ -161,10 +169,22 @@
   drop.addEventListener('drop', ev => { if (ev.dataTransfer.files.length) { fileIn.files = ev.dataTransfer.files; apFile(); } });
   fileIn.addEventListener('change', apFile);
   let previewUrl = null;
+  // A bill prepared from an emailed invoice: that file is attached unless the preparer picks another.
+  const EMAIL_DOC = {{ ({"id": inbox.id, "name": inbox.document_name} if inbox else None) | tojson }};
+  function showEmailDoc() {
+    drop.style.display = 'none'; $('ap-file').style.display = 'flex'; $('ap-ai').style.display = 'none';
+    $('ap-file-name').textContent = EMAIL_DOC.name; $('ap-file-size').style.color = '';
+    $('ap-file-size').textContent = 'From the email · already read by APEX';
+    $('ap-file-ico').textContent = (EMAIL_DOC.name.split('.').pop() || '').toUpperCase().slice(0, 4);
+    $('ap-preview').innerHTML = `<iframe src="/api/ap/inbox/${EMAIL_DOC.id}/file"></iframe>`;
+    $('ap-file').querySelector('.apf-del').style.display = 'none';      // nothing to remove: it is the email's file
+  }
   function apFile() {
     const f = fileIn.files[0];
     if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+    if (!f && EMAIL_DOC) { showEmailDoc(); apCheck(); return; }
     if (!f) { drop.style.display = ''; $('ap-file').style.display = 'none'; $('ap-preview').innerHTML = 'No file attached yet'; apCheck(); return; }
+    $('ap-ai').style.display = isAdv() ? 'none' : ''; $('ap-file').querySelector('.apf-del').style.display = '';
     drop.style.display = 'none'; $('ap-file').style.display = 'flex';
     $('ap-file-name').textContent = f.name;
     const big = f.size > 10 * 1024 * 1024;
@@ -408,6 +428,7 @@
   };
 
   apCheck();
+  if (EMAIL_DOC) showEmailDoc();
   {% if prefill %}
   (async function () {
     const p = {{ prefill | tojson }};
