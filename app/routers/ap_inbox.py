@@ -16,6 +16,7 @@ reason. Nothing is submitted for approval or posted to Zoho from here.
 Registered BEFORE app.routers.ap so /ap/inbox is not taken for /ap/{id}.
 """
 import base64
+import json
 import hashlib
 import logging
 import secrets
@@ -30,6 +31,7 @@ from app.deps import get_current_user
 from app.routers import ap as ap_router
 from app.services import ap as rules
 from app.services import ap_inbox as inbox
+from app.services import ap_pr as pr_rules
 from app.services import ap_route as route_rules
 from app.services import invoice_reader
 from app.services.email import email_ap_inbox, email_ap_inbox_stale
@@ -43,7 +45,7 @@ TABLE = "ap_inbox_items"
 FORWARD_MAX_BYTES = 3 * 1024 * 1024
 LIST_COLUMNS = ("id,status,reason_code,reason,mailbox,from_address,from_name,subject,received_at,document_name,"
                 "document_mime,document_size,entity,vendor_id,vendor_name,invoice_number,currency,total_amount,"
-                "duplicate_of,request_id,request_reference,handled_by,handled_at,attempts,last_error,created_at")
+                "duplicate_of,request_id,request_reference,handled_by,handled_at,attempts,last_error,created_at,suggestion")
 MANAGE_ROLES = {"admin", "preparer", "approver"}
 _EXT_MIME = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 
@@ -281,12 +283,21 @@ async def process_item(db, item_id: str) -> dict:
     if entity and vendor:
         reqs = db.from_("ap_requests").select(
             "id,reference,entity,vendor_id,invoice_number_key,status,kind,created_at,lines,fund_type,business_purpose,"
-            "contract_on_file,vendor_registration,wht_code,tags,invoice_date,due_date").eq("entity", entity).execute().data or []
+            "contract_on_file,vendor_registration,wht_code,tags,invoice_date,due_date,pr_id,gross_amount,total_amount"
+        ).eq("entity", entity).execute().data or []
         last = inbox.last_bill([r for r in reqs if r.get("vendor_id") == vendor["id"]])
         others = db.from_(TABLE).select("id,status,entity,vendor_id,invoice_number,request_reference,subject").eq(
             "entity", entity).execute().data or []
         dup = inbox.duplicate_of(entity, vendor["id"], read.get("invoice_number") or "", reqs, others, item_id)
     draft, notes = inbox.build_draft(read, entity or "", vendor, last)
+    po = None
+    if entity and vendor and not dup:
+        open_pos = _open_pos(db, entity, vendor["id"], reqs)
+        chosen, po_note = inbox.pick_po(read, open_pos)
+        if chosen:
+            po = inbox.apply_po(draft, notes, chosen, read, (read.get("currency") or "").upper())
+        elif po_note:
+            notes.insert(0, po_note)
     if dup:
         status, code, why = inbox.DUPLICATE, "duplicate", f"Already in APEX as {dup}"
     changes = {
@@ -295,13 +306,25 @@ async def process_item(db, item_id: str) -> dict:
         "vendor_name": (vendor or {}).get("name") or read.get("vendor_name"),
         "invoice_number": read.get("invoice_number") or None, "currency": (read.get("currency") or "").upper() or None,
         "total_amount": read.get("total_amount") or None, "duplicate_of": dup,
-        "suggestion": {"draft": draft, "notes": notes, "template": (last or {}).get("reference")},
+        "suggestion": {"draft": draft, "notes": notes, "template": (last or {}).get("reference"), "po": po},
     }
     item = _set(db, item, changes, status, why or "")
     if status in (inbox.READY, inbox.ATTENTION):
         _notify(db, item)
     logger.info("AP inbox: %s → %s %s", item_id, status, code or "")
     return item
+
+
+def _open_pos(db, entity: str, vendor_id: str, reqs: list) -> list:
+    """The vendor's open POs in the entity, each with what has been billed."""
+    try:
+        rows = db.from_("ap_purchase_requests").select(
+            "id,reference,entity,title,vendor_id,vendor_name,currency,exchange_rate,total_amount,lines,"
+            "zoho_po_number,status").eq("entity", entity).eq("status", pr_rules.PO_ISSUED).execute().data or []
+    except Exception:                                  # PR module not set up: bills without a PO, as before
+        logger.exception("AP inbox: reading open POs failed")
+        return []
+    return [{**p, "billed": pr_rules.billed_against(p["id"], reqs)} for p in rows if p.get("vendor_id") == vendor_id]
 
 
 def _retry_or_attention(db, item: dict, code: str, error: str) -> dict:
@@ -340,6 +363,15 @@ def _notify(db, item: dict) -> None:
         title, body = "Invoice ready to submit", ("APEX has read this invoice and prepared the bill. "
                                                   "Check it, complete the purpose and approver, and submit.")
         link, button = f"{APP_URL}/ap/new?inbox={item['id']}", "Check and submit"
+        sug = item.get("suggestion") or {}
+        po = (json.loads(sug) if isinstance(sug, str) else sug).get("po") or {}
+        if po.get("status") == "matched":
+            title = f"Invoice against PO {po['label']} ready to submit"
+            body = (f"APEX has read this invoice and prepared the bill against PO {po['label']} "
+                    f"({po['currency']} {po['remaining']:,.2f} left on it). Check it and submit: "
+                    "it needs Finance Approval only.")
+        elif po.get("status") == "over":
+            body += f" Note: it is more than is left on PO {po['label']}, so it takes the full approval route."
     else:
         title, body = "Invoice needs attention", item.get("reason") or "APEX could not prepare this bill on its own."
         link, button = f"{APP_URL}/ap/inbox?status=attention", "Open the AP Inbox"
@@ -393,6 +425,14 @@ def _rows(db, status: str) -> list:
     for s in wanted:
         rows += db.from_(TABLE).select(LIST_COLUMNS).eq("status", s).execute().data or []
     rows.sort(key=lambda r: str(r.get("received_at") or r.get("created_at") or ""), reverse=True)
+    for r in rows:                                     # the list needs only the PO, not the whole draft
+        sug = r.pop("suggestion", None)
+        if isinstance(sug, str):
+            try:
+                sug = json.loads(sug)
+            except ValueError:
+                sug = None
+        r["po"] = (sug or {}).get("po")
     return rows[:300]
 
 

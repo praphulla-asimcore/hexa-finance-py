@@ -37,8 +37,8 @@ lines / Cr Accounts Payable) with the invoice file attached.
    a manual refresh.
 
 ## Invoices by email
-Invoices emailed to the procurement mailbox arrive as draft bills in **AP → Inbox**.
-See `docs/ap-email-intake.md`.
+Invoices emailed to the procurement mailbox arrive as draft bills in **AP → Inbox**,
+raised against the vendor's open PO when there is one. See `docs/ap-email-intake.md`.
 
 ## Roles
 * `ap_preparer` — new invite role: sees only Vendor Bills, and only their own requests.

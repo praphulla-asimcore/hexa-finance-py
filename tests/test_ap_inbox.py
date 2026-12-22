@@ -369,3 +369,84 @@ def test_vendor_list_keeps_only_active_vendors():
     ]
     assert vendor_rows(contacts) == [{"id": "4", "name": "acme", "currency": "USD"},
                                      {"id": "1", "name": "Zeta Supplies", "currency": "MYR"}]
+
+
+# ─── Purchase orders ──────────────────────────────────────────────────────────
+
+def _po(id_="PR1", ref="PR-HCSSB-2026-0001", number="PO-00001", total=3000.0, vendor="V1", **kw):
+    return {"id": id_, "reference": ref, "zoho_po_number": number, "zoho_po_id": "Z" + id_, "entity": "HCSSB",
+            "status": "po_issued", "vendor_id": vendor, "vendor_name": "Acme", "currency": "MYR",
+            "title": "Office cleaning Oct–Dec 2026", "total_amount": total, "total_base": total, "exchange_rate": None,
+            "lines": [{"account_id": "A2", "description": "Cleaning", "quantity": 3, "rate": total / 3, "amount": total}],
+            **kw}
+
+
+def test_po_is_picked_by_printed_number_else_only_open_po():
+    a, b = _po(), _po("PR2", "PR-HCSSB-2026-0002", "PO-00002")
+    assert inbox.pick_po({"po_number": "po 00002"}, [a, b]) == (b, None)
+    assert inbox.pick_po({"po_number": "PR-HCSSB-2026-0001"}, [a, b]) == (a, None)
+    assert inbox.pick_po({"po_number": ""}, [a]) == (a, None)
+    none, why = inbox.pick_po({"po_number": ""}, [a, b])
+    assert none is None and "2 open POs" in why                     # never a guess between several
+    none, why = inbox.pick_po({"po_number": "PO-99"}, [a])
+    assert none is None and "PO-99" in why                          # quoted PO isn't open: say so, don't take the other
+    assert inbox.pick_po({}, []) == (None, None)
+
+
+def test_monthly_invoice_is_drafted_against_the_po(ienv):
+    db = ienv["db"]
+    db.tables["ap_purchase_requests"] = [_po()]
+    # month 1 already billed against the PO
+    db.tables.setdefault("ap_requests", []).append({"id": "R0", "reference": "AP-HCSSB-2026-0009", "entity": "HCSSB",
+                                                    "vendor_id": "V1", "pr_id": "PR1", "status": "bill_created",
+                                                    "gross_amount": 1000, "total_amount": 1000, "kind": "bill",
+                                                    "invoice_number_key": "INV776", "created_at": "2026-11-01"})
+    c = _client()
+    _ingest(c)
+    _process(c)
+    item = _items(ienv)[0]
+    sug = item["suggestion"]
+    assert item["status"] == inbox.READY
+    assert sug["po"]["status"] == "matched" and sug["po"]["remaining"] == 2000 and sug["po"]["label"] == "PO-00001"
+    d = sug["draft"]
+    assert d["pr_id"] == "PR1" and [l["account_id"] for l in d["lines"]] == ["A2", "A2"]   # PO's account
+    assert d["business_purpose"].startswith("Office cleaning Oct–Dec 2026")
+    assert "Finance Approval only" in sug["notes"][0]
+    assert "Against PO PO-00001" in c.get("/ap/inbox").text
+    assert ienv["notes"][-1]["title"] == "Invoice against PO PO-00001 ready to submit"
+
+    page = c.get(f"/ap/new?inbox={item['id']}")
+    assert '"pr_id": "PR1"' in page.text                            # the form opens with the PO chosen
+    r = _raise_from_inbox(c, item["id"], pr_id="PR1",
+                          lines=json.dumps([{"account_id": "A2", "description": "Cleaning December", "amount": "1000"}]))
+    assert r.status_code == 200, r.text
+    bill = next(b for b in db.tables["ap_requests"] if b.get("pr_id") == "PR1" and b["id"] != "R0")
+    assert bill["po_match"]["status"] == "matched" and bill["status"] == rules.PENDING_FINAL   # finance only
+
+
+def test_invoice_over_what_is_left_on_the_po_is_flagged(ienv):
+    ienv["db"].tables["ap_purchase_requests"] = [_po(total=500.0)]
+    c = _client()
+    _ingest(c)
+    _process(c)
+    sug = _items(ienv)[0]["suggestion"]
+    assert sug["po"]["status"] == "over" and sug["draft"]["pr_id"] == "PR1"
+    assert "full approval route" in sug["notes"][0]
+    assert "Over PO PO-00001" in c.get("/ap/inbox").text
+
+
+def test_other_vendors_pos_and_several_pos_are_left_to_finance(ienv):
+    db = ienv["db"]
+    db.tables["ap_purchase_requests"] = [_po(vendor="V2")]
+    c = _client()
+    _ingest(c)
+    _process(c)
+    sug = _items(ienv)[0]["suggestion"]
+    assert sug["po"] is None and "pr_id" not in sug["draft"]
+
+    db.tables["ap_purchase_requests"] = [_po(), _po("PR2", "PR-HCSSB-2026-0002", "PO-00002")]
+    ienv["state"]["read"] = {**READ, "invoice_number": "INV-778"}
+    _ingest(c, msg="m2")
+    _process(c)
+    sug = _items(ienv)[1]["suggestion"]
+    assert sug["po"] is None and "pr_id" not in sug["draft"] and "2 open POs" in sug["notes"][0]
