@@ -17,6 +17,7 @@ from datetime import date, timedelta
 from difflib import SequenceMatcher
 
 from app.services import ap as rules
+from app.services import ap_pr as pr_rules
 from app.services import invoice_reader
 
 # Item statuses
@@ -212,3 +213,68 @@ def duplicate_of(entity: str, vendor_id: str, invoice_number: str, requests: lis
                 and rules.invoice_key(it.get("invoice_number") or "") == key):
             return it.get("request_reference") or f"the email \"{it.get('subject') or ''}\""
     return None
+
+
+# ─── Purchase orders ──────────────────────────────────────────────────────────
+# An invoice from a vendor with an open PO (an approved PR) is drafted against
+# that PO: within what is left it needs Finance Approval only, as on the form.
+
+def _ref_key(v: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (v or "").lower())
+
+
+def pick_po(read: dict, open_pos: list) -> tuple[dict | None, str | None]:
+    """The vendor's open PO this invoice is for → (po, note). The PO number
+    printed on the invoice decides; without one, the vendor's only open PO.
+    Never a guess between several."""
+    if not open_pos:
+        return None, None
+    printed = (read.get("po_number") or "").strip()
+    if printed:
+        key = _ref_key(printed)
+        hit = [p for p in open_pos if key and key in (_ref_key(p.get("zoho_po_number")), _ref_key(p.get("reference")))]
+        if len(hit) == 1:
+            return hit[0], None
+        return None, (f"The invoice quotes PO {printed}, which is not one of this vendor's open POs in APEX: "
+                      "choose the PO on the bill, or raise it without one")
+    if len(open_pos) == 1:
+        return open_pos[0], None
+    return None, f"This vendor has {len(open_pos)} open POs: choose the one this invoice is for"
+
+
+def apply_po(draft: dict, notes: list, po: dict, read: dict, currency: str) -> dict:
+    """Put the draft against the PO → po summary for the inbox. Accounts and
+    tax codes come from the PO (what was approved), the purpose from the PR."""
+    gross = _num(read.get("total_amount"))
+    match, errors = pr_rules.match_bill(po, entity=draft["entity"], vendor_id=draft["vendor_id"],
+                                        currency=currency or po.get("currency") or "", gross=gross,
+                                        billed=po["billed"])
+    label = po.get("zoho_po_number") or po.get("reference")
+    if errors:
+        notes.append("; ".join(errors))
+        return {"id": po["id"], "label": label, "status": "error", "message": "; ".join(errors)}
+    draft["pr_id"] = po["id"]
+    po_lines = po.get("lines") or []
+    taxed = _num(read.get("tax_amount")) > 0
+    if po_lines:
+        for n, line in enumerate(draft["lines"]):
+            src = po_lines[n] if len(po_lines) == len(draft["lines"]) else po_lines[0]
+            line["account_id"] = src.get("account_id") or line["account_id"]
+            if taxed and src.get("tax_id"):
+                line["tax_id"] = src["tax_id"]
+    done = {"First bill from this vendor": all(l["account_id"] for l in draft["lines"]),
+            "The invoice shows tax": all(l["tax_id"] for l in draft["lines"]) or not taxed}
+    notes[:] = [n for n in notes if not any(n.startswith(k) and ok for k, ok in done.items())]
+    draft["business_purpose"] = f"{po.get('title') or ''} ({po.get('reference')})".strip()
+    notes[:] = [n.replace("Accounts, fund type, purpose and", "Fund type and")
+                 .replace("Write the business purpose and answer", "Answer") for n in notes]
+    notes.insert(0, "Accounts and tax codes taken from the PO")
+    ccy = po.get("currency") or currency
+    if match["status"] == "matched":
+        notes.insert(0, f"Raised against PO {label} ({po.get('reference')}): {ccy} {gross:,.2f} of "
+                        f"{ccy} {match['remaining']:,.2f} left. "
+                        "Finance Approval only, as the spend was approved on the PR. The entity's Finance Executive submits it")
+    else:
+        notes.insert(0, f"{match['message']}: this bill goes through the full approval route")
+    return {"id": po["id"], "label": label, "reference": po.get("reference"), "status": match["status"],
+            "remaining": match["remaining"], "currency": ccy, "message": match["message"]}

@@ -52,6 +52,7 @@
         <td style="text-align:right;white-space:nowrap">{% if r.total_amount %}{{ money(r.currency, r.total_amount) }}{% else %}—{% endif %}</td>
         <td style="max-width:320px"><span class="badge badge-{{ lab[1] }}">{{ lab[0] }}</span>
           {% if r.reason %}<div style="font-size:12px;margin-top:4px;color:var(--text-muted)">{{ r.reason }}</div>{% endif %}
+          {% if r.po and r.status in ['ready', 'attention'] %}<div style="font-size:12px;margin-top:4px;color:{{ '#047857' if r.po.status == 'matched' else '#b45309' }}">{% if r.po.status == 'matched' %}Against PO {{ r.po.label }}: {{ money(r.po.currency, r.po.remaining) }} left · finance approval only{% elif r.po.status == 'over' %}Over PO {{ r.po.label }}: only {{ money(r.po.currency, r.po.remaining) }} left · full approval route{% else %}PO {{ r.po.label }}: {{ r.po.message }}{% endif %}</div>{% endif %}
           {% if r.status == 'received' and r.last_error %}<div style="font-size:12px;margin-top:4px;color:#b45309">Will retry: {{ r.last_error }}</div>{% endif %}
           {% if r.status == 'raised' and r.request_id %}<div style="font-size:12px;margin-top:4px"><a href="#" hx-get="/ap/{{ r.request_id }}" hx-target="#main-content" hx-push-url="true">{{ r.request_reference }}</a> · {{ r.handled_by }}</div>{% endif %}
         </td>

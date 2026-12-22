@@ -26,12 +26,25 @@ Gmail (procurement)  ──every minute──▶  APEX /api/ap/inbox/ingest   (o
 4. **Draft bill.** Lines come from the invoice. Accounts, tax code, fund type,
    business purpose, compliance answers, withholding tax and tags are copied
    from the vendor's last bill, and the page lists what was copied.
+   * **Purchase order**: if the vendor has an open PO in the entity (an approved
+     PR), the draft is raised against it, with the PO's accounts and tax codes
+     and the PR's title as business purpose. The PO number printed on the
+     invoice decides which PO; without one, the vendor's only open PO is used.
+     With several open POs and none quoted, APEX doesn't guess: the note asks
+     for the PO to be chosen.
+   * Within what is left on the PO (plus the tolerance), the bill needs Finance
+     Approval only: the inbox row and the email say "against PO …, X left".
+     More than is left → flagged, and it takes the full route. This is how a
+     PR covering several months is billed month by month; the PR closes when
+     the bills in Zoho cover it.
+   * Bills against a PO are submitted by the entity's Finance Executive (or an
+     admin), as on the form.
 5. **Notified.** The entity's Finance Executives (AP → Approvers), or the people
    in `AP_INBOX_NOTIFY`, get an email. *Check and submit* opens the bill form
    filled in, with the invoice beside it.
 6. **A person submits.** They check the draft, confirm the business purpose,
    pick the 1st approver and submit. The normal route runs (Reviewer → 1st
-   Approver → Finance Approval). Only then is the Open Bill created in Zoho. The
+   Approver → Finance Approval; Finance Approval only for a bill within its PO). Only then is the Open Bill created in Zoho. The
    bill's audit trail records the email it came from.
 
 Nothing is submitted for approval or posted to Zoho automatically.
