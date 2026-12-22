@@ -12,8 +12,9 @@ only the flat fields, so every HSPL and HMCL case booked net pay only.
 What HexaFlow sends (Lohan, 2026-12-18):
   * SG: ``CPF``, ``SHG``, ``SDL``, ``AWS`` — AWS is the 13th-month provision
     (AWS_ACCRUAL) on the employer side, sent for every consultant (0.00 when
-    none). It is not statutory: it is kept as ``awsAccrual`` and not booked,
-    because finance has no account for it yet.
+    none). It is not statutory: it is kept as ``awsAccrual`` and, from
+    January 2027, booked to CC – Consultant 13th Month Salary (see
+    payroll_cases._csi_components; Finance, 2026-12-21).
   * MM: ``SSB``, ``INCOME_TAX``, ``SSB_EE_ER`` (the employee SSB share the
     employer bears — employer cost). Income tax also comes in the flat
     ``mtd``; a bucket from statutory[] replaces its flat field (ingest).
@@ -49,7 +50,7 @@ CODES: dict = {
     "SG": {
         **_split("CPF", "epf"), **_one("SDL", "hrdf"),
         **{k: ("shg", "shg") for k in ("CDAC", "ECF", "MBMF", "SINDA", "SHG", "FWL")},
-        # 13th-month provision: kept on the row, not booked (no account yet).
+        # 13th-month provision (not statutory): its own accrual line.
         **_one("AWS", "awsAccrual"), **_one("AWS_ACCRUAL", "awsAccrual"),
     },
     "MM": {
@@ -99,3 +100,42 @@ def statutory_buckets(c: dict, country: str, who: str) -> tuple[dict, list]:
         out[ee_b] = out.get(ee_b, 0.0) + ee
         out[er_b] = out.get(er_b, 0.0) + er
     return {k: round(v, 2) for k, v in out.items()}, problems
+
+
+# The 13th month when it is PAID (end of contract). Until 2026-12-21 HexaFlow
+# put the paid amount inside gross and net with nothing marking it, so APEX
+# costed it a second time. HexaFlow now sends it apart, only in the payout
+# month (Lohan, 2026-12-21):
+#   "aws_payout": {"wage", "employer_cpf", "sdl", "provision_balance"}
+# wage is what was actually paid, before employee CPF; employer_cpf and sdl are
+# the extra the payout adds that month (CPF AW ceiling and SDL cap applied, so
+# sdl is often 0.00), and both are already inside the CPF / SDL statutory[]
+# lines. provision_balance is the AWS accrued to date, this month included,
+# before the payout is taken off. Net stays the full amount paid to the bank.
+_AWS_PAYOUT_FIELDS = (("wage", "wage"), ("employerCpf", "employer_cpf"),
+                      ("sdl", "sdl"), ("provisionBalance", "provision_balance"))
+
+
+def aws_payout(c: dict, country: str, who: str) -> tuple[dict | None, list]:
+    """One consultant's aws_payout → ({wage, employerCpf, sdl,
+    provisionBalance} or None, problems). Absent → (None, [])."""
+    raw = c.get("aws_payout")
+    if raw in (None, "", {}):
+        return None, []
+    if country != "SG":
+        return None, [f"{who}.aws_payout is only for Singapore (the AWS / 13th month)"]
+    if not isinstance(raw, dict):
+        return None, [f"{who}.aws_payout must be an object"]
+    problems: list = []
+    missing = [src for _k, src in _AWS_PAYOUT_FIELDS if raw.get(src) in (None, "")]
+    if missing:
+        problems.append(f"{who}.aws_payout: missing {', '.join(missing)}")
+    out = {k: round(_amount(raw.get(src), f"{who}.aws_payout.{src}", problems), 2)
+           for k, src in _AWS_PAYOUT_FIELDS}
+    negative = [src for k, src in _AWS_PAYOUT_FIELDS if out[k] < 0]
+    if negative:
+        problems.append(f"{who}.aws_payout: negative {', '.join(negative)}")
+    gross = _amount(c.get("gross"), f"{who}.gross", [])
+    if out["wage"] > gross + 0.005:
+        problems.append(f"{who}.aws_payout.wage ({out['wage']:,.2f}) is more than gross ({gross:,.2f})")
+    return out, problems

@@ -133,6 +133,49 @@ The APC/CC expense accounts (2.6.1.x / 2.6.2.x) and 1.6.2 Credit Clients - Reven
 
 Each org maps only its own country's schemes. A scheme from another country (e.g. SDL on a PH run) stops the accrual with an error and nothing is posted.
 
+### HSPL: chart-of-accounts cut-over and the 13th month (Finance and Lohan, 2026-12-21)
+
+**Until December 2026 HSPL is booked by hand.** HSPL's books cost Nokia consultants to Consultancy fees, not to the APC/CC heads. Finance keeps 2026 on that chart, so APEX posts no HSPL cost accrual for periods before 2027-01. Step 3 shows "booked manually by Finance", and the bank file and payment still run through APEX. From January 2027 HSPL uses the APC/CC heads like every other entity, for salary, bonus, CPF, SDL and SHG. Nothing from 2026 is reclassified.
+
+**Monthly 13th month (AWS) provision.** HexaFlow sends `{"code": "AWS", "employer": "<amount>"}` in `statutory[]`. This is (basic + employer CPF + SDL) / 12, already billed to the client. APEX books it as its own line on each consultant's accrual:
+
+| | Account |
+|---|---|
+| DR | CC – Consultant 13th Month Salary |
+| CR | Accrued Consultant Salary |
+
+The account's Zoho ID is still to be confirmed; until it is, an HSPL accrual with AWS refuses. There is no APC version, because Finance says no APC consultant has a 13th month. An APC consultant with AWS therefore refuses too.
+
+**Payout at contract end.** HexaFlow sends a separate field, only in the payout month. Net stays the full amount paid to the bank:
+
+```json
+"aws_payout": {"wage": "...", "employer_cpf": "...", "sdl": "...", "provision_balance": "..."}
+```
+
+- `wage`: the amount actually paid, before employee CPF.
+- `employer_cpf` and `sdl`: the extra the payout adds that month, after the CPF Additional Wage ceiling and the SDL cap.
+- `provision_balance`: the AWS accrued to date, including this month, before the payout is taken off.
+
+A negative or missing value, a wage above gross, or the field on a non-SG run refuses the run (422).
+
+In the accrual journal, all credits stay whole: the bank pays full net and CPF is remitted in full. The payout (wage + employer CPF + SDL) comes off the debits:
+
+- **Salary line:** the wage, then the bonus line if the wage exceeds the salary line. Any remainder (the employee CPF in a payout-only month) comes off the CPF line.
+- **CPF line:** the employer CPF.
+- **SDL line:** the SDL.
+
+The payout is then debited to Accrued Consultant Salary, up to `provision_balance`.
+
+| Payout vs provision | Extra lines |
+|---|---|
+| Equal | none |
+| Paid more (shortfall) | DR CC – Consultant 13th Month Salary (cost of the month) |
+| Paid less (leftover) | DR Accrued Consultant Salary / CR CC – Consultant 13th Month Salary (never to income; a client credit note needs the regional directors and stays outside APEX) |
+
+**Finance must review any shortfall or leftover before the accrual posts.** Step 3 shows the differences and a "Finance: approve 13th month difference" button. The button is not open to arrangers. It records `AWS_DIFF_APPROVED` with the exact figures, so a re-pushed run with other figures needs a fresh review.
+
+The payment is unchanged: DR Accrued Consultant Salary / CR Cash at Bank – SC SGD, for full net.
+
 ### Ingest field names
 
 HexaFlow can send each country's own names. Each internal field takes the first alias present.

@@ -152,7 +152,7 @@ def test_apc_profile_client_gets_no_revenue_accrual(monkeypatch):
 
 
 # ── Account maps for the three new orgs ───────────────────────────────────────
-ALL_COMPONENTS = ("basic", "bonus", "ca_dedn", "epf", "health", "socso_eis", "hrdf", "shg", "mtd")
+ALL_COMPONENTS = ("basic", "bonus", "ca_dedn", "epf", "health", "socso_eis", "hrdf", "shg", "mtd", "aws")
 
 
 @pytest.mark.parametrize("entity", NEW)
@@ -171,7 +171,7 @@ def test_new_entity_account_maps_complete_and_own_org(entity):
     # of another org's ids.
     ids = [*accts["apc"].values(), *accts["cc"].values(), *accts["statutory"].values(),
            accts["payable"], accts["bank"], rev["wip"], rev["revenue"]]
-    prefixes = {i[:10] for i in ids}
+    prefixes = {i[:10] for i in ids if i}   # None: an account still to be created
     assert len(prefixes) == 1
     others = {v["id"] for k, v in ORGS.items() if k != entity}
     assert all(pc._CSI_ACCOUNTS.get(o, {}).get("bank") != accts["bank"] for o in others)

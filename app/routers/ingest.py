@@ -133,6 +133,10 @@ def _feed_statutory(consultants: list, country: str) -> tuple[list, list]:
         who = f"consultants[{ci}] {' '.join(str(c.get('name') or '').split()) or c.get('consultant_id') or '?'}"
         buckets, errs = feed_statutory.statutory_buckets(c, country, who)
         problems += errs
+        payout, errs = feed_statutory.aws_payout(c, country, who)
+        problems += errs
+        if payout:
+            buckets = {**buckets, "awsPayout": payout}
         per.append(buckets)
         any_stat = (any(v for b, v in buckets.items() if b in feed_statutory.BUCKETS)
                     or any(_stat_value(c, b) for b in feed_statutory.BUCKETS))
