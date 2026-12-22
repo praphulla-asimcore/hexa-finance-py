@@ -489,3 +489,37 @@ def email_ap_payment_approval(to: str, name: str, batch: dict, review_url: str) 
         <table style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:20px">{vendors}</table>
         <a href="{review_url}" style="display:inline-block;background:#6366f1;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Review and approve</a>
     """))
+
+
+def email_ap_inbox(to: list, item: dict, title: str, body: str, link: str, button: str) -> None:
+    """An emailed vendor invoice is ready to submit, or needs a person."""
+    import html as _h
+    ccy = item.get("currency") or ""
+    rows = "".join([
+        _row("From", _h.escape(item.get("from_name") or item.get("from_address") or "")),
+        _row("Subject", _h.escape(item.get("subject") or "")),
+        _row("File", _h.escape(item.get("document_name") or "")),
+        *([_row("Entity", _h.escape(item["entity"]))] if item.get("entity") else []),
+        *([_row("Vendor", _h.escape(item["vendor_name"]))] if item.get("vendor_name") else []),
+        *([_row("Invoice", _h.escape(item["invoice_number"]))] if item.get("invoice_number") else []),
+        *([_row("Total", f"{_h.escape(ccy)} {float(item['total_amount']):,.2f}")] if item.get("total_amount") else []),
+    ])
+    _send(to, f"[APEX AP Inbox] {title}: {item.get('vendor_name') or item.get('from_address') or ''} "
+              f"{item.get('invoice_number') or ''}".rstrip(), _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">{_h.escape(title)}</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">{_h.escape(body)}</p>
+        <table style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:20px">{rows}</table>
+        <a href="{link}" style="display:inline-block;background:#6366f1;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">{_h.escape(button)}</a>
+    """))
+
+
+def email_ap_inbox_stale(to: list, mailbox: str, minutes: int, last_error: str = "") -> None:
+    import html as _h
+    _send(to, f"[APEX AP Inbox] Mailbox {mailbox} has not reported for {minutes} minutes", _wrap(f"""
+        <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">Invoices may not be arriving in APEX</h2>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">The Gmail script in {_h.escape(mailbox)} last reported
+        {minutes} minutes ago. Until it runs again, invoices emailed there are not reaching the AP Inbox.
+        Open the script in that mailbox and check its executions and authorisation.</p>
+        {f'<p style="color:#b91c1c;font-size:14px">Last error: {_h.escape(last_error)}</p>' if last_error else ''}
+        <a href="{APP_URL}/ap/inbox">Open the AP Inbox</a>
+    """))

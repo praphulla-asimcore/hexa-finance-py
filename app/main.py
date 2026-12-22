@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.config import PUBLIC_DIR, TEMPLATES_DIR
 from app.deps import try_get_user
-from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments, ap_recurring, ap_pr, ap_approvers
+from app.routers import auth, users, payroll_cases, consultants, accounts, admin, journal_history, pages, statutory, ingest, ap, ap_payments, ap_recurring, ap_pr, ap_approvers, ap_inbox
 from app.jobs import aria_sync, hexaflow_events_sync, ap_daily
 
 # Surface app logs (email send/fail, approval-token errors) in the Vercel
@@ -33,6 +33,7 @@ app.include_router(ap_payments.router)  # before ap: /ap/payments is not an AP r
 app.include_router(ap_recurring.router)  # before ap: /ap/recurring likewise
 app.include_router(ap_pr.router)  # before ap: /ap/pr likewise
 app.include_router(ap_approvers.router)  # before ap: /ap/approvers likewise
+app.include_router(ap_inbox.router)  # before ap: /ap/inbox likewise
 app.include_router(ap.router)
 app.include_router(aria_sync.router)
 app.include_router(ap_daily.router)
@@ -48,7 +49,7 @@ def _ap_tables_missing(request: Request, exc: Exception):
     """The AP module's tables (db/ap_bills.sql) are not in the database yet:
     say so instead of a bare 500."""
     msg = ("The Vendor Bills module is not set up yet: its database tables are missing. "
-           "Run db/ap_bills.sql on the database, then reload.")
+           "Run db/ap_bills.sql (and db/ap_inbox.sql for the AP Inbox) on the database, then reload.")
     logging.getLogger("hexa").error("Missing table or column on %s: %s", request.url.path, exc)
     if not (request.url.path.startswith(("/ap", "/api/ap/", "/api/jobs/ap-daily"))):
         return Response("Internal Server Error", status_code=500)

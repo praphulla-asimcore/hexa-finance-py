@@ -36,6 +36,10 @@ lines / Cr Accounts Payable) with the invoice file attached.
    and reload in place when it changes, so an approval from an email link shows without
    a manual refresh.
 
+## Invoices by email
+Invoices emailed to the procurement mailbox arrive as draft bills in **AP → Inbox**.
+See `docs/ap-email-intake.md`.
+
 ## Roles
 * `ap_preparer` — new invite role: sees only Vendor Bills, and only their own requests.
 * admin / preparer / approver / reviewer can also raise; admin / preparer / approver (finance)
