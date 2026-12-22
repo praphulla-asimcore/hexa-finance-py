@@ -28,7 +28,8 @@
       {% if not pr.vendor_id %}
       <div style="min-width:320px"><label class="label">Vendor ({{ pr.currency }})</label>
         <input class="input" type="search" id="pr-iv-search" list="pr-iv-list" placeholder="Loading vendors…" autocomplete="off" style="width:100%">
-        <datalist id="pr-iv-list"></datalist></div>
+        <datalist id="pr-iv-list"></datalist>
+        <div id="pr-iv-hint" style="font-size:12px;color:var(--text-muted);margin-top:4px"></div></div>
       {% endif %}
       <button class="btn btn-primary btn-sm">{% if pr.status == 'po_failed' %}Retry Zoho PO{% else %}Issue purchase order in Zoho{% endif %}</button>
     </form>
@@ -132,17 +133,36 @@
   let vendors = [];
   const label = v => v.name + (v.currency ? ' · ' + v.currency : '');
   const box = document.getElementById('pr-iv-search');
-  if (box) fetch('/api/ap/vendors?entity={{ pr.entity }}').then(r => r.json()).then(j => {
-    vendors = (j.vendors || []).filter(v => (v.currency || '{{ base_currency }}') === '{{ pr.currency }}');
-    document.getElementById('pr-iv-list').innerHTML = vendors.map(v => `<option value="${label(v).replace(/"/g, '&quot;')}">`).join('');
-    box.placeholder = `Search ${vendors.length} {{ pr.currency }} vendors…`;
-  });
+  // Live from Zoho each time: a vendor just added in Zoho shows after "Reload from Zoho".
+  window.prLoadVendors = async function () {
+    if (!box) return;
+    const hint = document.getElementById('pr-iv-hint');
+    box.placeholder = 'Loading vendors from Zoho…'; hint.textContent = '';
+    try {
+      const r = await fetch('/api/ap/vendors?entity={{ pr.entity }}', {cache: 'no-store'}); const j = await r.json();
+      if (!r.ok) { box.placeholder = 'Zoho unavailable'; hint.textContent = j.error || 'Could not read vendors from Zoho'; return; }
+      const all = j.vendors || [];
+      vendors = all.filter(v => (v.currency || '{{ base_currency }}') === '{{ pr.currency }}');
+      const other = all.filter(v => !vendors.includes(v));
+      document.getElementById('pr-iv-list').innerHTML = vendors.map(v => `<option value="${label(v).replace(/"/g, '&quot;')}">`).join('');
+      box.placeholder = `Search ${vendors.length} {{ pr.currency }} vendors…`;
+      hint.innerHTML = (other.length ? `${other.length} vendor${other.length > 1 ? 's' : ''} in other currencies not shown: the PR was approved in {{ pr.currency }}, so the vendor's currency in Zoho must be {{ pr.currency }}. ` : '')
+        + `Just added the vendor in Zoho? <a href="#" onclick="prLoadVendors();return false">Reload from Zoho</a>`;
+      box._other = other;
+    } catch (e) { box.placeholder = 'Zoho unavailable'; }
+  };
+  prLoadVendors();
   window.prIssue = async function (ev) {
     ev.preventDefault();
     const fd = new FormData();
     if (box) {
       const v = vendors.find(x => label(x) === box.value);
-      if (!v) { alert('Choose a vendor from the list'); return false; }
+      if (!v) {
+        const typed = box.value.trim().toLowerCase(), o = (box._other || []).find(x => typed && x.name.toLowerCase().startsWith(typed.split(' · ')[0]));
+        alert(o ? `${o.name} is set up in Zoho with currency ${o.currency}, but this PR is in {{ pr.currency }}. Change the vendor's currency in Zoho (or raise a new PR in ${o.currency}), then press "Reload from Zoho".`
+                : 'Choose a vendor from the list. If you just added it in Zoho, press "Reload from Zoho" first.');
+        return false;
+      }
       fd.set('vendor_id', v.id);
     }
     if (!confirm('Create and issue the purchase order in Zoho?')) return false;

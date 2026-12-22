@@ -308,29 +308,43 @@ async def attach_journal_document(org_id: str, journal_id: str, file_bytes: byte
     return data
 
 
+def vendor_rows(contacts: list) -> list[dict]:
+    """[{id, name, currency}] for the active vendors among Zoho contacts.
+    Checked here, not only in the request: Zoho ignores contact_type when a
+    filter_by is also sent, and customers then come back as well."""
+    out = []
+    for c in contacts or []:
+        if (c.get("contact_type") or "vendor").lower() != "vendor":
+            continue
+        if (c.get("status") or "active").lower() != "active":
+            continue
+        out.append({"id": c["contact_id"], "name": (c.get("contact_name") or "").strip(),
+                    "currency": (c.get("currency_code") or "").upper()})
+    return sorted(out, key=lambda v: v["name"].lower())
+
+
 async def fetch_vendors(org_id: str) -> list[dict]:
-    """Active vendors of the org: [{id, name, currency}] (AP module)."""
+    """Active vendors of the org: [{id, name, currency}] (AP module). Always
+    live from Zoho, so a vendor just added there shows on the next load."""
     token = await get_access_token()
-    out: list = []
+    contacts: list = []
     page = 1
     async with httpx.AsyncClient(timeout=30) as client:
         while True:
+            # contact_type only: adding filter_by makes Zoho drop the vendor filter.
             resp = await client.get(
                 f"{_zoho_base()}/contacts",
                 headers={"Authorization": f"Zoho-oauthtoken {token}"},
-                params={"organization_id": org_id, "contact_type": "vendor", "filter_by": "Status.Active",
-                        "per_page": 200, "page": page},
+                params={"organization_id": org_id, "contact_type": "vendor", "per_page": 200, "page": page},
             )
             data = resp.json()
             if data.get("code") != 0:
                 raise RuntimeError(f"Zoho vendors error [{data.get('code')}]: {data.get('message')}")
-            for c in data.get("contacts", []):
-                out.append({"id": c["contact_id"], "name": (c.get("contact_name") or "").strip(),
-                            "currency": (c.get("currency_code") or "").upper()})
+            contacts += data.get("contacts", [])
             if not data.get("page_context", {}).get("has_more_page"):
                 break
             page += 1
-    return sorted(out, key=lambda v: v["name"].lower())
+    return vendor_rows(contacts)
 
 
 async def create_bill(org_id: str, payload: dict) -> dict:

@@ -355,3 +355,17 @@ def test_daily_job_reads_what_the_script_left(ienv):
     _ingest(c)
     out = asyncio.run(inbox_router.run_daily(ienv["db"]))
     assert out["inbox_processed"] == 1 and _items(ienv)[0]["status"] == inbox.READY
+
+
+# ─── Zoho vendor list ─────────────────────────────────────────────────────────
+
+def test_vendor_list_keeps_only_active_vendors():
+    from app.services.zoho import vendor_rows
+    contacts = [
+        {"contact_id": "1", "contact_name": "Zeta Supplies", "contact_type": "vendor", "status": "active", "currency_code": "myr"},
+        {"contact_id": "2", "contact_name": "Big Client Bhd", "contact_type": "customer", "status": "active"},
+        {"contact_id": "3", "contact_name": "Old Vendor", "contact_type": "vendor", "status": "inactive"},
+        {"contact_id": "4", "contact_name": "acme", "contact_type": "vendor", "status": "active", "currency_code": "USD"},
+    ]
+    assert vendor_rows(contacts) == [{"id": "4", "name": "acme", "currency": "USD"},
+                                     {"id": "1", "name": "Zeta Supplies", "currency": "MYR"}]
