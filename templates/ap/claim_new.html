@@ -3,7 +3,7 @@
 <div class="pf-screen fade-in apf">
   <div class="apf-head">
     <div>
-      <h1 class="screen-title">New staff claim</h1>
+      <h1 class="screen-title">{% if draft %}Staff claim <span class="badge badge-warning" style="vertical-align:middle">Draft</span>{% else %}New staff claim{% endif %}</h1>
       <p class="screen-subtitle">Business spend an employee paid to several vendors, raised against its approved purchase request. On approval APEX books it in Zoho as a bill to the employee, and it is repaid by bank transfer with the vendor payments.</p>
     </div>
     <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -11,7 +11,13 @@
 
   <form id="cl-form" onsubmit="return clSubmit(event)" novalidate>
     <div id="cl-errors" class="apf-err"></div>
+    {% if draft %}
+    <div class="card" style="padding:12px 16px;margin-bottom:16px;border-left:4px solid #d97706;font-size:13.5px">
+      <b>Your draft</b>, last saved {{ (draft.updated_at or '')[:16]|replace('T',' ') }} UTC. Only you can see it. Finish it and submit, or save it again for later.
+    </div>
+    {% endif %}
     <input type="hidden" name="kind" value="claim">
+    <input type="hidden" name="draft_id" id="cl-draft-id" value="{{ draft.id if draft else '' }}">
     <div class="apf-layout">
       <div>
         <section class="apf-sec">
@@ -70,6 +76,8 @@
           <div id="cl-match" class="apf-pill" style="display:none;margin-top:10px;width:100%;justify-content:center"></div>
           <ul class="apf-check" id="cl-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="cl-submit" type="submit">Submit for approval</button>
+          <button class="btn btn-secondary apf-submit" id="cl-save-draft" type="button" onclick="clSaveDraft()" style="margin-top:8px">Save as draft</button>
+          <div id="cl-draft-msg" style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:6px"></div>
           <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Within what is left on the PR it goes to finance approval only; over it, to the reviewer and 1st approver first. The receipts are merged into one PDF for the approvers and the Zoho bill.</p>
         </section>
       </aside>
@@ -81,6 +89,7 @@
 (function () {
   const S = {payees: [], accounts: [], prs: [], base: '', files: []};
   const PR_PICK = {{ (pr_pick or None) | tojson }}, TOL = {{ po_tol | default(5) }};
+  const DRAFT = {{ (draft or None) | tojson }};
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
@@ -119,7 +128,8 @@
       : '<option value="">No approved purchase request for this entity</option>';
     pr.disabled = !S.prs.length;
     if (PR_PICK && S.prs.some(p => p.id === PR_PICK.id)) pr.value = PR_PICK.id;
-    clAddLine(); clPrPicked();
+    if (!DRAFT) clAddLine();
+    clPrPicked();
   };
 
   window.clPayee = function () {
@@ -206,11 +216,15 @@
   };
   document.addEventListener('change', e => { if (e.target.closest && e.target.closest('#cl-route')) clCheck(); });
 
-  window.clSubmit = async function (ev) {
-    ev.preventDefault();
-    const btn = $('cl-submit'), fd = new FormData(form);
+  function formData() {
+    const fd = new FormData(form);
     fd.set('lines', JSON.stringify(lines()));
     S.files.forEach(f => fd.append('receipts', f, f.name));
+    return fd;
+  }
+  window.clSubmit = async function (ev) {
+    ev.preventDefault();
+    const btn = $('cl-submit'), fd = formData();
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const r = await fetch('/api/ap/requests', {method: 'POST', body: fd});
@@ -222,7 +236,51 @@
     return false;
   };
 
+  // ── Draft: the form as it is, receipts included; nothing is checked or sent for approval ──
+  window.clSaveDraft = async function () {
+    const btn = $('cl-save-draft'), fd = formData();
+    const p = S.prs.find(x => x.id === $('cl-pr').value);
+    const who = $('cl-payee-search').value.replace(/ · [A-Z]{3}$/, '');
+    fd.set('kind_of_draft', 'claim');
+    fd.set('draft_label', [who, p ? p.reference : '', form.business_purpose.value.trim().slice(0, 60)].filter(Boolean).join(' · '));
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/ap/drafts', {method: 'POST', body: fd});
+      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      if (!r.ok) { clErrors(j.errors || [j.error || 'Could not save the draft']); return; }
+      $('cl-draft-id').value = j.id; clErrors([]);
+      $('cl-draft-msg').textContent = 'Draft saved at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '. Find it under AP – Overheads → My drafts.';
+      history.replaceState({}, '', '/ap/claims/new?draft=' + j.id);
+    } finally { btn.disabled = false; btn.textContent = 'Save as draft'; }
+  };
+
+  async function restoreDraft() {
+    const f = DRAFT.fields || {};
+    if (f.entity) { $('cl-entity').value = f.entity; await clLoadEntity(); }
+    const payee = S.payees.find(v => v.id === f.vendor_id);
+    if (payee) { $('cl-payee-search').value = label(payee); clPayee(); }
+    if (f.pr_id && S.prs.some(p => p.id === f.pr_id)) $('cl-pr').value = f.pr_id;
+    form.business_purpose.value = f.business_purpose || '';
+    if (f.exchange_rate) form.exchange_rate.value = f.exchange_rate;
+    for (const l of (f.lines || [])) {
+      const tr = clAddLine();
+      tr.querySelector('.cl-date').value = l.date || ''; tr.querySelector('.cl-merchant').value = l.merchant || '';
+      tr.querySelector('.cl-desc').value = l.description || ''; tr.querySelector('.cl-acct').value = l.account_id || '';
+      tr.querySelector('.cl-amt').value = l.amount || '';
+    }
+    if (!(f.lines || []).length) clAddLine();
+    for (const [i, meta] of (DRAFT.files || []).entries()) {
+      const r = await fetch(`/api/ap/drafts/${DRAFT.id}/files/${i}`);
+      if (r.ok) S.files.push(new File([await r.blob()], meta.name, {type: meta.mime}));
+    }
+    showFiles(); clPrPicked();
+    if (f.reviewer_id && $('cl-reviewer')) $('cl-reviewer').value = f.reviewer_id;
+    if (f.approver_id && $('cl-approver')) $('cl-approver').value = f.approver_id;
+    clTotals();
+  }
+
   clCheck();
-  if (PR_PICK) { $('cl-entity').value = PR_PICK.entity; clLoadEntity(); }
+  if (DRAFT) restoreDraft();
+  else if (PR_PICK) { $('cl-entity').value = PR_PICK.entity; clLoadEntity(); }
 })();
 </script>

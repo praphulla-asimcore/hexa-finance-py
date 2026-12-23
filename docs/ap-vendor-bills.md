@@ -119,10 +119,13 @@ local employees (medical, allowances) go through payroll, not here.
 * **On approval:** a Zoho bill to the employee, one line per receipt, numbered
   `CLAIM-<date>-<code>`, not linked to any PO. It is paid in the AP payment batches
   with the vendor bills (shown as *Staff claim*).
+* **Drafts:** *Save as draft* keeps a half-filled claim, receipts included. It is
+  listed under My drafts on AP – Overheads (marked *Staff claim*) and opens in the
+  claim form. Stored in `ap_drafts` as a bill draft with `fields.kind = 'claim'`.
 * Stored as an AP request with `kind = 'claim'`: no database change.
 
 ## Drafts
-Bills and purchase requests can be saved half-filled with **Save as draft** (under
+Bills, staff claims and purchase requests can be saved half-filled with **Save as draft** (under
 *Submit for approval*) and finished later. A draft keeps everything on the form,
 attached invoice or quotations included, and appears under **My drafts** at the top
 of AP – Overheads (bills) or AP – PR (purchase requests). Only the person who saved
