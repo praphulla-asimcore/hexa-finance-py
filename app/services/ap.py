@@ -15,6 +15,7 @@ approver above the entity's limit.
 Fail loud: anything that would put a wrong or duplicate bill in Zoho is
 refused before it is saved.
 """
+import hashlib
 import re
 from datetime import date, timedelta
 
@@ -49,6 +50,8 @@ PAYABLE_STATUSES = {BILL_CREATED, ADVANCE_APPROVED}
 # Request kinds
 KIND_BILL = "bill"
 KIND_ADVANCE = "advance"    # money paid to a vendor before its invoice (a Zoho vendor payment with no bill)
+KIND_CLAIM = "claim"        # a staff claim: business spend an employee paid, against an approved PR,
+                            # booked as a Zoho bill to the employee's contact and repaid by bank transfer
 
 
 def _r2(x) -> float:
@@ -502,3 +505,66 @@ def check_credit_application(req: dict, picks: list, available: dict) -> tuple[l
     if total > payable_balance(req) + 0.005:
         errors.append(f"That is more than the bill's balance {req['currency']} {payable_balance(req):,.2f}")
     return clean, errors
+
+
+MIN_CLAIM_PURPOSE_CHARS = 10
+
+
+def validate_claim(form: dict, *, vendors: list, accounts: list, today: date,
+                   receipts: list) -> tuple[dict | None, list]:
+    """A staff claim → (clean request fields, errors). form: entity, vendor_id
+    (the employee's Zoho contact, who is repaid), business_purpose, fund_type,
+    exchange_rate, lines [{date, merchant, description, account_id, amount}];
+    receipts: [{data, name, mime}], merged into one PDF later. Booked like a
+    bill: one line per receipt, dated the day of the claim."""
+    errors, lines = [], []
+    for i, ln in enumerate(form.get("lines") or [], 1):
+        merchant = " ".join(str(ln.get("merchant") or "").split())
+        desc = " ".join(str(ln.get("description") or "").split())
+        raw_amt, acct, raw_date = str(ln.get("amount") or "").strip(), str(ln.get("account_id") or ""), str(ln.get("date") or "")
+        if not (merchant or desc or raw_amt or acct or raw_date):
+            continue                                   # empty row left in the form
+        d = _parse_date(raw_date, f"Line {i}: receipt date", errors)
+        if d and d > today:
+            errors.append(f"Line {i}: the receipt date can't be in the future")
+        if not merchant:
+            errors.append(f"Line {i}: who was paid (the shop, airline, hotel…)")
+        lines.append({"account_id": acct, "amount": raw_amt, "receipt_date": d.isoformat() if d else "",
+                      "merchant": merchant, "what": desc,
+                      "description": " · ".join(x for x in ((d.strftime("%d %b %Y") if d else ""), merchant, desc) if x)})
+    if not lines and not errors:
+        errors.append("Add at least one receipt line")
+    if not receipts:
+        errors.append("Attach the receipts (PDF, JPG or PNG)")
+    for r in receipts:
+        if r.get("mime") not in DOC_TYPES:
+            errors.append(f"{r.get('name')}: receipts must be PDF, JPG or PNG")
+        elif len(r.get("data") or b"") > MAX_DOC_BYTES:
+            errors.append(f"{r.get('name')} is larger than 10 MB")
+    purpose = " ".join(str(form.get("business_purpose") or "").split())
+    if len(purpose) < MIN_CLAIM_PURPOSE_CHARS:
+        errors.append("Say what the spend was for")
+    key = hashlib.sha256(b"".join(r.get("data") or b"" for r in receipts)).hexdigest()[:6].upper()
+    renames = {"Choose a vendor from the entity's Zoho vendor list":
+               "Choose who is repaid: the employee's contact in the entity's Zoho (finance adds it once, "
+               "with their bank details)",
+               "Add at least one bill line": "Add at least one receipt line"}
+    clean, more = validate_request(
+        {"entity": form.get("entity"), "vendor_id": form.get("vendor_id"),
+         "invoice_number": f"CLAIM-{today:%Y%m%d}-{key}", "invoice_date": today.isoformat(),
+         "due_date": today.isoformat(), "fund_type": form.get("fund_type"),
+         "business_purpose": "x" * MIN_PURPOSE_CHARS,          # checked above, with the claim's own minimum
+         "contract_on_file": "na", "vendor_registration": "not_required", "exchange_rate": form.get("exchange_rate"),
+         "lines": lines},
+        vendors=vendors, accounts=accounts, today=today,
+        document={"data": b"receipts", "mime": "application/pdf"})    # the receipts are checked above
+    errors += [renames.get(m, m) for m in more if renames.get(m, m) not in errors]
+    if errors:
+        return None, errors
+    by_desc = {l["description"]: l for l in lines}
+    for l in clean["lines"]:
+        src = by_desc.get(l["description"]) or {}
+        l.update(receipt_date=src.get("receipt_date"), merchant=src.get("merchant"), what=src.get("what"))
+    clean.update(kind=KIND_CLAIM, business_purpose=purpose, contract_on_file="na",
+                 vendor_registration="not_required")
+    return clean, []

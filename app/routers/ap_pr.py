@@ -89,7 +89,7 @@ def _public(pr: dict) -> dict:
 
 def _bills_for(db, pr_id: str) -> list:
     return db.from_("ap_requests").select(
-        "id,reference,kind,invoice_number,status,gross_amount,total_amount,currency,zoho_bill_number,pr_id,"
+        "id,reference,kind,vendor_name,invoice_number,status,gross_amount,total_amount,currency,zoho_bill_number,pr_id,"
         "po_match,created_at").eq("pr_id", pr_id).order("created_at").execute().data or []
 
 
@@ -723,6 +723,24 @@ def close_if_fully_billed(db, pr_id: str, by: str) -> None:
 
 
 # ─── For the bill form ────────────────────────────────────────────────────────
+
+@router.get("/api/ap/pr/claimable")
+async def pr_claimable(request: Request, entity: str):
+    """Approved PRs of the entity a staff claim can be raised against, with
+    what is left on each."""
+    get_current_user(request)
+    _org_id(entity)
+    db = _db()
+    rows = [r for r in db.from_("ap_purchase_requests").select(
+        "id,reference,entity,title,currency,total_amount,fund_type,status,business_purpose").eq(
+        "entity", entity.upper()).execute().data or [] if r.get("status") in rules.CLAIMABLE]
+    out = []
+    for pr in rows:
+        billed = rules.billed_against(pr["id"], _bills_for(db, pr["id"]))
+        out.append({k: pr.get(k) for k in ("id", "reference", "title", "currency", "total_amount", "fund_type")}
+                   | {"billed": billed, "remaining": rules.remaining(pr, billed)})
+    return JSONResponse({"prs": sorted(out, key=lambda p: p["reference"], reverse=True)})
+
 
 @router.get("/api/ap/pr/open")
 async def pr_open_list(request: Request, entity: str):

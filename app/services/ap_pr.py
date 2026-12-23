@@ -291,6 +291,24 @@ def match_bill(pr: dict, *, entity: str, vendor_id: str, currency: str, gross: f
                        f"(tolerance {tol:g}%)"}, []
 
 
+CLAIMABLE = (APPROVED, PO_ISSUED, PO_FAILED)     # an approved PR, with or without a PO
+
+
+def match_claim(pr: dict, *, entity: str, currency: str, gross: float, billed: float,
+                tolerance_pct: float | None = None) -> tuple[dict | None, list]:
+    """Check a staff claim against its PR → (match, errors), like a bill
+    against a PO: the PR's vendor and PO don't apply (the employee paid
+    several vendors), but the claim counts against what is left on the PR."""
+    if pr.get("status") not in CLAIMABLE:
+        return None, [f"{pr.get('reference')} is not an approved purchase request with budget left"]
+    match, errors = match_bill({**pr, "status": PO_ISSUED, "vendor_id": None, "zoho_po_number": None},
+                               entity=entity, vendor_id="", currency=currency, gross=gross, billed=billed,
+                               tolerance_pct=tolerance_pct)
+    if match:
+        match["message"] = match["message"].replace("Within PO", "Within PR", 1).replace("Exceeds PO", "Exceeds PR", 1)
+    return match, [e.replace(", the bill in ", ", the claim in ") for e in errors]
+
+
 def bill_needs_final(entity: str, total_base: float, match: dict | None) -> bool:
     """Final approval for a bill: a bill matched to its PO needs only the
     reviewer (if the entity has one); otherwise the amount-based rule."""

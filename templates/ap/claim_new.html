@@ -1,0 +1,228 @@
+{% include "ap/_form_css.html" %}
+
+<div class="pf-screen fade-in apf">
+  <div class="apf-head">
+    <div>
+      <h1 class="screen-title">New staff claim</h1>
+      <p class="screen-subtitle">Business spend an employee paid to several vendors, raised against its approved purchase request. On approval APEX books it in Zoho as a bill to the employee, and it is repaid by bank transfer with the vendor payments.</p>
+    </div>
+    <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
+  </div>
+
+  <form id="cl-form" onsubmit="return clSubmit(event)" novalidate>
+    <div id="cl-errors" class="apf-err"></div>
+    <input type="hidden" name="kind" value="claim">
+    <div class="apf-layout">
+      <div>
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">1</div><div><h3>Who and what for</h3><p>Personal claims of local employees (medical, allowances) go through payroll, not here.</p></div></div>
+          <div class="apf-grid">
+            <div class="apf-field"><label>Entity</label>
+              <select name="entity" id="cl-entity" onchange="clLoadEntity()" required>
+                <option value="">Choose an entity…</option>
+                {% for code, o in orgs.items() %}<option value="{{ code }}">{{ o.name }} ({{ code }})</option>{% endfor %}
+              </select></div>
+            <div class="apf-field"><label>Repaid to (employee)</label>
+              <input type="search" id="cl-payee-search" list="cl-payee-list" placeholder="Choose the entity first" autocomplete="off" disabled oninput="clPayee()" onchange="clPayee()">
+              <datalist id="cl-payee-list"></datalist>
+              <input type="hidden" name="vendor_id" id="cl-payee">
+              <div class="hint" id="cl-payee-hint">The employee's contact in Zoho, with their bank details. Not listed? Ask finance to add them once.</div></div>
+            <div class="apf-field" style="grid-column:1/-1"><label>Purchase request</label>
+              <select name="pr_id" id="cl-pr" onchange="clPrPicked()" disabled><option value="">Choose the entity first</option></select>
+              <div class="hint" id="cl-pr-hint">The approved PR this spend was for. No PR yet? Raise one first.</div></div>
+            <div class="apf-field" id="cl-fx-field" style="display:none"><label>Exchange rate to <span id="cl-base"></span></label>
+              <input type="text" name="exchange_rate" inputmode="decimal" placeholder="e.g. 4.20"></div>
+            <div class="apf-field" style="grid-column:1/-1"><label>What was it for?</label>
+              <textarea name="business_purpose" rows="2" placeholder="e.g. Client visit to Penang, 14–15 Dec: flights, hotel and transport" oninput="clCheck()"></textarea></div>
+            <input type="hidden" name="fund_type" id="cl-fund">
+          </div>
+        </section>
+
+        <section class="apf-sec">
+          <div class="apf-sec-h"><div class="apf-num">2</div><div><h3>Receipts</h3><p>One line per receipt: the date, who was paid and how much.</p></div></div>
+          <table class="apf-lines" id="cl-lines" style="table-layout:fixed">
+            <colgroup><col style="width:150px"><col><col style="width:28%"><col style="width:110px"><col style="width:36px"></colgroup>
+            <thead><tr><th>Date</th><th>Paid to · what for</th><th>Expense account</th><th style="text-align:right">Amount</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <button type="button" class="apf-add" onclick="clAddLine()">+ Add receipt line</button>
+
+          <input type="file" id="cl-files" accept=".pdf,.jpg,.jpeg,.png" multiple hidden>
+          <div class="apf-drop" id="cl-drop" style="margin-top:16px" onclick="document.getElementById('cl-files').click()">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <b>Drop the receipts here, or click to choose</b>
+            <span>PDF, JPG or PNG · several files · up to 10 MB each</span>
+          </div>
+          <div id="cl-file-list"></div>
+        </section>
+
+        {% set rp = 'cl' %}{% include "ap/_route_picker.html" %}
+      </div>
+
+      <aside class="apf-side">
+        <section class="apf-sec">
+          <div class="apf-sec-h" style="margin-bottom:10px"><div><h3>Summary</h3></div></div>
+          <table class="apf-sum">
+            <tr><td>Receipt lines</td><td id="cl-n">0</td></tr>
+            <tr class="muted"><td>Left on the PR</td><td id="cl-left">—</td></tr>
+          </table>
+          <div class="apf-due"><span>To repay</span><b><small id="cl-ccy" style="font-size:13px;color:var(--text-muted);font-weight:600"></small> <span id="cl-total">0.00</span></b></div>
+          <div id="cl-match" class="apf-pill" style="display:none;margin-top:10px;width:100%;justify-content:center"></div>
+          <ul class="apf-check" id="cl-check" style="margin-top:16px"></ul>
+          <button class="btn btn-primary apf-submit" id="cl-submit" type="submit">Submit for approval</button>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Within what is left on the PR it goes to finance approval only; over it, to the reviewer and 1st approver first. The receipts are merged into one PDF for the approvers and the Zoho bill.</p>
+        </section>
+      </aside>
+    </div>
+  </form>
+</div>
+
+<script>
+(function () {
+  const S = {payees: [], accounts: [], prs: [], base: '', files: []};
+  const PR_PICK = {{ (pr_pick or None) | tojson }}, TOL = {{ po_tol | default(5) }};
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const fmt = n => Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const num = v => parseFloat(String(v || '').replace(/,/g, '')) || 0;
+  const form = $('cl-form');
+  const label = v => v.name + (v.currency ? ' · ' + v.currency : '');
+  const today = new Date().toISOString().slice(0, 10);
+
+  window.clErrors = function (errs) {
+    const box = $('cl-errors');
+    box.style.display = errs.length ? 'block' : 'none';
+    box.innerHTML = errs.length ? '<b>Please fix:</b><ul style="margin:6px 0 0 18px">' + errs.map(e => `<li>${esc(e)}</li>`).join('') + '</ul>' : '';
+    if (errs.length) box.scrollIntoView({behavior: 'smooth', block: 'center'});
+  };
+
+  window.clLoadEntity = async function () {
+    const entity = $('cl-entity').value, ps = $('cl-payee-search'), pr = $('cl-pr');
+    ps.disabled = true; ps.value = ''; $('cl-payee').value = ''; pr.disabled = true;
+    pr.innerHTML = '<option value="">Choose the entity first</option>';
+    document.querySelector('#cl-lines tbody').innerHTML = '';
+    apxRouteFill('cl', null);
+    if (!entity) { ps.placeholder = 'Choose the entity first'; clTotals(); return; }
+    ps.placeholder = 'Loading from Zoho…';
+    const [vr, ar, sr, pq] = await Promise.all([fetch('/api/ap/vendors?entity=' + entity), fetch('/api/ap/accounts?entity=' + entity),
+      fetch('/api/ap/setup?entity=' + entity), fetch('/api/ap/pr/claimable?entity=' + entity)]);
+    const vj = await vr.json(), aj = await ar.json(), sj = sr.ok ? await sr.json() : {}, pj = pq.ok ? await pq.json() : {prs: []};
+    if (!vr.ok || !ar.ok) { clErrors([vj.error || aj.error || 'Could not read Zoho']); ps.placeholder = 'Zoho unavailable'; return; }
+    S.payees = vj.vendors; S.accounts = aj.accounts; S.base = aj.baseCurrency; S.prs = pj.prs || [];
+    $('cl-base').textContent = S.base;
+    apxRouteFill('cl', sj.approvers || null);
+    $('cl-payee-list').innerHTML = S.payees.map(v => `<option value="${esc(label(v))}">`).join('');
+    ps.disabled = false; ps.placeholder = 'Type the employee\'s name';
+    pr.innerHTML = S.prs.length
+      ? '<option value="">Choose the purchase request…</option>' + S.prs.map(p =>
+          `<option value="${esc(p.id)}">${esc(p.reference)} · ${esc(p.title)} · ${esc(p.currency)} ${fmt(p.remaining)} left</option>`).join('')
+      : '<option value="">No approved purchase request for this entity</option>';
+    pr.disabled = !S.prs.length;
+    if (PR_PICK && S.prs.some(p => p.id === PR_PICK.id)) pr.value = PR_PICK.id;
+    clAddLine(); clPrPicked();
+  };
+
+  window.clPayee = function () {
+    const v = S.payees.find(x => label(x) === $('cl-payee-search').value);
+    $('cl-payee').value = v ? v.id : '';
+    const ccy = (v && v.currency) || S.base;
+    $('cl-fx-field').style.display = v && ccy !== S.base ? '' : 'none';
+    clTotals();
+  };
+
+  window.clPrPicked = function () {
+    const p = S.prs.find(x => x.id === $('cl-pr').value);
+    $('cl-fund').value = p ? (p.fund_type || '') : '';
+    $('cl-pr-hint').textContent = p ? `${p.currency} ${fmt(p.total_amount)} approved, ${fmt(p.billed)} already billed or claimed, ${fmt(p.remaining)} left.`
+                                    : 'The approved PR this spend was for. No PR yet? Raise one first.';
+    clTotals();
+  };
+
+  window.clAddLine = function () {
+    const opts = '<option value="">Choose account…</option>' + S.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><input type="date" class="cl-date" max="${today}" oninput="clCheck()"></td>
+      <td><input type="text" class="cl-merchant" placeholder="Paid to, e.g. AirAsia" oninput="clCheck()">
+        <input type="text" class="cl-desc" placeholder="What for, e.g. KUL–PEN return flight" style="margin-top:6px"></td>
+      <td><select class="cl-acct" onchange="clCheck()">${opts}</select></td>
+      <td><input type="text" class="cl-amt num" inputmode="decimal" placeholder="0.00" oninput="clTotals()"></td>
+      <td><button type="button" class="apf-del" title="Remove line" onclick="this.closest('tr').remove();clTotals()">×</button></td>`;
+    document.querySelector('#cl-lines tbody').appendChild(tr);
+    return tr;
+  };
+  function lines() {
+    return [...document.querySelectorAll('#cl-lines tbody tr')].map(tr => ({
+      date: tr.querySelector('.cl-date').value, merchant: tr.querySelector('.cl-merchant').value,
+      description: tr.querySelector('.cl-desc').value, account_id: tr.querySelector('.cl-acct').value,
+      amount: tr.querySelector('.cl-amt').value}))
+      .filter(l => l.date || l.merchant || l.description || l.account_id || l.amount);
+  }
+
+  // ── Receipts ──
+  const drop = $('cl-drop'), fileIn = $('cl-files');
+  ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', ev => addFiles(ev.dataTransfer.files));
+  fileIn.addEventListener('change', () => { addFiles(fileIn.files); fileIn.value = ''; });
+  function addFiles(list) { S.files.push(...[...list]); showFiles(); }
+  window.clRemoveFile = function (i) { S.files.splice(i, 1); showFiles(); };
+  function showFiles() {
+    $('cl-file-list').innerHTML = S.files.map((f, i) => {
+      const big = f.size > 10 * 1024 * 1024;
+      return `<div class="apf-file" style="display:flex;margin-top:8px"><div class="ico">${esc((f.name.split('.').pop() || '').toUpperCase().slice(0, 4))}</div>
+        <div class="meta"><b>${esc(f.name)}</b><span style="${big ? 'color:var(--danger)' : ''}">${(f.size / 1024 / 1024).toFixed(2)} MB${big ? ' — too large, max 10 MB' : ''}</span></div>
+        <button type="button" class="apf-del" title="Remove" onclick="clRemoveFile(${i})">×</button></div>`;
+    }).join('');
+    clCheck();
+  }
+
+  // ── Totals, PR match, checklist ──
+  window.clTotals = function () {
+    const total = lines().reduce((s, l) => s + num(l.amount), 0);
+    const p = S.prs.find(x => x.id === $('cl-pr').value);
+    $('cl-total').textContent = fmt(total); $('cl-n').textContent = lines().length;
+    $('cl-ccy').textContent = p ? p.currency : S.base;
+    $('cl-left').textContent = p ? p.currency + ' ' + fmt(p.remaining) : '—';
+    const m = $('cl-match');
+    if (p && total > 0) {
+      const within = total - p.remaining <= p.total_amount * TOL / 100;
+      m.style.display = 'flex'; m.className = 'apf-pill ' + (within ? 'ok' : 'warn');
+      m.textContent = within ? 'Within the PR: finance approval only' : `Over the PR by ${p.currency} ${fmt(total - p.remaining)}: full approval route`;
+      apxRouteMode('cl', within);
+    } else { m.style.display = 'none'; apxRouteMode('cl', false); }
+    clCheck();
+  };
+  window.clCheck = function () {
+    const ls = lines();
+    const items = [
+      ['Entity and employee', !!($('cl-entity').value && $('cl-payee').value)],
+      ['Purchase request', !!$('cl-pr').value],
+      ['What it was for', form.business_purpose.value.trim().length >= 10],
+      ['Receipt lines complete', ls.length > 0 && ls.every(l => l.date && l.merchant.trim() && l.account_id && num(l.amount) > 0)],
+      ['Receipts attached', S.files.length > 0 && S.files.every(f => f.size <= 10 * 1024 * 1024)],
+      apxRouteCheck('cl'),
+    ];
+    $('cl-check').innerHTML = items.map(([t, ok]) => `<li class="${ok ? 'done' : ''}">${esc(t)}</li>`).join('');
+  };
+  document.addEventListener('change', e => { if (e.target.closest && e.target.closest('#cl-route')) clCheck(); });
+
+  window.clSubmit = async function (ev) {
+    ev.preventDefault();
+    const btn = $('cl-submit'), fd = new FormData(form);
+    fd.set('lines', JSON.stringify(lines()));
+    S.files.forEach(f => fd.append('receipts', f, f.name));
+    btn.disabled = true; btn.textContent = 'Submitting…';
+    try {
+      const r = await fetch('/api/ap/requests', {method: 'POST', body: fd});
+      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      if (!r.ok) { clErrors(j.errors || [j.error || 'Failed']); return false; }
+      htmx.ajax('GET', '/ap/' + j.id, {target: '#main-content'});
+      history.pushState({}, '', '/ap/' + j.id);
+    } finally { btn.disabled = false; btn.textContent = 'Submit for approval'; }
+    return false;
+  };
+
+  clCheck();
+  if (PR_PICK) { $('cl-entity').value = PR_PICK.entity; clLoadEntity(); }
+})();
+</script>

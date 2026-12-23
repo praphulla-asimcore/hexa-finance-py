@@ -41,6 +41,8 @@
     <table class="bene-table">
       {% if req.kind == 'advance' %}
       <tr><td style="width:200px;color:var(--text-muted)">Advance</td><td><span class="badge badge-info">Advance payment</span> against {{ req.invoice_number }}, needed by {{ (req.due_date or '')[:10] }} — paid as a Zoho vendor payment with no bill; apply it to the vendor's bill when the invoice comes</td></tr>
+      {% elif req.kind == 'claim' %}
+      <tr><td style="width:200px;color:var(--text-muted)">Staff claim</td><td><span class="badge badge-info">Staff claim</span> repaid to {{ req.vendor_name }} by bank transfer · {{ req.lines|length }} receipt line(s) · receipts in the attached PDF ({{ req.invoice_number }})</td></tr>
       {% else %}
       <tr><td style="width:200px;color:var(--text-muted)">Vendor invoice</td><td>{{ req.invoice_number }} dated {{ (req.invoice_date or '')[:10] }}, due {{ (req.due_date or '')[:10] }}</td></tr>
       {% endif %}
@@ -49,20 +51,22 @@
       {% if req.wht_amount %}<tr><td style="color:var(--text-muted)">Withholding tax</td><td>{{ req.wht_label }} − {{ money(req.currency, req.wht_amount) }} → {{ req.wht_account_name }}</td></tr>{% endif %}
       {% endif %}
       {% if req.tags %}<tr><td style="color:var(--text-muted)">Reporting tags</td><td>{% for t in req.tags %}{{ t.tag_name }}: {{ t.option_name }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
-      <tr><td style="color:var(--text-muted)">Due to vendor</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
+      <tr><td style="color:var(--text-muted)">{% if req.kind == 'claim' %}To repay{% else %}Due to vendor{% endif %}</td><td><b>{{ money(req.currency, req.total_amount) }}</b>
         {% if req.exchange_rate %} · rate {{ req.exchange_rate }} → {{ money(base_currency, req.total_base) }}{% endif %}</td></tr>
       {% if req.amount_paid %}<tr><td style="color:var(--text-muted)">Paid or settled</td><td>{{ money(req.currency, req.amount_paid) }} · balance <b>{{ money(req.currency, balance) }}</b></td></tr>{% endif %}
-      {% if req.amount_check %}{% set ck = req.amount_check %}
+      {% if req.amount_check and req.kind != 'claim' %}{% set ck = req.amount_check %}
       <tr><td style="color:var(--text-muted)">Invoice check</td><td><span class="badge badge-{% if ck.status == 'match' %}success{% elif ck.status == 'mismatch' %}danger{% else %}warning{% endif %}">{{ ck.status }}</span> {{ ck.message }}</td></tr>{% endif %}
-      {% if req.pr_id %}<tr><td style="color:var(--text-muted)">Purchase order</td><td>
+      {% if req.pr_id %}<tr><td style="color:var(--text-muted)">{% if req.kind == 'claim' %}Purchase request{% else %}Purchase order{% endif %}</td><td>
         <a href="#" hx-get="/ap/pr/{{ req.pr_id }}" hx-target="#main-content" hx-push-url="true">{{ req.pr_reference }}</a>
         {% if req.po_match %} · <span class="badge badge-{% if req.po_match.status == 'matched' %}success{% else %}danger{% endif %}">{{ req.po_match.status }}</span> {{ req.po_match.message }}{% endif %}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Fund type</td><td>{{ fund_types.get(req.fund_type, req.fund_type) }}</td></tr>
       <tr><td style="color:var(--text-muted)">Business purpose</td><td>{{ req.business_purpose }}</td></tr>
+      {% if req.kind != 'claim' %}
       <tr><td style="color:var(--text-muted)">Contract on file</td><td>{{ req.contract_on_file }}</td></tr>
       <tr><td style="color:var(--text-muted)">Vendor registration form</td><td>{{ req.vendor_registration }}</td></tr>
+      {% endif %}
       <tr><td style="color:var(--text-muted)">Approval route</td><td>
-        {% if req.approval_route %}{% for st in route %}{{ st.label }}{% if st.step != 'finance' %}: {{ st.who }}{% endif %}{% if not loop.last %} → {% endif %}{% endfor %}{% if req.approval_route.steps == ['finance'] %} (matched to an approved PO){% endif %}
+        {% if req.approval_route %}{% for st in route %}{{ st.label }}{% if st.step != 'finance' %}: {{ st.who }}{% endif %}{% if not loop.last %} → {% endif %}{% endfor %}{% if req.approval_route.steps == ['finance'] %} ({% if req.kind == 'claim' %}within its approved PR{% else %}matched to an approved PO{% endif %}){% endif %}
         {% elif req.needs_final %}Reviewer, then final approver{% elif req.po_match and req.po_match.status == 'matched' %}Reviewer only (matched to an approved PO){% else %}Reviewer only (within the entity's limit){% endif %}</td></tr>
       <tr><td style="color:var(--text-muted)">Prepared by</td><td>{{ req.prepared_by_name }}</td></tr>
       {% if req.reviewer_name %}<tr><td style="color:var(--text-muted)">Reviewed by</td><td>{{ req.reviewer_name }} · {{ (req.reviewed_at or '')[:16].replace('T',' ') }}</td></tr>{% endif %}
@@ -72,12 +76,12 @@
       {% if req.payment_batch_ref %}<tr><td style="color:var(--text-muted)">Payment</td><td>{% if req.status == 'paid' %}Paid {{ (req.paid_at or '')[:10] }} · {% else %}Scheduled · {% endif %}
         {% if user.role in ['admin','preparer','approver'] %}<a href="#" hx-get="/ap/payments/{{ req.payment_batch_id }}" hx-target="#main-content" hx-push-url="true">{{ req.payment_batch_ref }}</a>{% else %}{{ req.payment_batch_ref }}{% endif %}</td></tr>{% endif %}
       {% if req.recurring_id %}<tr><td style="color:var(--text-muted)">Recurring</td><td>Raised by a monthly template · <a href="#" hx-get="/ap/recurring" hx-target="#main-content" hx-push-url="true">Recurring bills</a></td></tr>{% endif %}
-      <tr><td style="color:var(--text-muted)">Invoice file</td><td><a href="/api/ap/requests/{{ req.id }}/invoice" target="_blank">{{ req.document_name }}</a></td></tr>
+      <tr><td style="color:var(--text-muted)">{% if req.kind == 'claim' %}Receipts{% else %}Invoice file{% endif %}</td><td><a href="/api/ap/requests/{{ req.id }}/invoice" target="_blank">{{ req.document_name }}</a></td></tr>
     </table>
   </div>
 
   <div class="card" style="margin-bottom:16px">
-    <h3 style="margin:0 0 8px">{% if req.kind == 'advance' %}Amount{% else %}Bill lines{% endif %}</h3>
+    <h3 style="margin:0 0 8px">{% if req.kind == 'advance' %}Amount{% elif req.kind == 'claim' %}Receipt lines{% else %}Bill lines{% endif %}</h3>
     <table class="bene-table">
       <thead><tr><th>Account</th><th>Description</th><th>Tax</th><th style="text-align:right">Amount</th></tr></thead>
       <tbody>{% for l in req.lines %}
