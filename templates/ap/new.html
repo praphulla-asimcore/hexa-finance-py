@@ -3,7 +3,7 @@
 <div class="pf-screen fade-in apf">
   <div class="apf-head">
     <div>
-      <h1 class="screen-title">{% if inbox %}Vendor bill from email{% else %}New vendor bill{% endif %}</h1>
+      <h1 class="screen-title">{% if draft %}Vendor bill <span class="badge badge-warning" style="vertical-align:middle">Draft</span>{% elif inbox %}Vendor bill from email{% else %}New vendor bill{% endif %}</h1>
       <p class="screen-subtitle">Fill in the sections, check the summary on the right, then submit. After approval APEX creates the Open Bill in the entity's Zoho Books.</p>
     </div>
     <button class="btn btn-secondary" hx-get="/ap" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -11,6 +11,11 @@
 
   <form id="ap-form" onsubmit="return apSubmit(event)" novalidate>
     <div id="ap-errors" class="apf-err"></div>
+    {% if draft %}
+    <div class="card" style="padding:12px 16px;margin-bottom:16px;border-left:4px solid #d97706;font-size:13.5px">
+      <b>Your draft</b>, last saved {{ (draft.updated_at or '')[:16]|replace('T',' ') }} UTC. Only you can see it. Finish it and submit, or save it again for later.
+    </div>
+    {% endif %}
     {% if inbox %}
     <div class="card" style="padding:14px 18px;margin-bottom:16px;border-left:4px solid var(--primary, #6366f1)">
       <b>Prepared by APEX from the email "{{ inbox.subject }}"</b>{% if inbox.from %} from {{ inbox.from }}{% endif %}.
@@ -48,7 +53,7 @@
             <button type="button" class="btn btn-primary btn-sm" id="ap-read" onclick="apRead()">✨ Read invoice and fill in</button>
             <span id="ap-read-msg" class="apf-pill">Choose the entity and attach the invoice, then let APEX fill in the form</span>
           </div>
-          {% if prefill and not inbox %}<p style="font-size:12.5px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }}: leave this empty to reuse its file ({{ prefill.document_name }}).</p>{% endif %}
+          {% if resubmit %}<p style="font-size:12.5px;color:var(--text-muted);margin-top:10px">Resubmitting {{ prefill.reference }}: leave this empty to reuse its file ({{ prefill.document_name }}).</p>{% endif %}
         </section>
 
         <!-- 3. Vendor & invoice -->
@@ -118,14 +123,15 @@
         </section>
         {% set rp = 'ap' %}{% include "ap/_route_picker.html" %}
         {% if inbox %}<input type="hidden" name="inbox_id" value="{{ inbox.id }}">
-        {% elif prefill %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
+        {% elif resubmit %}<input type="hidden" name="resubmit_of" value="{{ prefill.id }}">{% endif %}
+        <input type="hidden" name="draft_id" id="ap-draft-id" value="{{ draft.id if draft else '' }}">
       </div>
 
       <!-- Side: preview, summary, checklist -->
       <aside class="apf-side">
         <section class="apf-sec">
           <div class="apf-sec-h" style="margin-bottom:12px"><div><h3>Document</h3></div></div>
-          <div class="apf-preview" id="ap-preview">{% if inbox %}<iframe src="/api/ap/inbox/{{ inbox.id }}/file"></iframe>{% elif prefill %}<iframe src="/api/ap/requests/{{ prefill.id }}/invoice"></iframe>{% else %}No file attached yet{% endif %}</div>
+          <div class="apf-preview" id="ap-preview">{% if inbox %}<iframe src="/api/ap/inbox/{{ inbox.id }}/file"></iframe>{% elif resubmit %}<iframe src="/api/ap/requests/{{ prefill.id }}/invoice"></iframe>{% else %}No file attached yet{% endif %}</div>
         </section>
         <section class="apf-sec">
           <div class="apf-sec-h" style="margin-bottom:10px"><div><h3>Summary</h3></div></div>
@@ -140,6 +146,8 @@
           <div id="ap-po-match" class="apf-pill" style="display:none;margin-top:10px;width:100%;justify-content:center"></div>
           <ul class="apf-check" id="ap-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="ap-submit" type="submit">Submit for approval</button>
+          <button class="btn btn-secondary apf-submit" id="ap-save-draft" type="button" onclick="apSaveDraft()" style="margin-top:8px">Save as draft</button>
+          <div id="ap-draft-msg" style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:6px"></div>
           <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you choose, then finance approval. A bill within its PO goes to finance only.</p>
         </section>
       </aside>
@@ -385,7 +393,7 @@
     const purpose = form.business_purpose.value.trim().replace(/\s+/g, ' ').length;
     const c = $('ap-purpose-count'); c.textContent = `${purpose} / 30`; c.className = 'apf-count' + (purpose >= 30 ? ' ok' : '');
     const items = [
-      ['Document attached', !!fileIn.files[0] || {{ 'true' if prefill else 'false' }}],
+      ['Document attached', !!fileIn.files[0] || {{ 'true' if (resubmit or inbox) else 'false' }}],
       ['Entity and vendor', !!$('ap-vendor').value],
       [adv ? 'Quotation / PO number' : 'Invoice number', !!form.invoice_number.value.trim()],
       [adv ? 'Needed-by date' : 'Invoice and due dates', adv ? !!form.due_date.value : !!(form.invoice_date.value && form.due_date.value)],
@@ -412,10 +420,7 @@
 
   window.apSubmit = async function (ev) {
     ev.preventDefault();
-    const btn = $('ap-submit'), fd = new FormData(form);
-    if (!fileIn.files[0]) fd.delete('document');
-    fd.set('lines', JSON.stringify(isAdv() ? [] : lines().map(({_rate, ...l}) => l)));
-    fd.set('tags', JSON.stringify(isAdv() ? [] : [...document.querySelectorAll('.ap-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
+    const btn = $('ap-submit'), fd = formData();
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const r = await fetch('/api/ap/requests', {method: 'POST', body: fd});
@@ -427,11 +432,41 @@
     return false;
   };
 
+  // ── Draft: the form as it is, kept for later; nothing is checked or sent for approval ──
+  function formData() {
+    const fd = new FormData(form);
+    if (!fileIn.files[0]) fd.delete('document');
+    fd.set('lines', JSON.stringify(isAdv() ? [] : lines().map(({_rate, ...l}) => l)));
+    fd.set('tags', JSON.stringify(isAdv() ? [] : [...document.querySelectorAll('.ap-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
+    return fd;
+  }
+  window.apSaveDraft = async function () {
+    const btn = $('ap-save-draft'), fd = formData();
+    const vendor = $('ap-vendor-search').value.replace(/ · [A-Z]{3}$/, '');
+    fd.set('kind_of_draft', 'bill');
+    fd.set('draft_label', [vendor, form.invoice_number.value.trim()].filter(Boolean).join(' · ') || (EMAIL_DOC ? EMAIL_DOC.name : ''));
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/ap/drafts', {method: 'POST', body: fd});
+      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      if (!r.ok) { apErrors(j.errors || [j.error || 'Could not save the draft']); return; }
+      $('ap-draft-id').value = j.id; apErrors([]);
+      $('ap-draft-msg').textContent = 'Draft saved at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '. Find it under AP – Overheads → My drafts.';
+      history.replaceState({}, '', '/ap/new?draft=' + j.id);
+    } finally { btn.disabled = false; btn.textContent = 'Save as draft'; }
+  };
+
   apCheck();
   if (EMAIL_DOC) showEmailDoc();
   {% if prefill %}
   (async function () {
     const p = {{ prefill | tojson }};
+    {% if draft and draft.files %}
+    try {     // the draft's own file goes back in the file box, as if just chosen
+      const meta = {{ draft.files[0] | tojson }}, b = await (await fetch('/api/ap/drafts/{{ draft.id }}/files/0')).blob();
+      const dt = new DataTransfer(); dt.items.add(new File([b], meta.name, {type: meta.mime || b.type})); fileIn.files = dt.files; apFile();
+    } catch (e) { apErrors(['The draft\'s file could not be loaded: attach it again']); }
+    {% endif %}
     if (p.kind === 'advance') { form.querySelector('input[name="kind"][value="advance"]').checked = true; apKind(); form.amount.value = p.total_amount; }
     $('ap-entity').value = p.entity;
     await apLoadEntity();
@@ -442,7 +477,8 @@
     if (p.pr_id) { apFillPOs(); $('ap-pr').value = p.pr_id; }
     if (p.wht_code) $('ap-wht').value = p.wht_code;
     for (const t of p.tags || []) { const sel = document.querySelector(`.ap-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
-    if (p.kind !== 'advance') {
+    if (p.approver_id && $('ap-approver')) $('ap-approver').value = p.approver_id;
+    if (p.kind !== 'advance' && (p.lines || []).length) {
       document.querySelector('#ap-lines tbody').innerHTML = '';
       for (const l of p.lines) {
         const tr = apAddLine();

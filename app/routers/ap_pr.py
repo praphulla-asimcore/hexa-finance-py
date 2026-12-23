@@ -124,7 +124,9 @@ async def pr_list(request: Request, status: str = ""):
     user = get_current_user(request)
     db = _db()
     rows = list_rows(db, user, status)
+    from app.routers import ap_drafts
     return _render(request, "pr_list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
+                                        "drafts": ap_drafts.my_drafts(db, user, "pr"), "draft_kind": "pr",
                                         "live_url": f"/api/ap/live?what=prs&status={status}",
                                         "live_page": f"/ap/pr?status={status}" if status else "/ap/pr"})
 
@@ -183,15 +185,21 @@ async def pr_export(request: Request, status: str = ""):
 
 
 @router.get("/ap/pr/new")
-async def pr_new(request: Request):
+async def pr_new(request: Request, draft: str = ""):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise purchase requests")
+    draft_ctx = None
+    if draft:
+        from app.routers import ap_drafts
+        d = ap_drafts.get_draft(_db(), draft, user, "pr")
+        draft_ctx = {"id": d["id"], "label": d.get("label") or "", "fields": ap_drafts.fields_of(d),
+                     "files": ap_drafts.files_meta(d), "updated_at": d.get("updated_at") or d.get("created_at")}
     bands = sorted(((float(a), int(n)) for a, n in AP_PR_QUOTE_BANDS), key=lambda b: b[0])
     currencies = sorted({get_entity_currency(c) for c in ORGS} | {"USD", "EUR", "GBP", "SGD", "MYR", "AUD"})
     return _render(request, "pr_new", {"user": user, "orgs": ORGS, "quote_bands": bands,
                                        "base_by_entity": {c: get_entity_currency(c) for c in ORGS},
-                                       "currencies": currencies})
+                                       "currencies": currencies, "draft": draft_ctx})
 
 
 @router.get("/ap/pr/{pr_id}")
@@ -313,6 +321,8 @@ async def pr_create(request: Request):
            {"total": clean["total_amount"], "currency": clean["currency"], "needsFinal": clean["needs_final"],
             "quotes": len(docs), "quotesRequired": clean["quotes_required"], "route": route_rules.describe(route)})
     await _start_step(db, pr, role, _who(user))
+    from app.routers import ap_drafts
+    ap_drafts.consume(db, str(form.get("draft_id") or ""), user)
     return JSONResponse({"ok": True, "id": pr["id"], "reference": pr["reference"]})
 
 

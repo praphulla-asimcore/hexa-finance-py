@@ -96,6 +96,17 @@ A rejected or cancelled request can be raised again once ("Edit and resubmit"): 
 form is prefilled, the old invoice file is reused unless a new one is attached, and
 the two requests are linked.
 
+## Drafts
+Bills and purchase requests can be saved half-filled with **Save as draft** (under
+*Submit for approval*) and finished later. A draft keeps everything on the form,
+attached invoice or quotations included, and appears under **My drafts** at the top
+of AP – Overheads (bills) or AP – PR (purchase requests). Only the person who saved
+it sees it. A draft has no reference number, isn't checked, and goes nowhere: it
+is checked and sent for approval only when it is opened and submitted, and is
+then removed. Saving again replaces the draft with what is on the form. An
+invoice from the AP Inbox saved as a draft stays tied to its email. Table:
+`db/ap_drafts.sql`.
+
 ## Advances
 "Advance payment" on the new-request form: vendor, amount, quotation / PO number,
 needed-by date and the quotation file. Approved like a bill (same limits), but no
@@ -134,7 +145,8 @@ overdue, payments to approve and approved batches past their payout date.
 ## Go-live checklist (at the end)
 * Run `db/ap_bills.sql` on the production database (ap_requests, ap_approval_tokens,
   ap_audit_log, ap_payment_batches, ap_vendor_banks, ap_recurring), then
-  `db/ap_approval_routes.sql` (ap_approvers, route columns).
+  `db/ap_approval_routes.sql` (ap_approvers, route columns), and `db/ap_drafts.sql`
+  (drafts; without it *Save as draft* says so and everything else works).
 * Fill in AP → Approvers: Finance Executives, reviewers and 1st approvers per entity
   (nothing can be submitted without them), and the finance approvers.
 * Level of authority: `AP_FINAL_APPROVAL_LIMIT` per entity, `REVIEWER_BY_ENTITY`,

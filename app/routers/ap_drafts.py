@@ -1,0 +1,160 @@
+"""Drafts of vendor bills and purchase requests.
+
+A draft is its owner's half-filled form, kept until they submit or delete it:
+no reference number, no approval, seen by nobody else. "Save as draft" sends
+the form exactly as "Submit" would (all checks are left to the submit); opening
+the draft fills the form in again, files included, and submitting it goes
+through the normal create endpoint with draft_id, which removes the draft.
+"""
+import base64
+import json
+import logging
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+
+from app.deps import get_current_user
+from app.routers import ap as ap_router
+
+logger = logging.getLogger("hexa.ap.drafts")
+router = APIRouter()
+
+TABLE = "ap_drafts"
+KINDS = ("bill", "pr")
+MAX_FILE_BYTES = 10 * 1024 * 1024
+LIST_COLS = "id,kind,owner_id,entity,label,updated_at,created_at"
+# What a form posts that isn't a field to keep.
+_SKIP = {"document", "documents", "draft_id", "kind_of_draft"}
+SETUP_MSG = "Drafts are not set up yet: run db/ap_drafts.sql on the database."
+
+
+def _db():
+    return ap_router._db()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _mine(user: dict, row: dict) -> bool:
+    return str(row.get("owner_id")) == str(user.get("id"))
+
+
+def get_draft(db, draft_id: str, user: dict, kind: str | None = None) -> dict:
+    """The user's own draft, or 404 (someone else's draft doesn't exist for them)."""
+    try:
+        rows = db.from_(TABLE).select("*").eq("id", draft_id).limit(1).execute().data or []
+    except Exception:
+        rows = []
+    if not rows or not _mine(user, rows[0]) or (kind and rows[0]["kind"] != kind):
+        raise HTTPException(404, "Draft not found")
+    return rows[0]
+
+
+def my_drafts(db, user: dict, kind: str) -> list:
+    """The user's drafts of one kind, newest first. [] if the table is missing."""
+    try:
+        rows = db.from_(TABLE).select(LIST_COLS).eq("owner_id", str(user.get("id") or "")).eq("kind", kind) \
+                 .order("updated_at", desc=True).execute().data or []
+    except Exception:
+        return []
+    return sorted(rows, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
+
+
+def consume(db, draft_id: str, user: dict) -> None:
+    """The draft was submitted: remove it. Never fails the submit."""
+    if not draft_id:
+        return
+    try:
+        get_draft(db, draft_id, user)
+        db.from_(TABLE).delete().eq("id", draft_id).execute()
+    except Exception:
+        logger.warning("Draft %s could not be removed after submitting", draft_id)
+
+
+def fields_of(draft: dict) -> dict:
+    f = draft.get("fields") or {}
+    return f if isinstance(f, dict) else {}
+
+
+def files_meta(draft: dict) -> list:
+    return [{"name": d.get("name"), "mime": d.get("mime"), "size": d.get("size")} for d in draft.get("documents") or []]
+
+
+def bill_prefill(draft: dict) -> dict:
+    """The draft in the shape the bill form's prefill reads."""
+    f = fields_of(draft)
+    return {**f, "id": None, "total_amount": f.get("amount") or "", "lines": f.get("lines") or [], "tags": f.get("tags") or []}
+
+
+@router.post("/api/ap/drafts")
+async def save_draft(request: Request):
+    """Create or update a draft from the form as posted."""
+    user = get_current_user(request)
+    if user.get("role") not in ap_router.AP_CREATE_ROLES:
+        return JSONResponse({"errors": ["Your role can't raise AP requests"]}, status_code=403)
+    form = await request.form()
+    kind = str(form.get("kind_of_draft") or "")
+    if kind not in KINDS:
+        return JSONResponse({"errors": ["Unknown kind of draft"]}, status_code=422)
+    fields = {}
+    for k in form.keys():
+        if k in _SKIP:
+            continue
+        v = form.get(k)
+        if isinstance(v, str):
+            fields[k] = v[:20000]
+    for k in ("lines", "tags"):
+        try:
+            v = json.loads(fields.get(k) or "[]")
+            fields[k] = v if isinstance(v, list) else []
+        except ValueError:
+            fields[k] = []
+    docs = []
+    for f in form.getlist("documents" if kind == "pr" else "document"):
+        if getattr(f, "filename", None):
+            data = await f.read()
+            if len(data) > MAX_FILE_BYTES:
+                return JSONResponse({"errors": [f"{f.filename} is over 10 MB"]}, status_code=422)
+            docs.append({"name": f.filename[:255], "mime": (f.content_type or "").lower(), "size": len(data),
+                         "data": base64.b64encode(data).decode()})
+    label = str(form.get("draft_label") or "").strip()[:200]
+    fields.pop("draft_label", None)
+    row = {"kind": kind, "entity": str(fields.get("entity") or "").upper() or None, "label": label,
+           "fields": fields, "documents": docs, "updated_at": _now()}
+    db = _db()
+    draft_id = str(form.get("draft_id") or "")
+    try:
+        if draft_id:
+            get_draft(db, draft_id, user, kind)
+            db.from_(TABLE).update(row).eq("id", draft_id).execute()
+            return JSONResponse({"ok": True, "id": draft_id})
+        created = db.from_(TABLE).insert({**row, "owner_id": str(user.get("id") or ""),
+                                          "owner_email": user.get("email", "")}).execute().data or []
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("AP drafts: saving failed")
+        return JSONResponse({"errors": [SETUP_MSG]}, status_code=503)
+    return JSONResponse({"ok": True, "id": created[0]["id"]})
+
+
+@router.get("/api/ap/drafts/{draft_id}/files/{index}")
+async def draft_file(request: Request, draft_id: str, index: int):
+    user = get_current_user(request)
+    docs = get_draft(_db(), draft_id, user).get("documents") or []
+    if not 0 <= index < len(docs):
+        raise HTTPException(404, "File not found")
+    d = docs[index]
+    return Response(base64.b64decode(d["data"]), media_type=d.get("mime") or "application/octet-stream",
+                    headers={"Content-Disposition": f'inline; filename="{d.get("name") or "file"}"'})
+
+
+@router.post("/api/ap/drafts/{draft_id}/delete")
+async def delete_draft(request: Request, draft_id: str):
+    user = get_current_user(request)
+    db = _db()
+    get_draft(db, draft_id, user)
+    db.from_(TABLE).delete().eq("id", draft_id).execute()
+    return JSONResponse({"ok": True})

@@ -10,7 +10,7 @@
 <div class="pf-screen fade-in apf">
   <div class="apf-head">
     <div>
-      <h1 class="screen-title">New purchase request</h1>
+      <h1 class="screen-title">{% if draft %}Purchase request <span class="badge badge-warning" style="vertical-align:middle">Draft</span>{% else %}New purchase request{% endif %}</h1>
       <p class="screen-subtitle">Ask for approval before buying. Once approved, APEX issues the Purchase Order in the entity's Zoho Books, and the vendor's invoice is later raised against it.</p>
     </div>
     <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -18,6 +18,12 @@
 
   <form id="pr-form" onsubmit="return prSubmit(event)" novalidate>
     <div id="pr-errors" class="apf-err"></div>
+    {% if draft %}
+    <div class="card" style="padding:12px 16px;margin-bottom:16px;border-left:4px solid #d97706;font-size:13.5px">
+      <b>Your draft</b>, last saved {{ (draft.updated_at or '')[:16]|replace('T',' ') }} UTC. Only you can see it. Finish it and submit, or save it again for later.
+    </div>
+    {% endif %}
+    <input type="hidden" name="draft_id" id="pr-draft-id" value="{{ draft.id if draft else '' }}">
     <div class="apf-layout">
       <div>
         <!-- 1. What and why -->
@@ -110,6 +116,8 @@
           <div id="pr-total-base" style="font-size:12px;color:var(--text-muted);text-align:right;margin-top:4px"></div>
           <ul class="apf-check" id="pr-check" style="margin-top:16px"></ul>
           <button class="btn btn-primary apf-submit" id="pr-submit" type="submit">Submit for approval</button>
+          <button class="btn btn-secondary apf-submit" id="pr-save-draft" type="button" onclick="prSaveDraft()" style="margin-top:8px">Save as draft</button>
+          <div id="pr-draft-msg" style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:6px"></div>
           <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you choose, then finance approval. On approval APEX issues the PO in Zoho.</p>
         </section>
       </aside>
@@ -266,13 +274,31 @@
     box.innerHTML = errs.length ? '<b>Please fix:</b><ul style="margin:6px 0 0 18px">' + errs.map(e => `<li>${esc(e)}</li>`).join('') + '</ul>' : '';
     if (errs.length) box.scrollIntoView({behavior: 'smooth', block: 'center'});
   };
-  window.prSubmit = async function (ev) {
-    ev.preventDefault();
-    const btn = $('pr-submit'), fd = new FormData(form);
+  function formData() {
+    const fd = new FormData(form);
     fd.set('currency', ccy());
     fd.set('lines', JSON.stringify(lines().map(({_tr, _tax, ...l}) => l)));
     fd.set('tags', JSON.stringify([...document.querySelectorAll('.pr-tag')].map(t => ({tag_id: t.dataset.tag, option_id: t.value})).filter(t => t.option_id)));
     for (const f of S.files) fd.append('documents', f);
+    return fd;
+  }
+  // ── Draft: the form as it is, kept for later; nothing is checked or sent for approval ──
+  window.prSaveDraft = async function () {
+    const btn = $('pr-save-draft'), fd = formData();
+    fd.set('kind_of_draft', 'pr'); fd.set('draft_label', form.title.value.trim());
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/ap/drafts', {method: 'POST', body: fd});
+      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      if (!r.ok) { prErrors(j.errors || [j.error || 'Could not save the draft']); return; }
+      $('pr-draft-id').value = j.id; prErrors([]);
+      $('pr-draft-msg').textContent = 'Draft saved at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '. Find it under AP – PR → My drafts.';
+      history.replaceState({}, '', '/ap/pr/new?draft=' + j.id);
+    } finally { btn.disabled = false; btn.textContent = 'Save as draft'; }
+  };
+  window.prSubmit = async function (ev) {
+    ev.preventDefault();
+    const btn = $('pr-submit'), fd = formData();
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const r = await fetch('/api/ap/pr', {method: 'POST', body: fd});
@@ -284,5 +310,34 @@
     return false;
   };
   prTotals();
+  {% if draft %}
+  (async function () {      // fill the form in again from the draft
+    const p = {{ draft.fields | tojson }}, files = {{ draft.files | tojson }};
+    if (p.entity) { $('pr-entity').value = p.entity; await prLoadEntity(); }
+    const v = S.vendors.find(x => x.id === p.vendor_id);
+    if (v) { $('pr-vendor-search').value = vLabel(v); $('pr-vendor').value = v.id; prVendorChanged(); }
+    else if (p.currency) { $('pr-ccy').value = p.currency; prCcy(); }
+    for (const k of ['title', 'needed_by', 'fund_type', 'department', 'business_purpose', 'exchange_rate', 'single_source_reason'])
+      if (form[k] && p[k] != null) form[k].value = p[k];
+    if ((p.lines || []).length) {
+      document.querySelector('#pr-lines tbody').innerHTML = '';
+      for (const l of p.lines) {
+        const tr = prAddLine();
+        tr.querySelector('.pr-acct').value = l.account_id || ''; tr.querySelector('.pr-desc').value = l.description || '';
+        tr.querySelector('.pr-qty').value = l.quantity || ''; tr.querySelector('.pr-rate').value = l.rate || '';
+        tr.querySelector('.pr-tax').value = l.tax_id || '';
+      }
+    }
+    for (const t of p.tags || []) { const sel = document.querySelector(`.pr-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
+    if (p.approver_id && $('pr-approver')) $('pr-approver').value = p.approver_id;
+    for (let i = 0; i < files.length; i++) {      // the draft's quotations go back in, as if just attached
+      try { const b = await (await fetch(`/api/ap/drafts/{{ draft.id }}/files/${i}`)).blob();
+            S.files.push(new File([b], files[i].name, {type: files[i].mime || b.type})); }
+      catch (e) { prErrors([`Quotation ${files[i].name} could not be loaded: attach it again`]); }
+    }
+    prShowFiles(S.files.length - 1);
+    prCcy();
+  })();
+  {% endif %}
 })();
 </script>

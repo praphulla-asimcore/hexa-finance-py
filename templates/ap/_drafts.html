@@ -1,0 +1,29 @@
+{# The signed-in user's own drafts (bills or PRs). drafts, draft_kind, status from the list page. #}
+{% if drafts and not status %}
+{% set open_url = '/ap/new?draft=' if draft_kind == 'bill' else '/ap/pr/new?draft=' %}
+<div class="card" style="padding:0;overflow:auto;margin-bottom:16px;border-left:4px solid #d97706">
+  <div style="padding:12px 16px 4px;font-weight:700">My drafts ({{ drafts|length }})
+    <span style="font-weight:400;font-size:12.5px;color:var(--text-muted)"> · only you see these; nothing is sent for approval until you open one and submit it</span></div>
+  <table class="bene-table">
+    <tbody>
+    {% for d in drafts %}
+    <tr class="bene-row" style="cursor:pointer" hx-get="{{ open_url }}{{ d.id }}" hx-target="#main-content" hx-push-url="true">
+      <td style="width:110px"><span class="badge badge-warning">Draft</span></td>
+      <td>{{ d.entity or '—' }}</td>
+      <td><b>{{ d.label or ('Untitled bill' if draft_kind == 'bill' else 'Untitled purchase request') }}</b></td>
+      <td style="color:var(--text-muted);font-size:12.5px;white-space:nowrap">Saved {{ (d.updated_at or d.created_at or '')[:16]|replace('T',' ') }} UTC</td>
+      <td style="text-align:right;width:90px"><button class="btn btn-secondary btn-sm" onclick="event.stopPropagation();apxDeleteDraft('{{ d.id }}')">Delete</button></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<script>
+window.apxDeleteDraft = async function (id) {
+  if (!confirm('Delete this draft? This cannot be undone.')) return;
+  const r = await fetch('/api/ap/drafts/' + id + '/delete', {method: 'POST'});
+  if (!r.ok) { alert('Could not delete the draft'); return; }
+  htmx.ajax('GET', location.pathname + location.search, {target: '#main-content'});
+};
+</script>
+{% endif %}
