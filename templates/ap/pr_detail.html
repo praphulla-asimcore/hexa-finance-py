@@ -10,6 +10,7 @@
       {% if pr.status == 'po_issued' and can_bill %}
       <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
       {% endif %}
+      <a class="btn btn-secondary" href="/api/ap/pr/{{ pr.id }}/pdf" download>Download PDF</a>
       <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
     </div>
   </div>

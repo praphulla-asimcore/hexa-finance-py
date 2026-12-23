@@ -1,6 +1,7 @@
 """Purchase requests: PR → approval → Zoho PO → bill against the PO.
 Run: python -m pytest tests/test_ap_pr.py
 """
+import io
 import json
 import re
 from datetime import date, timedelta
@@ -420,3 +421,21 @@ def test_pr_export_has_the_sheet_columns(penv):
                                   "Department", "Item / Description", "Quantity", "Currency", "Estimated Cost", "Status"]
     assert rows[1][0] == 85 and rows[1][3] == "HCSSB" and rows[1][4] == "Malaysia" and rows[1][6] == "Finance"
     assert rows[1][8] == 12 and rows[1][10] == 12000
+
+
+def test_pr_downloads_as_pdf_with_its_approvals_po_and_bills(penv):
+    from pypdf import PdfReader
+    c = _client()
+    _raise_pr(c, qty="12")
+    pr = penv["db"].tables["ap_purchase_requests"][0]
+    _approve_pr(penv)
+    _bill_against(c, pr["id"], "5000")
+    assert "Download PDF" in c.get(f"/ap/pr/{pr['id']}").text
+    r = c.get(f"/api/ap/pr/{pr['id']}/pdf")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
+    assert r.headers["content-disposition"] == f'attachment; filename="{pr["reference"]}.pdf"'
+    text = " ".join(p.extract_text() for p in PdfReader(io.BytesIO(r.content)).pages)
+    for want in (pr["reference"], "Approved · PO issued", "Laptop", "Ravi Reviewer", "Adam Approver",
+                 "Fiona Finance", "PO-00001", "q1.pdf", "Billed so far", "INV-PO-1", "Audit Trail"):
+        assert want in text, want
+    assert _client(role="ap_preparer", uid="u2").get(f"/api/ap/pr/{pr['id']}/pdf").status_code == 404
