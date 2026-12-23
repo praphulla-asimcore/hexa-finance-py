@@ -1,10 +1,14 @@
-"""Drafts of vendor bills and purchase requests.
+"""Drafts of vendor bills, staff claims and purchase requests.
 
 A draft is its owner's half-filled form, kept until they submit or delete it:
 no reference number, no approval, seen by nobody else. "Save as draft" sends
 the form exactly as "Submit" would (all checks are left to the submit); opening
 the draft fills the form in again, files included, and submitting it goes
 through the normal create endpoint with draft_id, which removes the draft.
+
+Staff claim drafts are stored as kind 'bill' with fields.kind = 'claim' (the
+claim form posts kind=claim), so they need no change to the table's kinds
+and are listed with the bill drafts on AP – Overheads.
 """
 import base64
 import json
@@ -21,11 +25,13 @@ logger = logging.getLogger("hexa.ap.drafts")
 router = APIRouter()
 
 TABLE = "ap_drafts"
-KINDS = ("bill", "pr")
+KINDS = ("bill", "pr", "claim")
+OPEN_URL = {"bill": "/ap/new?draft=", "claim": "/ap/claims/new?draft=", "pr": "/ap/pr/new?draft="}
+FILE_FIELD = {"bill": "document", "claim": "receipts", "pr": "documents"}
 MAX_FILE_BYTES = 10 * 1024 * 1024
-LIST_COLS = "id,kind,owner_id,entity,label,updated_at,created_at"
+LIST_COLS = "id,kind,owner_id,entity,label,fields,updated_at,created_at"
 # What a form posts that isn't a field to keep.
-_SKIP = {"document", "documents", "draft_id", "kind_of_draft"}
+_SKIP = {"document", "documents", "receipts", "draft_id", "kind_of_draft"}
 SETUP_MSG = "Drafts are not set up yet: run db/ap_drafts.sql on the database."
 
 
@@ -41,25 +47,35 @@ def _mine(user: dict, row: dict) -> bool:
     return str(row.get("owner_id")) == str(user.get("id"))
 
 
+def kind_of(row: dict) -> str:
+    """bill, claim or pr: claims are stored as bill drafts with fields.kind = claim."""
+    if row.get("kind") == "bill" and fields_of(row).get("kind") == "claim":
+        return "claim"
+    return row.get("kind") or ""
+
+
 def get_draft(db, draft_id: str, user: dict, kind: str | None = None) -> dict:
     """The user's own draft, or 404 (someone else's draft doesn't exist for them)."""
     try:
         rows = db.from_(TABLE).select("*").eq("id", draft_id).limit(1).execute().data or []
     except Exception:
         rows = []
-    if not rows or not _mine(user, rows[0]) or (kind and rows[0]["kind"] != kind):
+    if not rows or not _mine(user, rows[0]) or (kind and kind_of(rows[0]) != kind):
         raise HTTPException(404, "Draft not found")
     return rows[0]
 
 
 def my_drafts(db, user: dict, kind: str) -> list:
-    """The user's drafts of one kind, newest first. [] if the table is missing."""
+    """The user's drafts of one kind (bill: with their staff claims), newest
+    first, each with the URL that opens it. [] if the table is missing."""
     try:
         rows = db.from_(TABLE).select(LIST_COLS).eq("owner_id", str(user.get("id") or "")).eq("kind", kind) \
                  .order("updated_at", desc=True).execute().data or []
     except Exception:
         return []
-    return sorted(rows, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
+    out = [{**{k: v for k, v in r.items() if k != "fields"}, "what": kind_of(r), "open": OPEN_URL[kind_of(r)] + str(r["id"])}
+           for r in rows]
+    return sorted(out, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
 
 
 def consume(db, draft_id: str, user: dict) -> None:
@@ -111,8 +127,10 @@ async def save_draft(request: Request):
             fields[k] = v if isinstance(v, list) else []
         except ValueError:
             fields[k] = []
+    if kind == "claim":
+        fields["kind"] = "claim"
     docs = []
-    for f in form.getlist("documents" if kind == "pr" else "document"):
+    for f in form.getlist(FILE_FIELD[kind]):
         if getattr(f, "filename", None):
             data = await f.read()
             if len(data) > MAX_FILE_BYTES:
@@ -121,7 +139,7 @@ async def save_draft(request: Request):
                          "data": base64.b64encode(data).decode()})
     label = str(form.get("draft_label") or "").strip()[:200]
     fields.pop("draft_label", None)
-    row = {"kind": kind, "entity": str(fields.get("entity") or "").upper() or None, "label": label,
+    row = {"kind": "bill" if kind == "claim" else kind, "entity": str(fields.get("entity") or "").upper() or None, "label": label,
            "fields": fields, "documents": docs, "updated_at": _now()}
     db = _db()
     draft_id = str(form.get("draft_id") or "")

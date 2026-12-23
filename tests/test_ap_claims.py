@@ -156,3 +156,27 @@ def test_claim_pages_render(cenv):
     assert f'"id": "{pr["id"]}"' in c.get(f"/ap/claims/new?pr={pr['id']}", headers={"HX-Request": "true"}).text
     assert "Raise staff claim" in c.get(f"/ap/pr/{pr['id']}").text
     assert "New staff claim" in c.get("/ap", headers={"HX-Request": "true"}).text
+
+
+def test_claim_saved_as_a_draft_then_submitted(cenv):
+    pr = _approved_pr(cenv)
+    c = _client()
+    data = {"kind_of_draft": "claim", "kind": "claim", "entity": "HCSSB", "vendor_id": "E1", "pr_id": pr["id"],
+            "draft_label": "Praphulla Subedi · Penang", "business_purpose": "", "lines": json.dumps(_lines(100))}
+    r = c.post("/api/ap/drafts", data=data, files=[("receipts", ("flight.pdf", _pdf("AirAsia"), "application/pdf")),
+                                                    ("receipts", ("hotel.png", _png(), "image/png"))])
+    assert r.status_code == 200, r.text
+    d = cenv["db"].tables["ap_drafts"][-1]
+    assert d["kind"] == "bill" and d["fields"]["kind"] == "claim" and [x["name"] for x in d["documents"]] == ["flight.pdf", "hotel.png"]
+    assert not [q for q in cenv["db"].tables.get("ap_requests", []) if q.get("kind") == "claim"]    # nothing sent
+    # Listed with the bill drafts, opening in the claim form; the bill form doesn't take it.
+    page = c.get("/ap").text
+    assert "Staff claim</span>" in page and f"/ap/claims/new?draft={d['id']}" in page
+    form = c.get(f"/ap/claims/new?draft={d['id']}", headers={"HX-Request": "true"}).text
+    assert "Your draft" in form and f'value="{d["id"]}"' in form and "Praphulla Subedi" in form
+    assert c.get(f"/ap/new?draft={d['id']}").status_code == 404
+    assert _client(uid="u2").get(f"/ap/claims/new?draft={d['id']}").status_code == 404
+    assert c.get(f"/api/ap/drafts/{d['id']}/files/1").headers["content-type"] == "image/png"
+    # Submitted: the claim is raised and the draft goes.
+    assert _claim(c, pr["id"], "100", draft_id=d["id"]).status_code == 200
+    assert not cenv["db"].tables["ap_drafts"]

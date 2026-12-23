@@ -6,10 +6,12 @@
       <p class="screen-subtitle">Vendor bills approved in APEX and created as Open Bills in Zoho</p>
     </div>
     {% if user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
+    <div style="display:flex;gap:8px">
     <button class="btn btn-primary" hx-get="/ap/new" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>New vendor bill
     </button>
-    <button class="btn btn-secondary" hx-get="/ap/claims/new" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML" style="margin-left:8px">New staff claim</button>
+    <button class="btn btn-secondary" hx-get="/ap/claims/new" hx-target="#main-content" hx-push-url="true" hx-swap="innerHTML">New staff claim</button>
+    </div>
     {% endif %}
   </div>
 

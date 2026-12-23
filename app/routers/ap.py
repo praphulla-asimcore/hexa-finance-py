@@ -217,18 +217,27 @@ async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str
 
 
 @router.get("/ap/claims/new")
-async def ap_claim_new(request: Request, pr: str = ""):
+async def ap_claim_new(request: Request, pr: str = "", draft: str = ""):
     """A staff claim: business spend an employee paid to several vendors,
-    raised against its approved PR and repaid by bank transfer."""
+    raised against its approved PR and repaid by bank transfer. draft: the
+    user's saved claim draft to finish."""
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise AP requests")
+    draft_ctx = None
+    if draft:
+        from app.routers import ap_drafts
+        d = ap_drafts.get_draft(_db(), draft, user, "claim")
+        draft_ctx = {"id": d["id"], "label": d.get("label") or "", "fields": ap_drafts.fields_of(d),
+                     "files": ap_drafts.files_meta(d), "updated_at": d.get("updated_at") or d.get("created_at")}
+        pr = ""
     pr_pick = None
     if pr:
         rows = _db().from_("ap_purchase_requests").select("id,entity").eq("id", pr).limit(1).execute().data or []
         pr_pick = rows[0] if rows else None
     from app.config import AP_PO_TOLERANCE_PCT
-    return _render(request, "claim_new", {"user": user, "orgs": ORGS, "pr_pick": pr_pick, "po_tol": AP_PO_TOLERANCE_PCT})
+    return _render(request, "claim_new", {"user": user, "orgs": ORGS, "pr_pick": pr_pick, "po_tol": AP_PO_TOLERANCE_PCT,
+                                          "draft": draft_ctx})
 
 
 def _resubmittable(db, request_id: str, user: dict) -> dict:
