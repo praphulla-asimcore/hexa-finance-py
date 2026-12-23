@@ -180,3 +180,37 @@ def test_claim_saved_as_a_draft_then_submitted(cenv):
     # Submitted: the claim is raised and the draft goes.
     assert _claim(c, pr["id"], "100", draft_id=d["id"]).status_code == 200
     assert not cenv["db"].tables["ap_drafts"]
+
+
+def test_pr_for_staff_claims_has_no_po_and_takes_claims(cenv):
+    c = _client()
+    data = {"entity": "HCSSB", "title": "Penang client visit", "payment_mode": "claim", "vendor_id": "V1",   # vendor ignored
+            "currency": "MYR", "needed_by": (date.today() + timedelta(days=10)).isoformat(), "fund_type": "operational",
+            "department": "Finance", "business_purpose": "Flights, hotel and taxis for the Penang client visit next week",
+            "approver_id": "ap1", "lines": json.dumps([{"account_id": "A2", "description": "Travel", "quantity": "1", "rate": "900000"}])}
+    r = c.post("/api/ap/pr", data=data)                       # no quotations, even at an amount that would need them
+    assert r.status_code == 200, r.text
+    pr = cenv["db"].tables["ap_purchase_requests"][-1]
+    assert pr["payment_mode"] == "claim" and pr["vendor_id"] is None and pr["quotes_required"] == 0
+    _approve_pr(cenv)
+    pr = cenv["db"].tables["ap_purchase_requests"][-1]
+    assert pr["status"] == rules.APPROVED and not cenv["pos"]                     # approved, no PO
+    assert rules.status_label(pr)[0] == "Approved — for staff claims"
+    fin = _client("approver", "fin")
+    assert fin.post(f"/api/ap/pr/{pr['id']}/issue-po").status_code == 409
+    page = c.get(f"/ap/pr/{pr['id']}", headers={"HX-Request": "true"}).text
+    assert "Approved for staff claims" in page and "Paid by" in page and "Issue purchase order" not in page
+    assert "Staff claims</span>" in c.get("/ap/pr", headers={"HX-Request": "true"}).text
+    pdf = c.get(f"/api/ap/pr/{pr['id']}/pdf").content
+    text = "".join(p.extract_text() for p in PdfReader(io.BytesIO(pdf)).pages)
+    assert "repaid by staff claims" in text and "Staff claims against this PR" in text
+    # A claim against it, then finance closes it.
+    assert _claim(c, pr["id"], "350").status_code == 200
+    assert "Claimed so far" in c.get(f"/ap/pr/{pr['id']}", headers={"HX-Request": "true"}).text
+    assert fin.post(f"/api/ap/pr/{pr['id']}/close", data={"reason": "Trip done, all claims in"}).status_code == 200
+    assert cenv["db"].tables["ap_purchase_requests"][-1]["status"] == rules.CLOSED
+
+
+def test_ordinary_pr_is_stored_without_payment_mode(cenv):
+    assert _raise_pr(_client()).status_code == 200
+    assert "payment_mode" not in cenv["db"].tables["ap_purchase_requests"][-1]       # works before db/ap_pr_claims.sql

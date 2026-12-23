@@ -103,11 +103,25 @@ def _render(request: Request, name: str, ctx: dict):
 
 # ─── Pages ────────────────────────────────────────────────────────────────────
 
+def _select_prs(db, cols: str, status: str = "", order: bool = False) -> list:
+    """PR rows with payment_mode when the column exists (db/ap_pr_claims.sql),
+    so the list keeps working on a database where it hasn't been added yet."""
+    for extra in (",payment_mode", ""):
+        q = db.from_("ap_purchase_requests").select(cols + extra)
+        if status:
+            q = q.eq("status", status)
+        if order:
+            q = q.order("created_at", desc=True).limit(300)
+        try:
+            return q.execute().data or []
+        except Exception as e:
+            if not extra or "payment_mode" not in str(e):
+                raise
+    return []
+
+
 def list_rows(db, user: dict, status: str = "") -> list:
-    q = db.from_("ap_purchase_requests").select(LIST_COLS)
-    if status:
-        q = q.eq("status", status)
-    return [r for r in (q.order("created_at", desc=True).limit(300).execute().data or [])
+    return [{**r, "label": rules.status_label(r)} for r in _select_prs(db, LIST_COLS, status, order=True)
             if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
 
 
@@ -160,10 +174,8 @@ async def pr_export(request: Request, status: str = ""):
     from openpyxl.styles import Font, PatternFill
     user = get_current_user(request)
     db = _db()
-    q = db.from_("ap_purchase_requests").select(LIST_COLS + ",lines,business_purpose")
-    if status:
-        q = q.eq("status", status)
-    rows = [r for r in q.execute().data or [] if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
+    rows = [r for r in _select_prs(db, LIST_COLS + ",lines,business_purpose", status)
+            if _can_see(user, r) and (status or r["status"] != rules.DELETED)]
     wb = Workbook()
     ws = wb.active
     ws.title = "PR Tracker"
@@ -214,6 +226,7 @@ async def pr_detail(request: Request, pr_id: str):
     billed = rules.billed_against(pr_id, linked)
     return _render(request, "pr_detail", {
         "user": user, "pr": _public(pr), "log": log, "bills": linked, "billed": billed,
+        "pr_lab": rules.status_label(pr), "claim_pr": rules.is_claim_pr(pr),
         "left": rules.remaining(pr, billed), "base_currency": get_entity_currency(pr["entity"]),
         "is_finance": user.get("role") in FINANCE_ROLES, "bill_labels": _bill_labels(),
         "route": route_rules.progress(pr, route_pools(db, pr)),
@@ -274,7 +287,8 @@ async def pr_create(request: Request):
     vendors, accounts, taxes, tag_defs = [], [], [], []
     if org:
         try:
-            vendors = await fetch_vendors(org["id"]) if form.get("vendor_id") else []
+            vendors = (await fetch_vendors(org["id"])
+                       if form.get("vendor_id") and form.get("payment_mode") != rules.PAY_CLAIM else [])
             accounts = await fetch_accounts(org["id"])
         except Exception as e:
             return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]}, status_code=502)
@@ -284,7 +298,7 @@ async def pr_create(request: Request):
                 return JSONResponse({"errors": warn}, status_code=502)
 
     clean, errors = rules.validate_pr(
-        {k: form.get(k) for k in ("entity", "title", "vendor_id", "currency", "needed_by", "fund_type",
+        {k: form.get(k) for k in ("entity", "title", "vendor_id", "payment_mode", "currency", "needed_by", "fund_type",
                                   "department", "business_purpose", "exchange_rate", "single_source_reason")}
         | {"lines": lines, "tags": tags},
         vendors=vendors, accounts=accounts, today=date.today(), documents=docs, taxes=taxes, tags=tag_defs)
@@ -307,6 +321,8 @@ async def pr_create(request: Request):
         "prepared_by_id": str(user.get("id") or ""), "prepared_by_email": user.get("email", ""),
         "prepared_by_name": _who(user),
     }
+    if not rules.is_claim_pr(row):
+        row.pop("payment_mode", None)          # a PO purchase needs no column (works before db/ap_pr_claims.sql)
     created = []
     for attempt in range(3):          # two PRs submitted at once may draw the same number: take the next
         refs = [r["reference"] for r in db.from_("ap_purchase_requests").select("reference").execute().data or []]
@@ -314,7 +330,10 @@ async def pr_create(request: Request):
         try:
             created = db.from_("ap_purchase_requests").insert(row).execute().data or []
             break
-        except Exception:
+        except Exception as e:
+            if "payment_mode" in str(e):
+                return JSONResponse({"errors": ["Purchase requests for staff claims are not set up yet: "
+                                                "run db/ap_pr_claims.sql on the database"]}, status_code=503)
             if attempt == 2:
                 raise
             logger.warning("PR number %s was taken, trying the next one", row["reference"])
@@ -413,8 +432,10 @@ def _summary_html(pr: dict, doc_base: str) -> str:
             f"<tr><td class='k'>PR number</td><td><b>{e(pr['reference'])}</b></td></tr>"
             f"<tr><td class='k'>Entity</td><td>{e(pr.get('entity_name') or pr['entity'])}</td></tr>"
             f"<tr><td class='k'>What</td><td><b>{e(pr['title'])}</b></td></tr>"
-            f"<tr><td class='k'>Vendor</td><td>{e(pr.get('vendor_name') or 'Not chosen yet — finance chooses when issuing the PO')}</td></tr>"
-            f"<tr><td class='k'>Needed by</td><td>{str(pr['needed_by'])[:10]}</td></tr>"
+            + (f"<tr><td class='k'>Paid by</td><td><b>The employee, repaid by staff claims</b> (no purchase order)</td></tr>"
+               if rules.is_claim_pr(pr) else
+               f"<tr><td class='k'>Vendor</td><td>{e(pr.get('vendor_name') or 'Not chosen yet — finance chooses when issuing the PO')}</td></tr>")
+            + f"<tr><td class='k'>Needed by</td><td>{str(pr['needed_by'])[:10]}</td></tr>"
             + (f"<tr><td class='k'>Tax</td><td>{ccy} {float(pr['tax_total']):,.2f}</td></tr>" if pr.get("tax_total") else "")
             + f"<tr><td class='k'>Estimated total</td><td><b>{ccy} {float(pr['total_amount']):,.2f}</b></td></tr>{rate}"
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(pr['fund_type'], pr['fund_type']))}</td></tr>"
@@ -522,6 +543,12 @@ async def pr_approval_action(request: Request, token: str, action: str = Form(""
         upd = {"final_approver_name": who, "approved_at": now}
     db.from_("ap_purchase_requests").update({**upd, "status": rules.APPROVED}).eq("id", pr["id"]).execute()
     pr = {**pr, **upd, "status": rules.APPROVED}
+    if rules.is_claim_pr(pr):
+        _notify(db, pr, "Approved — raise your staff claim",
+                "The spend is approved. Pay the vendors, keep the receipts, then raise a staff claim against this "
+                "PR in APEX to be repaid by bank transfer.")
+        return _page("Approved", "#16a34a", f"<p>{html.escape(pr['reference'])} is approved for staff claims. "
+                                            f"The requester pays and claims it back against this PR.</p>")
     if not pr.get("vendor_id"):
         _notify(db, pr, "Approved — PO to be issued",
                 "The purchase is approved. Finance will choose the vendor and issue the purchase order.")
@@ -589,6 +616,8 @@ async def pr_issue_po(request: Request, pr_id: str, vendor_id: str = Form(""), e
     pr = _get_pr(db, pr_id)
     if pr["status"] not in (rules.APPROVED, rules.PO_FAILED):
         return JSONResponse({"error": "Only an approved PR without a PO can have one issued"}, status_code=409)
+    if rules.is_claim_pr(pr):
+        return JSONResponse({"error": "This PR is paid by staff claims: it has no purchase order"}, status_code=409)
     if not pr.get("vendor_id"):
         try:
             vendors = await fetch_vendors(pr["zoho_org_id"])
@@ -695,8 +724,8 @@ async def pr_close(request: Request, pr_id: str, reason: str = Form("")):
         raise HTTPException(403, "Only finance can close a purchase order")
     db = _db()
     pr = _get_pr(db, pr_id)
-    if pr["status"] != rules.PO_ISSUED:
-        return JSONResponse({"error": "Only an open PO can be closed"}, status_code=409)
+    if pr["status"] != rules.PO_ISSUED and not (rules.is_claim_pr(pr) and pr["status"] == rules.APPROVED):
+        return JSONResponse({"error": "Only an open PO, or an approved PR for staff claims, can be closed"}, status_code=409)
     reason = " ".join((reason or "").split())
     if len(reason) < 5:
         return JSONResponse({"error": "Say why the PO is being closed"}, status_code=422)

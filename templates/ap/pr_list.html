@@ -34,10 +34,10 @@
         <th style="text-align:right">Estimated</th><th>Status</th><th>Zoho PO</th><th>Requested by</th></tr></thead>
       <tbody>
       {% for r in rows %}
-      {% set lab = pr_labels.get(r.status, (r.status, 'neutral')) %}
+      {% set lab = r.label or pr_labels.get(r.status, (r.status, 'neutral')) %}
       <tr class="bene-row" style="cursor:pointer" hx-get="/ap/pr/{{ r.id }}" hx-target="#main-content" hx-push-url="true">
         <td><span class="pf-ref-tag">{{ r.reference }}</span></td>
-        <td>{{ r.entity }}</td><td>{{ r.title }}</td><td>{{ r.vendor_name or '—' }}</td>
+        <td>{{ r.entity }}</td><td>{{ r.title }}</td><td>{% if r.payment_mode == 'claim' %}<span class="badge badge-info">Staff claims</span>{% else %}{{ r.vendor_name or '—' }}{% endif %}</td>
         <td>{{ (r.needed_by or '')[:10] }}</td>
         <td style="text-align:right;white-space:nowrap">{{ money(r.currency, r.total_amount) }}</td>
         <td><span class="badge badge-{{ lab[1] }}">{{ lab[0] }}</span></td>

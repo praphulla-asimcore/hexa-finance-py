@@ -35,6 +35,23 @@ CANCELLED = bills.CANCELLED
 DELETED = bills.DELETED
 PENDING = bills.PENDING_STATUSES
 
+PAY_PO, PAY_CLAIM = "po", "claim"     # how the PR is paid: vendor invoice against a PO, or staff claims
+
+
+def is_claim_pr(pr: dict) -> bool:
+    """A PR paid by the employee and repaid by staff claims: no PO is issued."""
+    return (pr.get("payment_mode") or PAY_PO) == PAY_CLAIM
+
+
+def status_label(pr: dict) -> tuple:
+    if is_claim_pr(pr):
+        if pr.get("status") == APPROVED:
+            return ("Approved — for staff claims", "info")
+        if pr.get("status") == CLOSED:
+            return ("Closed", "neutral")
+    return STATUS_LABELS.get(pr.get("status"), (pr.get("status"), "neutral"))
+
+
 STATUS_LABELS = {
     PENDING_REVIEW: ("Pending reviewer", "warning"),
     PENDING_APPROVAL: ("Pending 1st approver", "warning"),
@@ -91,7 +108,9 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
     tags [{tag_id, option_id}]) + the entity's live Zoho lists → (clean PR, errors).
 
     The vendor is optional (finance can choose it when issuing the PO); without
-    one the requester picks the currency. Amounts: quantity × rate per line,
+    one the requester picks the currency. payment_mode 'claim': the employee
+    pays the vendors and claims it back, so there is no vendor and no PO, and
+    no quotations are required. Amounts: quantity × rate per line,
     plus input tax = total (what approval limits use, in base currency)."""
     errors: list = []
     entity = str(form.get("entity") or "").strip().upper()
@@ -104,7 +123,11 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
     if len(title) < MIN_TITLE_CHARS:
         errors.append("Say in a few words what you want to buy")
 
-    vendor_id = str(form.get("vendor_id") or "").strip()
+    mode = str(form.get("payment_mode") or PAY_PO).strip().lower()
+    if mode not in (PAY_PO, PAY_CLAIM):
+        errors.append("Choose how the purchase will be paid")
+        mode = PAY_PO
+    vendor_id = "" if mode == PAY_CLAIM else str(form.get("vendor_id") or "").strip()
     vendor = next((v for v in vendors if v["id"] == vendor_id), None) if vendor_id else None
     if vendor_id and not vendor:
         errors.append("That vendor is not in the entity's Zoho vendor list")
@@ -198,7 +221,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
             errors.append(f"{d.get('name') or 'A file'}: must be a PDF, JPG or PNG")
         elif len(d["data"]) > MAX_DOC_BYTES:
             errors.append(f"{d.get('name') or 'A file'}: larger than 10 MB")
-    need = quotes_required(total_base, bands)
+    need = 0 if mode == PAY_CLAIM else quotes_required(total_base, bands)
     reason = " ".join(str(form.get("single_source_reason") or "").split())
     if len(docs) < need and len(reason) < MIN_PURPOSE_CHARS:
         errors.append(f"This amount needs {need} quotation{'s' if need > 1 else ''}: attach them, or explain in at "
@@ -209,7 +232,7 @@ def validate_pr(form: dict, *, vendors: list, accounts: list, today: date, docum
     return {
         "entity": entity, "entity_name": org["name"], "zoho_org_id": org["id"],
         "title": title, "business_purpose": purpose, "fund_type": fund_type, "department": department,
-        "needed_by": needed.isoformat(), "currency": currency, "exchange_rate": rate,
+        "needed_by": needed.isoformat(), "currency": currency, "payment_mode": mode, "exchange_rate": rate,
         "vendor_id": vendor["id"] if vendor else None, "vendor_name": vendor["name"] if vendor else None,
         "lines": lines, "tags": chosen_tags, "subtotal": subtotal, "tax_total": tax_total,
         "total_amount": total, "total_base": total_base,

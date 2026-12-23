@@ -109,6 +109,14 @@ local employees (medical, allowances) go through payroll, not here.
   the PR like a bill against a PO: within it (plus `AP_PO_TOLERANCE_PCT`) it needs
   Finance Approval only, over it the full route. The PR's vendor and PO don't apply,
   and the claim must be in the PR's currency.
+* **PRs for staff claims:** on the PR form, *How will this be paid?* →
+  *Paid by employee: staff claim* (`payment_mode = 'claim'`). Such a PR has no
+  vendor, needs no quotations (estimates are optional), and on approval stays
+  *Approved — for staff claims*: no PO is issued (issuing one is refused) and the
+  requester is emailed to pay and claim. Its page shows the approved budget, what
+  has been claimed and what is left; finance closes it when the claims are done
+  (*Close PR (no more claims)*). Needs `db/ap_pr_claims.sql` (one column); ordinary
+  PRs work without it. Claims can still be raised against an ordinary approved PR.
 * **Lines and receipts:** one line per receipt (date, who was paid, what for,
   expense account, amount) and the receipt files (PDF, JPG or PNG, several).
   APEX merges them into one PDF: a Hexa cover listing the lines, then each receipt

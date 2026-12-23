@@ -52,11 +52,17 @@
             <textarea name="business_purpose" rows="3" placeholder="Why it is needed, who it is for, what happens without it"></textarea></div>
         </section>
 
-        <!-- 2. Vendor -->
+        <!-- 2. How it is paid, and the vendor -->
         <section class="apf-sec">
-          <div class="apf-sec-h"><div class="apf-num">2</div><div><h3>Vendor <span style="font-weight:500;color:var(--text-muted);font-size:13px">(optional)</span></h3><p>Leave it empty if you don't know yet: finance chooses the vendor when issuing the PO.</p></div></div>
+          <div class="apf-sec-h"><div class="apf-num">2</div><div><h3>How will this be paid?</h3><p id="pr-pay-note">Leave the vendor empty if you don't know yet: finance chooses it when issuing the PO.</p></div></div>
+          <div class="pr-pay" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px">
+            <label class="pr-pay-opt"><input type="radio" name="payment_mode" value="po" checked onchange="prPayMode()">
+              <span><b>Vendor invoice</b><br><small>APEX issues a purchase order; the vendor's invoice is billed against it.</small></span></label>
+            <label class="pr-pay-opt"><input type="radio" name="payment_mode" value="claim" onchange="prPayMode()">
+              <span><b>Paid by employee: staff claim</b><br><small>You pay the vendors (travel, several small suppliers) and claim it back against this PR. No PO.</small></span></label>
+          </div>
           <div class="apf-grid">
-            <div class="apf-field"><label>Vendor <span id="pr-vendor-ccy"></span></label>
+            <div class="apf-field" id="pr-vendor-box"><label>Vendor <span style="font-weight:500;color:var(--text-muted)">(optional)</span> <span id="pr-vendor-ccy"></span></label>
               <input type="search" id="pr-vendor-search" list="pr-vendor-list" placeholder="Choose the entity first" autocomplete="off" disabled oninput="prVendorPicked()" onchange="prVendorPicked()">
               <datalist id="pr-vendor-list"></datalist>
               <input type="hidden" name="vendor_id" id="pr-vendor">
@@ -65,7 +71,7 @@
               <select name="currency" id="pr-ccy" onchange="prCcy()">
                 {% for c in currencies %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
               </select>
-              <div class="hint">The vendor's currency, once a vendor is chosen</div></div>
+              <div class="hint" id="pr-ccy-hint">The vendor's currency, once a vendor is chosen</div></div>
             <div class="apf-field" id="pr-rate-box" style="display:none"><label id="pr-rate-label">Exchange rate</label>
               <input type="text" name="exchange_rate" id="pr-rate" class="num" inputmode="decimal" placeholder="e.g. 4.4721" oninput="prTotals()">
               <div class="hint">For the approval limit in the entity's currency</div></div>
@@ -74,7 +80,7 @@
 
         <!-- 3. Items -->
         <section class="apf-sec">
-          <div class="apf-sec-h"><div class="apf-num">3</div><div><h3>Items</h3><p>Estimated prices before tax, in <b class="pr-ccy-t">—</b>. These become the PO lines.</p></div></div>
+          <div class="apf-sec-h"><div class="apf-num">3</div><div><h3>Items</h3><p>Estimated prices before tax, in <b class="pr-ccy-t">—</b>. <span id="pr-items-note">These become the PO lines.</span></p></div></div>
           <table class="apf-lines" id="pr-lines">
             <thead><tr><th style="width:24%">Expense account</th><th>Item</th><th style="width:80px;text-align:right">Qty</th><th style="width:120px;text-align:right">Unit price</th><th style="width:140px">Tax</th><th style="width:110px;text-align:right">Amount</th><th style="width:36px"></th></tr></thead>
             <tbody></tbody>
@@ -86,7 +92,7 @@
 
         <!-- 4. Quotations -->
         <section class="apf-sec">
-          <div class="apf-sec-h"><div class="apf-num">4</div><div><h3>Quotations</h3><p>Vendor quotations or proformas: PDF, JPG or PNG, up to 10 MB each, at most 5.</p></div></div>
+          <div class="apf-sec-h"><div class="apf-num">4</div><div><h3 id="pr-quotes-h">Quotations</h3><p id="pr-quotes-note">Vendor quotations or proformas: PDF, JPG or PNG, up to 10 MB each, at most 5.</p></div></div>
           <input type="file" id="pr-doc" accept=".pdf,.jpg,.jpeg,.png" multiple hidden>
           <div class="apf-drop" id="pr-drop" onclick="document.getElementById('pr-doc').click()">
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -162,6 +168,21 @@
     vs.disabled = false; vs.placeholder = `Search ${S.vendors.length} vendors, or leave empty`;
     prVendorChanged(); prAddLine();
   };
+  const isClaim = () => (form.querySelector('input[name=payment_mode]:checked') || {}).value === 'claim';
+  window.prPayMode = function () {
+    const c = isClaim();
+    $('pr-vendor-box').style.display = c ? 'none' : '';
+    if (c && $('pr-vendor').value) { $('pr-vendor').value = ''; $('pr-vendor-search').value = ''; prVendorChanged(); }
+    $('pr-pay-note').textContent = c ? 'You pay the vendors and are repaid by bank transfer once your staff claim, with the receipts, is approved.'
+                                     : "Leave the vendor empty if you don't know yet: finance chooses it when issuing the PO.";
+    $('pr-ccy-hint').textContent = c ? 'The currency the claims will be in' : "The vendor's currency, once a vendor is chosen";
+    $('pr-items-note').textContent = c ? 'The approved budget: staff claims are checked against it.' : 'These become the PO lines.';
+    $('pr-quotes-h').textContent = c ? 'Estimates (optional)' : 'Quotations';
+    $('pr-quotes-note').textContent = c ? 'Fare quotes, hotel rates or other estimates that support the budget: PDF, JPG or PNG, up to 10 MB each, at most 5.'
+                                        : 'Vendor quotations or proformas: PDF, JPG or PNG, up to 10 MB each, at most 5.';
+    document.querySelectorAll('.pr-pay-opt').forEach(l => l.classList.toggle('on', l.querySelector('input').checked));
+    prTotals();
+  };
   window.prVendorPicked = function () {
     const v = S.vendors.find(x => vLabel(x) === $('pr-vendor-search').value);
     $('pr-vendor').value = v ? v.id : ''; prVendorChanged();
@@ -232,7 +253,7 @@
 
   // ── Totals, policy, checklist ──
   function totalBase(total) { const r = num($('pr-rate').value); return $('pr-rate-box').style.display !== 'none' ? (r > 0 ? total * r : null) : total; }
-  function quotesNeeded(base) { let n = 0; for (const [above, q] of BANDS) if (base !== null && base > above) n = Math.max(n, q); return n; }
+  function quotesNeeded(base) { if (isClaim()) return 0; let n = 0; for (const [above, q] of BANDS) if (base !== null && base > above) n = Math.max(n, q); return n; }
   window.prTotals = function () {
     let sub = 0, tax = 0;
     for (const l of lines()) { const a = r2(num(l.quantity) * num(l.rate)); l._tr.querySelector('.pr-amt').textContent = fmt(a); sub += a; tax += r2(a * l._tax / 100); }
@@ -242,7 +263,8 @@
     const need = quotesNeeded(base), have = S.files.length, short = have < need;
     const pol = $('pr-policy');
     pol.className = 'apf-policy' + (short ? ' warn' : '');
-    pol.textContent = !BANDS.length ? 'No minimum number of quotations is set yet (to come with the GLOA). Attach what you have.'
+    pol.textContent = isClaim() ? 'No quotations are required for a staff-claim budget. Attach estimates if you have them.'
+      : !BANDS.length ? 'No minimum number of quotations is set yet (to come with the GLOA). Attach what you have.'
       : need ? `At this amount the policy asks for ${need} quotation${need > 1 ? 's' : ''}: ${have} attached.` + (short ? ' Attach more, or explain below.' : '')
       : 'No quotation is required at this amount, but attach one if you have it.';
     $('pr-reason-box').style.display = short ? '' : 'none';
@@ -309,11 +331,12 @@
     } finally { btn.disabled = false; btn.textContent = 'Submit for approval'; }
     return false;
   };
-  prTotals();
+  prPayMode();
   {% if draft %}
   (async function () {      // fill the form in again from the draft
     const p = {{ draft.fields | tojson }}, files = {{ draft.files | tojson }};
     if (p.entity) { $('pr-entity').value = p.entity; await prLoadEntity(); }
+    if (p.payment_mode === 'claim') { form.querySelector('input[name=payment_mode][value=claim]').checked = true; prPayMode(); }
     const v = S.vendors.find(x => x.id === p.vendor_id);
     if (v) { $('pr-vendor-search').value = vLabel(v); $('pr-vendor').value = v.id; prVendorChanged(); }
     else if (p.currency) { $('pr-ccy').value = p.currency; prCcy(); }
