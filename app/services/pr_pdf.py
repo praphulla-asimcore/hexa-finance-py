@@ -219,6 +219,8 @@ def build_pr_pdf(pr: dict, route: list, bills: list, billed: float, left: float,
     money = lambda n, c=None: f"{c or ccy} {float(n or 0):,.2f}"
     status = str(pr.get("status") or "")
     status_text, tone = STATUS.get(status, (status.replace("_", " ").capitalize(), "none"))
+    if pr.get("payment_mode") == "claim" and status in ("approved", "closed"):
+        status_text = "Approved · for staff claims" if status == "approved" else "Approved · closed"
     ref = pr.get("reference", "")
 
     buf = io.BytesIO()
@@ -251,7 +253,9 @@ def build_pr_pdf(pr: dict, route: list, bills: list, billed: float, left: float,
     story.append(strip)
 
     # ── Request ──
-    rows = [("Vendor", pr.get("vendor_name") or "Not chosen yet"), ("Fund type", fund_label or pr.get("fund_type", ""))]
+    claim_pr = pr.get("payment_mode") == "claim"
+    rows = [("Paid by", "The employee, repaid by staff claims (no purchase order)") if claim_pr
+            else ("Vendor", pr.get("vendor_name") or "Not chosen yet"), ("Fund type", fund_label or pr.get("fund_type", ""))]
     if pr.get("department"):
         rows.append(("Department", pr["department"]))
     rows.append(("Justification", pr.get("business_purpose", "")))
@@ -309,7 +313,22 @@ def build_pr_pdf(pr: dict, route: list, bills: list, billed: float, left: float,
                                          [34 * mm, 66 * mm, 36 * mm, 42 * mm]))
 
     # ── Bills against the PO ──
-    if bills or status in ("po_issued", "closed"):
+    if claim_pr and (bills or status in ("approved", "closed")):
+        crows = [[b.get("reference", ""), b.get("vendor_name") or "",
+                  (bill_labels or {}).get(b.get("status"), (str(b.get("status", "")).replace("_", " ").capitalize(),))[0],
+                  b.get("zoho_bill_number") or "—", money(b.get("gross_amount") or b.get("total_amount"), b.get("currency"))]
+                 for b in bills]
+        blank3 = ["", "", ""]
+        foot = [blank3 + [_p("Approved budget", "cell_m"), _p(money(pr.get("total_amount")), "num")],
+                blank3 + [_p("Claimed so far", "cell_m"), _p(money(billed), "num")],
+                blank3 + [_p("Left on the PR", "cell"), Paragraph(f"<b>{escape(money(left))}</b>", S["num_b"])]]
+        span = None
+        if not crows:
+            crows, span = [[_p("No staff claims raised against this PR yet", "cell_m"), "", "", "", ""]], [("SPAN", (0, 1), (-1, 1))]
+        story += _section("Staff claims against this PR", _grid(["Claim", "Repaid to", "Status", "Zoho bill", "Amount"], crows,
+                                                                [36 * mm, 38 * mm, 40 * mm, 30 * mm, 34 * mm], right=(4,),
+                                                                foot=foot, extra=span))
+    elif bills or status in ("po_issued", "closed"):
         labels = bill_labels or {}
         brows = [[b.get("reference", ""), b.get("invoice_number") or "",
                   labels.get(b.get("status"), (str(b.get("status", "")).replace("_", " ").capitalize(),))[0],

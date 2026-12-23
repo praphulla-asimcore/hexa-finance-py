@@ -1,5 +1,5 @@
 {% macro money(ccy, n) %}{{ ccy }} {{ "{:,.2f}".format(n|float) }}{% endmacro %}
-{% set lab = pr_labels.get(pr.status, (pr.status, 'neutral')) %}
+{% set lab = pr_lab or pr_labels.get(pr.status, (pr.status, 'neutral')) %}
 <div class="pf-screen fade-in">
   <div class="pf-list-header">
     <div>
@@ -11,7 +11,7 @@
       <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
       {% endif %}
       {% if pr.status in ['approved', 'po_issued', 'po_failed'] and user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
-      <button class="btn btn-secondary" hx-get="/ap/claims/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise staff claim</button>
+      <button class="btn {% if claim_pr %}btn-primary{% else %}btn-secondary{% endif %}" hx-get="/ap/claims/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise staff claim</button>
       {% endif %}
       <a class="btn btn-secondary" href="/api/ap/pr/{{ pr.id }}/pdf" download>Download PDF</a>
       <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
@@ -23,7 +23,19 @@
   {% endif %}
   {% include "ap/_route_progress.html" %}
 
-  {% if pr.status in ['approved', 'po_failed'] %}
+  {% if claim_pr and pr.status in ['approved', 'closed'] %}
+  {% if pr.status == 'approved' %}
+  <div class="card" style="border:1px solid #c4b5fd;background:#f5f3ff;margin-bottom:16px">
+    <b>Approved for staff claims.</b> The requester pays the vendors, keeps the receipts, and raises a staff claim against this PR to be repaid by bank transfer. No purchase order is issued.
+  </div>
+  {% endif %}
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px">
+    <div class="card"><div class="label">Approved budget</div><div style="font-size:20px;font-weight:800">{{ money(pr.currency, pr.total_amount) }}</div></div>
+    <div class="card"><div class="label">Claimed so far</div><div style="font-size:20px;font-weight:800">{{ money(pr.currency, billed) }}</div></div>
+    <div class="card"><div class="label">Left on the PR</div><div style="font-size:20px;font-weight:800;color:{% if left < 0 %}var(--danger){% else %}inherit{% endif %}">{{ money(pr.currency, left) }}</div>
+      {% if pr.status == 'closed' %}<div style="font-size:12px;color:var(--text-muted)">Closed: {{ pr.close_reason }}</div>{% endif %}</div>
+  </div>
+  {% elif pr.status in ['approved', 'po_failed'] %}
   <div class="card" style="border:1px solid {% if pr.status == 'po_failed' %}#fca5a5;background:#fef2f2{% else %}#c4b5fd;background:#f5f3ff{% endif %};margin-bottom:16px">
     {% if pr.status == 'po_failed' %}<b>Approved, but Zoho refused the purchase order:</b> {{ pr.zoho_po_error }}
     {% else %}<b>Approved.</b> {% if pr.vendor_id %}The purchase order is ready to issue.{% else %}Choose the vendor to issue the purchase order.{% endif %}{% endif %}
@@ -41,7 +53,7 @@
   </div>
   {% endif %}
 
-  {% if pr.status in ['po_issued', 'closed'] %}
+  {% if pr.status in ['po_issued', 'closed'] and not claim_pr %}
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px">
     <div class="card"><div class="label">Purchase order</div><div style="font-size:20px;font-weight:800">{{ pr.zoho_po_number or '—' }}</div><div style="font-size:12px;color:var(--text-muted)">{{ pr.vendor_name }}</div></div>
     <div class="card"><div class="label">PO total</div><div style="font-size:20px;font-weight:800">{{ money(pr.currency, pr.total_amount) }}</div></div>
@@ -54,7 +66,8 @@
   <div class="card" style="margin-bottom:16px">
     <table class="bene-table">
       <tr><td style="width:200px;color:var(--text-muted)">What</td><td><b>{{ pr.title }}</b></td></tr>
-      <tr><td style="color:var(--text-muted)">Vendor</td><td>{{ pr.vendor_name or 'Not chosen yet' }}</td></tr>
+      {% if claim_pr %}<tr><td style="color:var(--text-muted)">Paid by</td><td><b>The employee, repaid by staff claims</b> <span style="color:var(--text-muted)">(no purchase order)</span></td></tr>
+      {% else %}<tr><td style="color:var(--text-muted)">Vendor</td><td>{{ pr.vendor_name or 'Not chosen yet' }}</td></tr>{% endif %}
       <tr><td style="color:var(--text-muted)">Needed by</td><td>{{ (pr.needed_by or '')[:10] }}</td></tr>
       <tr><td style="color:var(--text-muted)">Estimated total</td><td><b>{{ money(pr.currency, pr.total_amount) }}</b>
         {% if pr.tax_total %} (tax {{ money(pr.currency, pr.tax_total) }}){% endif %}
@@ -91,7 +104,7 @@
 
   {% if bills %}
   <div class="card" style="margin-bottom:16px">
-    <h3 style="margin:0 0 8px">Bills against this PO</h3>
+    <h3 style="margin:0 0 8px">{% if claim_pr %}Staff claims against this PR{% else %}Bills against this PO{% endif %}</h3>
     <table class="bene-table">
       <thead><tr><th>Reference</th><th>Invoice</th><th>Check</th><th style="text-align:right">Invoice total</th><th>Status</th><th>Zoho Bill</th></tr></thead>
       <tbody>{% for b in bills %}{% set bl = bill_labels.get(b.status, (b.status, 'neutral')) %}
@@ -111,6 +124,8 @@
     {% endif %}
     {% if pr.status == 'po_issued' and is_finance %}
     <button class="btn btn-secondary btn-sm" onclick="prClose()">Close PO (no more bills)</button>
+    {% elif claim_pr and pr.status == 'approved' and is_finance %}
+    <button class="btn btn-secondary btn-sm" onclick="prClose()">Close PR (no more claims)</button>
     {% endif %}
     {% if user.role == 'admin' and pr.status != 'deleted' %}
     <button class="btn btn-danger btn-sm" style="margin-left:auto" {% if delete_block %}disabled title="{{ delete_block }}"{% endif %}
@@ -190,7 +205,7 @@
     htmx.ajax('GET', '/ap/pr', {target: '#main-content'});
   };
   window.prClose = async function () {
-    const reason = prompt('Why is the PO being closed? (e.g. delivered short, cancelled by vendor)');
+    const reason = prompt({% if claim_pr %}'Why is the PR being closed? (e.g. trip done, all claims in)'{% else %}'Why is the PO being closed? (e.g. delivered short, cancelled by vendor)'{% endif %});
     if (!reason) return;
     const fd = new FormData(); fd.set('reason', reason);
     const r = await fetch('/api/ap/pr/{{ pr.id }}/close', {method: 'POST', body: fd}); const j = await r.json().catch(() => ({}));
