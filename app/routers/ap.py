@@ -412,7 +412,7 @@ async def ap_create(
         return JSONResponse({"errors": errors}, status_code=422)
     matched = bool(clean.get("pr_id")) and (clean.get("po_match") or {}).get("status") == "matched"
     route, errors = route_rules.build(approver_rows(db), clean["entity"], user.get("email", ""),
-                                      approver_id=approver_id, finance_only=matched)
+                                      approver_id=approver_id, reviewer_id=reviewer_id, finance_only=matched)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
     clean.update(approval_route=route, needs_final=True)

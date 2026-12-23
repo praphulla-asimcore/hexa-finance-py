@@ -14,11 +14,13 @@ lines / Cr Accounts Payable) with the invoice file attached.
    dashes and case) can't be raised twice unless the earlier one was rejected or cancelled.
 3. **Approval** (email link → review page → Approve / Reject; a comment is needed to reject),
    along the route chosen on the form (`app/services/ap_route.py`):
-   * **Reviewer → 1st Approver → Finance Approval.** The preparer picks only the 1st approver,
-     from the lists admins keep in **AP → Approvers** (table `ap_approvers`, per entity or
-     for all entities). The Reviewer and Finance Approval steps are fixed: the link goes to
-     everyone on that list for the entity, the first to act decides and the other links are
-     withdrawn. The reviewer who acted is recorded on the route.
+   * **Reviewer → 1st Approver → Finance Approval.** The preparer picks the reviewer and the
+     1st approver, from the lists admins keep in **AP → Approvers** (table `ap_approvers`, per
+     entity or for all entities); one person can't be both. The link goes only to the reviewer
+     picked. Finance Approval is fixed: the link goes to everyone on that list for the entity,
+     the first to act decides and the other links are withdrawn. A route with no reviewer
+     picked (recurring bills set up earlier) sends the Reviewer step the same way, to the
+     whole reviewer list. To make someone available as a reviewer, add them to the list.
    * A bill against an approved PR's PO is raised by the entity's **Finance Executive**
      (the Finance Executive list in AP → Approvers; an admin may too). Within the PO →
      **Finance Approval only** (the spend was approved on the PR). Over the PO → the full route.
@@ -170,7 +172,7 @@ For new purchases, approval comes **before** buying (AP – PR in the sidebar, `
 1. **Raise a PR**: entity, what is being bought, needed-by date, fund type, justification,
    items (account, description, quantity, unit price, tax), quotations (several files).
    The vendor is optional; without one the requester chooses the currency.
-2. **Approval**: the Reviewer list, the 1st Approver the requester picks, then Finance
+2. **Approval**: the Reviewer and 1st Approver the requester picks, then Finance
    Approval (the same route and lists as bills).
    Quotations required by amount: `AP_PR_QUOTE_BANDS`; fewer needs a single-source reason.
 3. **Purchase Order in Zoho**: on final approval APEX creates the PO (Ref# = PR reference),

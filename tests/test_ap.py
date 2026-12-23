@@ -513,7 +513,7 @@ def test_approvers_page_and_admin_only_changes(env, monkeypatch):
     assert opts.status_code in (200, 502)
     from app.services import ap_route
     o = ap_route.options(env["db"].tables["ap_approvers"], "HCSSB", "rita@x.com")
-    assert o["reviewer"] == [{"name": "Ravi Reviewer"}]
+    assert [(p["id"], p["name"]) for p in o["reviewer"]] == [("rv2", "Ravi Reviewer")]
     assert [f["name"] for f in o["finance"]] == ["Hana Head", "Fiona Finance"]
 
     assert fin.post(f"/api/ap/approvers/{new['id']}/remove").status_code == 403
@@ -531,7 +531,7 @@ def test_detail_shows_route_progress(env):
     assert "apx-step is-done" in page and "apx-step is-current" in page and "Adam Approver" in page
     assert "Pending 1st approver" in page
     new = c.get("/ap/new").text
-    assert 'name="reviewer_id"' not in new and 'name="approver_id"' in new
+    assert 'name="reviewer_id"' in new and 'name="approver_id"' in new
 
 
 def test_failed_invoice_attach_can_be_retried(env):
@@ -624,3 +624,38 @@ def test_nepal_tds_books_to_the_sub_account_then_falls_back_to_parent():
     assert wht_account(by["TDS_15"], accts)["id"] == "O"
     assert wht_account(by["TDS_10_RENT"], accts)["id"] == "R"
     assert wht_account(by["TDS_10_RENT"], accts[:1])["id"] == "P"
+
+
+def test_preparer_chooses_the_reviewer(env):
+    c = _client()
+    tokens = lambda: env["db"].tables["ap_approval_tokens"]
+    # Chosen: only that reviewer gets the link, and the route names them.
+    assert _submit(c, reviewer_id="rv2").status_code == 200
+    req = env["db"].tables["ap_requests"][-1]
+    assert req["approval_route"]["reviewer"] == {"name": "Ravi Reviewer", "email": "ravi@x.com"}
+    assert [t["approver_email"] for t in tokens() if t["request_id"] == req["id"] and t["approver_role"] == "reviewer"] == ["ravi@x.com"]
+    assert "Ravi Reviewer" in c.get(f"/ap/{req['id']}").text
+    # Not on the reviewer list, or the same person as the 1st approver: refused.
+    assert "Choose the reviewer" in _submit(c, reviewer_id="ap1").json()["errors"]
+    env["db"].tables["ap_approvers"].append({"id": "ap7", "entity": "*", "step": "approver", "name": "Ravi Reviewer",
+                                             "email": "ravi@x.com", "active": True})
+    r = _submit(c, reviewer_id="rv2", approver_id="ap7")
+    assert r.status_code == 422 and "both the reviewer and the 1st approver" in r.json()["errors"][0]
+    # None chosen (recurring bills, older forms): the whole reviewer list, as before.
+    assert _submit(c, invoice_number="INV-POOL-2").status_code == 200
+    req = env["db"].tables["ap_requests"][-1]
+    assert "reviewer" not in req["approval_route"]
+    assert sorted(t["approver_email"] for t in tokens() if t["request_id"] == req["id"] and t["approver_role"] == "reviewer") \
+        == ["ravi@x.com", "rita@x.com"]
+
+
+
+def test_chosen_reviewer_must_still_be_a_reviewer_for_a_recurring_bill():
+    from app.services import ap_route
+    rows = [dict(r) for r in APPROVER_ROWS]
+    route, errors = ap_route.build(rows, "HCSSB", "u1@x.com", approver_id="ap1", reviewer_id="rv2")
+    assert not errors and route["reviewer"]["email"] == "ravi@x.com"
+    assert ap_route.describe(route).startswith("Reviewer: Ravi Reviewer → 1st Approver: Adam Approver")
+    assert ap_route.recheck(rows, "HCSSB", "u1@x.com", route) == []
+    next(r for r in rows if r["id"] == "rv2")["active"] = False
+    assert ap_route.recheck(rows, "HCSSB", "u1@x.com", route) == ["Ravi Reviewer is no longer a reviewer for HCSSB"]
