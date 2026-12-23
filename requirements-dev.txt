@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest>=8.2
 playwright>=1.44
+pypdf>=4.0

@@ -215,6 +215,25 @@ async def pr_detail(request: Request, pr_id: str):
         "can_bill": route_rules.may_bill_po(approver_rows(db), pr["entity"], user)})
 
 
+@router.get("/api/ap/pr/{pr_id}/pdf")
+async def pr_pdf(request: Request, pr_id: str):
+    """The PR as a PDF: request, items, approvals, PO, bills and audit trail."""
+    from app.services.pdf import build_ap_pr_pdf
+    user = get_current_user(request)
+    db = _db()
+    pr = _get_pr(db, pr_id)
+    if not _can_see(user, pr):
+        raise HTTPException(404, "Purchase request not found")
+    log = db.from_("ap_audit_log").select("*").eq("pr_id", pr_id).order("created_at").execute().data or []
+    linked = _bills_for(db, pr_id)
+    billed = rules.billed_against(pr_id, linked)
+    pdf = build_ap_pr_pdf(_public(pr), route_rules.progress(pr, route_pools(db, pr)), linked, billed,
+                          rules.remaining(pr, billed), log, AP_FUND_TYPES.get(pr.get("fund_type"), pr.get("fund_type") or ""),
+                          get_entity_currency(pr["entity"]), _bill_labels())
+    name = "".join(c for c in str(pr.get("reference") or "PR") if c.isalnum() or c in "-_")
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}.pdf"'})
+
+
 def _bill_labels() -> dict:
     from app.routers.ap import STATUS_LABELS
     return STATUS_LABELS
