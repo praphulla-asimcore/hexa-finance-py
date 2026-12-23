@@ -436,6 +436,10 @@ def test_pr_downloads_as_pdf_with_its_approvals_po_and_bills(penv):
     assert r.headers["content-disposition"] == f'attachment; filename="{pr["reference"]}.pdf"'
     text = " ".join(p.extract_text() for p in PdfReader(io.BytesIO(r.content)).pages)
     for want in (pr["reference"], "Approved · PO issued", "Laptop", "Ravi Reviewer", "Adam Approver",
-                 "Fiona Finance", "PO-00001", "q1.pdf", "Billed so far", "INV-PO-1", "Audit Trail"):
+                 "Fiona Finance", "PO-00001", "q1.pdf", "Billed so far", "INV-PO-1", "AUDIT TRAIL",
+                 "Subtotal", "Page 1 of"):
         assert want in text, want
     assert _client(role="ap_preparer", uid="u2").get(f"/api/ap/pr/{pr['id']}/pdf").status_code == 404
+    reader = PdfReader(io.BytesIO(r.content))
+    assert reader.metadata.title == f"{pr['reference']} — Purchase Request"
+    assert reader.pages[0]["/Resources"].get_object().get("/XObject")   # the Hexa logo

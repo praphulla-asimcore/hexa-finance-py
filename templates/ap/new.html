@@ -148,7 +148,7 @@
           <button class="btn btn-primary apf-submit" id="ap-submit" type="submit">Submit for approval</button>
           <button class="btn btn-secondary apf-submit" id="ap-save-draft" type="button" onclick="apSaveDraft()" style="margin-top:8px">Save as draft</button>
           <div id="ap-draft-msg" style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:6px"></div>
-          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you choose, then finance approval. A bill within its PO goes to finance only.</p>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer and then the 1st approver you choose, then finance approval. A bill within its PO goes to finance only.</p>
         </section>
       </aside>
     </div>
@@ -478,6 +478,7 @@
     if (p.wht_code) $('ap-wht').value = p.wht_code;
     for (const t of p.tags || []) { const sel = document.querySelector(`.ap-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
     if (p.approver_id && $('ap-approver')) $('ap-approver').value = p.approver_id;
+    if (p.reviewer_id && $('ap-reviewer')) $('ap-reviewer').value = p.reviewer_id;
     if (p.kind !== 'advance' && (p.lines || []).length) {
       document.querySelector('#ap-lines tbody').innerHTML = '';
       for (const l of p.lines) {

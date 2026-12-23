@@ -118,7 +118,7 @@
           <button class="btn btn-primary apf-submit" id="pr-submit" type="submit">Submit for approval</button>
           <button class="btn btn-secondary apf-submit" id="pr-save-draft" type="button" onclick="prSaveDraft()" style="margin-top:8px">Save as draft</button>
           <div id="pr-draft-msg" style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:6px"></div>
-          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer, then the 1st approver you choose, then finance approval. On approval APEX issues the PO in Zoho.</p>
+          <p style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:8px">Goes to the reviewer and then the 1st approver you choose, then finance approval. On approval APEX issues the PO in Zoho.</p>
         </section>
       </aside>
     </div>
@@ -330,6 +330,7 @@
     }
     for (const t of p.tags || []) { const sel = document.querySelector(`.pr-tag[data-tag="${t.tag_id}"]`); if (sel) sel.value = t.option_id; }
     if (p.approver_id && $('pr-approver')) $('pr-approver').value = p.approver_id;
+    if (p.reviewer_id && $('pr-reviewer')) $('pr-reviewer').value = p.reviewer_id;
     for (let i = 0; i < files.length; i++) {      // the draft's quotations go back in, as if just attached
       try { const b = await (await fetch(`/api/ap/drafts/{{ draft.id }}/files/${i}`)).blob();
             S.files.push(new File([b], files[i].name, {type: files[i].mime || b.type})); }

@@ -226,18 +226,21 @@ async def pr_detail(request: Request, pr_id: str):
 @router.get("/api/ap/pr/{pr_id}/pdf")
 async def pr_pdf(request: Request, pr_id: str):
     """The PR as a PDF: request, items, approvals, PO, bills and audit trail."""
-    from app.services.pdf import build_ap_pr_pdf
+    from app.services.pr_pdf import build_pr_pdf
     user = get_current_user(request)
     db = _db()
     pr = _get_pr(db, pr_id)
     if not _can_see(user, pr):
         raise HTTPException(404, "Purchase request not found")
     log = db.from_("ap_audit_log").select("*").eq("pr_id", pr_id).order("created_at").execute().data or []
+    log.sort(key=lambda e: str(e.get("created_at") or ""))
     linked = _bills_for(db, pr_id)
     billed = rules.billed_against(pr_id, linked)
-    pdf = build_ap_pr_pdf(_public(pr), route_rules.progress(pr, route_pools(db, pr)), linked, billed,
-                          rules.remaining(pr, billed), log, AP_FUND_TYPES.get(pr.get("fund_type"), pr.get("fund_type") or ""),
-                          get_entity_currency(pr["entity"]), _bill_labels())
+    pdf = build_pr_pdf(_public(pr), route_rules.progress(pr, route_pools(db, pr)), linked, billed,
+                       rules.remaining(pr, billed), log,
+                       fund_label=AP_FUND_TYPES.get(pr.get("fund_type"), pr.get("fund_type") or ""),
+                       base_currency=get_entity_currency(pr["entity"]), bill_labels=_bill_labels(),
+                       tz_name=COUNTRY_TIMEZONES.get(get_entity_country(pr["entity"])))
     name = "".join(c for c in str(pr.get("reference") or "PR") if c.isalnum() or c in "-_")
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}.pdf"'})
 
@@ -290,7 +293,8 @@ async def pr_create(request: Request):
 
     db = _db()
     route, errors = route_rules.build(approver_rows(db), clean["entity"], user.get("email", ""),
-                                      approver_id=str(form.get("approver_id") or ""))
+                                      approver_id=str(form.get("approver_id") or ""),
+                                      reviewer_id=str(form.get("reviewer_id") or ""))
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
     role = route_rules.first_step(route)
