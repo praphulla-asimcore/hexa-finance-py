@@ -19,6 +19,7 @@
   ],
   "crons": [
     { "path": "/api/jobs/aria-sync", "schedule": "0 0 * * *" },
-    { "path": "/api/jobs/ap-daily", "schedule": "17 1 * * *" }
+    { "path": "/api/jobs/ap-daily", "schedule": "17 1 * * *" },
+    { "path": "/api/jobs/ap-inbox", "schedule": "*/5 * * * *" }
   ]
 }

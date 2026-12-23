@@ -251,8 +251,20 @@ AP_INBOX_FALLBACK: list = [e.strip() for e in os.getenv("AP_INBOX_FALLBACK", "")
 AP_INBOX_ENTITY_ALIASES: dict = {
     # "Hexamatics Consulting Services": "HCSSB",
 }
-# The Gmail script reports in every minute; no report for this long → the
-# AP Inbox page shows a warning and the daily AP job emails AP_INBOX_FALLBACK.
+# Mailbox read directly by APEX over IMAP (e.g. DreamHost), every few
+# minutes by the /api/jobs/ap-inbox cron. Set USER and PASSWORD to switch it
+# on; the Gmail script isn't needed then. The password is a credential: read
+# at connect time only, never logged or shown.
+AP_INBOX_IMAP_HOST: str = os.getenv("AP_INBOX_IMAP_HOST", "imap.dreamhost.com")
+AP_INBOX_IMAP_PORT: int = int(os.getenv("AP_INBOX_IMAP_PORT", "993"))
+AP_INBOX_IMAP_USER: str = os.getenv("AP_INBOX_IMAP_USER", "")
+AP_INBOX_IMAP_PASSWORD: str = os.getenv("AP_INBOX_IMAP_PASSWORD", "")
+AP_INBOX_IMAP_FOLDER: str = os.getenv("AP_INBOX_IMAP_FOLDER", "INBOX")
+# How far back the first check looks; later checks pick up only what is new.
+AP_INBOX_IMAP_DAYS: int = int(os.getenv("AP_INBOX_IMAP_DAYS", "3"))
+# The mailbox is checked (Gmail script every minute, IMAP every 5 minutes);
+# no check for this long → the AP Inbox page shows a warning and the daily AP
+# job emails AP_INBOX_FALLBACK.
 AP_INBOX_STALE_MINUTES: int = 30
 AP_FUND_TYPES: dict = {
     "eor": "EOR", "operational": "Operational", "project": "Project",

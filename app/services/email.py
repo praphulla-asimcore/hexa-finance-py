@@ -515,11 +515,12 @@ def email_ap_inbox(to: list, item: dict, title: str, body: str, link: str, butto
 
 def email_ap_inbox_stale(to: list, mailbox: str, minutes: int, last_error: str = "") -> None:
     import html as _h
-    _send(to, f"[APEX AP Inbox] Mailbox {mailbox} has not reported for {minutes} minutes", _wrap(f"""
+    _send(to, f"[APEX AP Inbox] Mailbox {mailbox} has not been checked for {minutes} minutes", _wrap(f"""
         <h2 style="font-size:20px;font-weight:700;color:#111;margin:0 0 8px">Invoices may not be arriving in APEX</h2>
-        <p style="color:#555;font-size:14px;margin:0 0 16px">The Gmail script in {_h.escape(mailbox)} last reported
-        {minutes} minutes ago. Until it runs again, invoices emailed there are not reaching the AP Inbox.
-        Open the script in that mailbox and check its executions and authorisation.</p>
+        <p style="color:#555;font-size:14px;margin:0 0 16px">APEX last checked {_h.escape(mailbox)}
+        {minutes} minutes ago. Until it is checked again, invoices emailed there are not reaching the AP Inbox.
+        If APEX reads the mailbox itself, check the mailbox password on Vercel (AP_INBOX_IMAP_PASSWORD), for example
+        after a password change; if a Gmail script sends it, check the script's executions and authorisation.</p>
         {f'<p style="color:#b91c1c;font-size:14px">Last error: {_h.escape(last_error)}</p>' if last_error else ''}
         <a href="{APP_URL}/ap/inbox">Open the AP Inbox</a>
     """))

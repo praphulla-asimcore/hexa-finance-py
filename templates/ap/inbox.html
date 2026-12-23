@@ -10,7 +10,7 @@
   {% set tab = 'inbox' %}{% include "ap/_tabs.html" %}
 
   {% if not intake_on %}
-  <div class="card" style="padding:12px 16px;margin-bottom:12px;border-left:4px solid #d97706">Email intake is off: AP_INBOX_API_KEY is not set on this deployment.</div>
+  <div class="card" style="padding:12px 16px;margin-bottom:12px;border-left:4px solid #d97706">Email intake is off: set the mailbox (AP_INBOX_IMAP_USER and AP_INBOX_IMAP_PASSWORD) or the Gmail script's key (AP_INBOX_API_KEY) on this deployment.</div>
   {% endif %}
   {% if not reading_on %}
   <div class="card" style="padding:12px 16px;margin-bottom:12px;border-left:4px solid #d97706">Invoice reading is off (ANTHROPIC_API_KEY): emailed invoices arrive, but every bill must be filled in by hand.</div>
@@ -18,11 +18,27 @@
   {% for h in health %}
   <div class="card" style="padding:10px 16px;margin-bottom:12px;font-size:13px;border-left:4px solid {{ '#dc2626' if h.stale else '#16a34a' }}">
     Mailbox <b>{{ h.mailbox }}</b>:
-    {% if h.stale %}<b style="color:#dc2626">no report for {{ h.minutes if h.minutes is not none else '?' }} minutes — invoices may not be arriving. Check the Gmail script.</b>
+    {% if h.stale %}<b style="color:#dc2626">not checked for {{ h.minutes if h.minutes is not none else '?' }} minutes — invoices may not be arriving. {% if imap_on %}Check the mailbox login on Vercel.{% else %}Check the Gmail script.{% endif %}</b>
     {% else %}checked {{ h.minutes }} min ago{% endif %}
-    {% if h.last_error %}<div style="color:#b91c1c;margin-top:4px">Last script error ({{ (h.last_error_at or '')[:16]|replace('T',' ') }}): {{ h.last_error }}</div>{% endif %}
+    {% if h.last_error %}<div style="color:#b91c1c;margin-top:4px">Last error ({{ (h.last_error_at or '')[:16]|replace('T',' ') }} UTC): {{ h.last_error }}</div>{% endif %}
   </div>
   {% endfor %}
+  {% if imap_on %}
+  <div style="display:flex;justify-content:flex-end;margin:-4px 0 12px">
+    <button class="btn btn-sm" id="inbox-check" onclick="apInboxCheck(this)">Check mailbox now</button>
+  </div>
+  <script>
+  window.apInboxCheck = async function (b) {
+    b.disabled = true; b.textContent = 'Checking the mailbox…';
+    try {
+      const r = await fetch('/api/ap/inbox/check', {method: 'POST'}); const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.imap === 'error') alert('Mailbox check failed: ' + (j.error || r.status));
+      else if (j.left) alert(`${j.emails} emails checked, ${j.left} more wait for the next check (every 5 minutes).`);
+    } catch (e) { alert('Mailbox check failed: ' + e); }
+    htmx.ajax('GET', '/ap/inbox', {target: '#main-content'});
+  };
+  </script>
+  {% endif %}
 
   <div class="hx-chips">
     {% for key, f in filters.items() %}
