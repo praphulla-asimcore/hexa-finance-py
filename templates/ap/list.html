@@ -13,6 +13,7 @@
   </div>
 
   {% set tab = 'bills' %}{% include "ap/_tabs.html" %}
+  {% include "ap/_drafts.html" %}
   <div class="hx-chips">
     <button class="hx-chip {% if not status %}is-active{% endif %}"
       hx-get="/ap" hx-target="#main-content" hx-push-url="true">All</button>

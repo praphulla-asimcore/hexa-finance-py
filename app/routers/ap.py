@@ -139,7 +139,9 @@ async def ap_list(request: Request, status: str = ""):
     user = get_current_user(request)
     db = _db()
     rows = list_rows(db, user, status)
+    from app.routers import ap_drafts
     return _render(request, "list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
+                                     "drafts": ap_drafts.my_drafts(db, user, "bill"), "draft_kind": "bill",
                                      "live_url": f"/api/ap/live?what=bills&status={status}",
                                      "live_page": f"/ap?status={status}" if status else "/ap"})
 
@@ -168,20 +170,40 @@ async def ap_live(request: Request, what: str, id: str = "", status: str = ""):
 
 
 @router.get("/ap/new")
-async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str = "", inbox: str = ""):
+async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str = "", inbox: str = "",
+                 draft: str = ""):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
         raise HTTPException(403, "Your role can't raise AP requests")
-    prefill, inbox_ctx = None, None
+    prefill, inbox_ctx, draft_ctx = None, None, None
+    if draft:
+        from app.routers import ap_drafts
+        d = ap_drafts.get_draft(_db(), draft, user, "bill")
+        prefill = ap_drafts.bill_prefill(d)
+        draft_ctx = {"id": d["id"], "label": d.get("label") or "", "files": ap_drafts.files_meta(d),
+                     "updated_at": d.get("updated_at") or d.get("created_at")}
+        inbox = prefill.get("inbox_id") or ""
+        if prefill.get("resubmit_of"):
+            try:
+                src = _resubmittable(_db(), prefill["resubmit_of"], user)
+                prefill.update(id=src["id"], reference=src["reference"], document_name=src.get("document_name"))
+            except HTTPException:
+                prefill.pop("resubmit_of", None)
     if inbox:
         from app.routers import ap_inbox
-        item = ap_inbox.for_form(_db(), inbox)
-        sug = item.get("suggestion") or {}
-        prefill = sug.get("draft") or {"kind": rules.KIND_BILL, "entity": item.get("entity") or "", "lines": []}
-        inbox_ctx = {"id": item["id"], "subject": item.get("subject") or "", "from": item.get("from_name")
-                     or item.get("from_address") or "", "document_name": item.get("document_name") or "",
-                     "notes": ([item["reason"]] if item.get("reason") else []) + list(sug.get("notes") or [])}
-    elif from_:
+        try:
+            item = ap_inbox.for_form(_db(), inbox)
+        except HTTPException:
+            if not draft_ctx:
+                raise
+            item = None          # the email was dismissed or raised meanwhile: the draft stands on its own
+        if item:
+            sug = item.get("suggestion") or {}
+            prefill = prefill or sug.get("draft") or {"kind": rules.KIND_BILL, "entity": item.get("entity") or "", "lines": []}
+            inbox_ctx = {"id": item["id"], "subject": item.get("subject") or "", "from": item.get("from_name")
+                         or item.get("from_address") or "", "document_name": item.get("document_name") or "",
+                         "notes": ([item["reason"]] if item.get("reason") else []) + list(sug.get("notes") or [])}
+    elif from_ and not draft_ctx:
         src = _resubmittable(_db(), from_, user)
         prefill = {k: v for k, v in src.items() if k not in ("document_data", "invoice_read")}
     pr_pick = None
@@ -190,6 +212,7 @@ async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str
         pr_pick = rows[0] if rows else None
     from app.config import AP_PO_TOLERANCE_PCT, AP_PR_REQUIRED_ABOVE
     return _render(request, "new", {"user": user, "orgs": ORGS, "prefill": prefill, "pr_pick": pr_pick, "inbox": inbox_ctx,
+                                    "draft": draft_ctx, "resubmit": bool(prefill and prefill.get("id") and not inbox_ctx),
                                     "pr_limits": AP_PR_REQUIRED_ABOVE, "po_tol": AP_PO_TOLERANCE_PCT})
 
 
@@ -319,7 +342,7 @@ async def ap_create(
     wht_code: str = Form(""), tags: str = Form("[]"), resubmit_of: str = Form(""),
     kind: str = Form("bill"), amount: str = Form(""), pr_id: str = Form(""),
     reviewer_id: str = Form(""), approver_id: str = Form(""), inbox_id: str = Form(""),
-    document: UploadFile | None = File(None),
+    draft_id: str = Form(""), document: UploadFile | None = File(None),
 ):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
@@ -406,6 +429,8 @@ async def ap_create(
                {"from": inbox_item.get("from_address"), "subject": inbox_item.get("subject"),
                 "receivedAt": str(inbox_item.get("received_at") or ""), "file": inbox_item.get("document_name"),
                 "sameFile": known_read is not None or doc.get("data") == ap_inbox.document(inbox_item)["data"]})
+    from app.routers import ap_drafts
+    ap_drafts.consume(db, draft_id, user)
     return JSONResponse({"ok": True, "id": req["id"], "reference": req["reference"]})
 
 

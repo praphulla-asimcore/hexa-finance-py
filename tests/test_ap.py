@@ -157,6 +157,10 @@ class _Q:
         self.op, self.payload = "update", p
         return self
 
+    def delete(self):
+        self.op = "delete"
+        return self
+
     def _match(self):
         return [r for r in self.db.tables.setdefault(self.table, [])
                 if all(str(r.get(k)) == str(v) for k, v in self.filters)]
@@ -167,6 +171,10 @@ class _Q:
             row = {"id": str(next(self.db.ids)), "created_at": "2026-12-08T00:00:00", **copy.deepcopy(self.payload)}
             rows.append(row)
             data = [copy.deepcopy(row)]
+        elif self.op == "delete":
+            gone = self._match()
+            self.db.tables[self.table] = [r for r in rows if r not in gone]
+            data = [copy.deepcopy(r) for r in gone]
         elif self.op == "update":
             for r in self._match():
                 r.update(copy.deepcopy(self.payload))
