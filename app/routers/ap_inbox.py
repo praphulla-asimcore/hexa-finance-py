@@ -1,6 +1,9 @@
 """AP Inbox: vendor invoices emailed to the procurement mailbox become draft
 AP – Overheads bills.
 
+    IMAP mailbox (e.g. DreamHost) ◀──(GET /api/jobs/ap-inbox, Vercel cron every
+          5 minutes)── APEX reads the new emails itself (app/services/imap_intake.py),
+          stores their attachments, then reads the waiting ones.
     Gmail ──(scripts/gmail_intake/Code.gs, every minute)──▶ POST /api/ap/inbox/ingest
           one call per attachment; the script then calls POST /api/ap/inbox/process
           until nothing is left, and POST /api/ap/inbox/heartbeat every run.
@@ -15,24 +18,28 @@ reason. Nothing is submitted for approval or posted to Zoho from here.
 
 Registered BEFORE app.routers.ap so /ap/inbox is not taken for /ap/{id}.
 """
+import asyncio
 import base64
 import json
 import hashlib
 import logging
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from app import config
 from app.config import (AP_INBOX_API_KEY, AP_INBOX_ENTITY_ALIASES, AP_INBOX_FALLBACK, AP_INBOX_NOTIFY,
-                        AP_INBOX_STALE_MINUTES, APP_URL, APPROVERS, ORGS)
+                        AP_INBOX_STALE_MINUTES, APP_URL, APPROVERS, CRON_SECRET, ORGS)
 from app.deps import get_current_user
 from app.routers import ap as ap_router
 from app.services import ap as rules
 from app.services import ap_inbox as inbox
 from app.services import ap_pr as pr_rules
 from app.services import ap_route as route_rules
+from app.services import imap_intake as imap
 from app.services import invoice_reader
 from app.services.email import email_ap_inbox, email_ap_inbox_stale
 
@@ -100,6 +107,10 @@ def _mime(name: str, mime: str) -> str:
 
 # ─── Intake (called by the Gmail script, with the inbox key) ──────────────────
 
+class IntakeError(ValueError):
+    pass
+
+
 @router.post("/api/ap/inbox/ingest")
 async def ingest(request: Request):
     """One attachment of one email. Idempotent: the same attachment sent again
@@ -111,48 +122,61 @@ async def ingest(request: Request):
         assert isinstance(body, dict)
     except Exception:
         return JSONResponse({"error": "Body must be JSON"}, status_code=400)
-    msg_id = str(body.get("messageId") or "").strip()
     att = body.get("attachment") or {}
-    name = str(att.get("name") or "").strip()[:255]
-    if not msg_id or not name:
-        return JSONResponse({"error": "messageId and attachment.name are required"}, status_code=422)
-    mime = _mime(name, str(att.get("mime") or ""))
-    data, too_large = None, bool(att.get("tooLarge"))
-    if att.get("data") and not too_large:
+    data = None
+    if att.get("data") and not att.get("tooLarge"):
         try:
             data = base64.b64decode(str(att["data"]), validate=True)
         except Exception:
             return JSONResponse({"error": "attachment.data is not valid base64"}, status_code=422)
+    try:
+        out = store_attachment(_db(), body, str(att.get("name") or ""), str(att.get("mime") or ""), data,
+                               too_large=bool(att.get("tooLarge")), size=int(att.get("size") or 0),
+                               forward_limit=FORWARD_MAX_BYTES, by="Gmail intake")
+    except IntakeError as e:
+        return JSONResponse({"error": str(e)}, status_code=422)
+    return JSONResponse({"ok": True, **out})
+
+
+def store_attachment(db, meta: dict, name: str, mime: str, data: bytes | None, *, too_large: bool = False,
+                     size: int = 0, forward_limit: int | None = None, by: str) -> dict:
+    """Store one emailed attachment once → {id, status, duplicate?}. meta has the
+    email's messageId, fromAddress, fromName, to, subject, snippet, receivedAt, mailbox."""
+    msg_id = str(meta.get("messageId") or "").strip()
+    name = name.strip()[:255]
+    if not msg_id or not name:
+        raise IntakeError("messageId and attachment.name are required")
+    mime = _mime(name, mime)
+    if data is not None and not too_large:
         too_large = len(data) > rules.MAX_DOC_BYTES
-    size = len(data) if data is not None else int(att.get("size") or 0)
+    size = len(data) if data is not None else size
     digest = hashlib.sha256(data).hexdigest() if data is not None else None
     dedupe = f"{msg_id}:{digest}" if digest else f"{msg_id}:name:{name.lower()}:{size}"
 
-    db = _db()
     existing = db.from_(TABLE).select("id,status").eq("dedupe_key", dedupe).limit(1).execute().data or []
     if existing:
-        return JSONResponse({"ok": True, "id": existing[0]["id"], "status": existing[0]["status"], "duplicate": True})
+        return {"id": existing[0]["id"], "status": existing[0]["status"], "duplicate": True}
 
     status, code, why = inbox.RECEIVED, None, None
     if too_large:
         status, code = inbox.ATTENTION, "too_large"
-        why = inbox.reason("too_large", mb=rules.MAX_DOC_BYTES // (1024 * 1024) if data is not None
-                           else FORWARD_MAX_BYTES // (1024 * 1024))
+        limit = rules.MAX_DOC_BYTES if (data is not None or forward_limit is None) else forward_limit
+        why = inbox.reason("too_large", mb=limit // (1024 * 1024))
     elif mime not in rules.DOC_TYPES:
         status, code = inbox.ATTENTION, "unsupported_file"
         why = inbox.reason("unsupported_file", kind=(name.rsplit(".", 1)[-1].upper() if "." in name else mime) or "unknown")
     elif data is None:
-        return JSONResponse({"error": "attachment.data is required for a PDF, JPG or PNG"}, status_code=422)
+        raise IntakeError("attachment.data is required for a PDF, JPG or PNG")
     row = {
-        "dedupe_key": dedupe, "mailbox": str(body.get("mailbox") or "")[:200],
-        "gmail_message_id": msg_id, "gmail_thread_id": str(body.get("threadId") or "")[:100] or None,
-        "from_address": str(body.get("fromAddress") or "")[:320], "from_name": str(body.get("fromName") or "")[:200],
-        "to_addresses": str(body.get("to") or "")[:1000], "subject": str(body.get("subject") or "")[:500],
-        "snippet": str(body.get("snippet") or "")[:1000], "received_at": (_when(body.get("receivedAt")) or _now()).isoformat(),
+        "dedupe_key": dedupe, "mailbox": str(meta.get("mailbox") or "")[:200],
+        "gmail_message_id": msg_id[:300], "gmail_thread_id": str(meta.get("threadId") or "")[:100] or None,
+        "from_address": str(meta.get("fromAddress") or "")[:320], "from_name": str(meta.get("fromName") or "")[:200],
+        "to_addresses": str(meta.get("to") or "")[:1000], "subject": str(meta.get("subject") or "")[:500],
+        "snippet": str(meta.get("snippet") or "")[:1000], "received_at": (_when(meta.get("receivedAt")) or _now()).isoformat(),
         "document_name": name, "document_mime": mime, "document_size": size, "document_hash": digest,
         "document_data": base64.b64encode(data).decode() if (data is not None and status == inbox.RECEIVED) else None,
         "status": status, "reason_code": code, "reason": why,
-        "events": [{"at": _iso(), "by": "Gmail intake", "event": "received", "note": row_note(body)}],
+        "events": [{"at": _iso(), "by": by, "event": "received", "note": row_note(meta)}],
     }
     try:
         created = db.from_(TABLE).insert(row).execute().data or []
@@ -160,13 +184,13 @@ async def ingest(request: Request):
         # Two runs raced on the same attachment: the unique dedupe_key kept one.
         again = db.from_(TABLE).select("id,status").eq("dedupe_key", dedupe).limit(1).execute().data or []
         if again:
-            return JSONResponse({"ok": True, "id": again[0]["id"], "status": again[0]["status"], "duplicate": True})
+            return {"id": again[0]["id"], "status": again[0]["status"], "duplicate": True}
         raise
     item = created[0]
     if status == inbox.ATTENTION:
         _notify(db, {**row, **item})
     logger.info("AP inbox: stored %s from %s (%s)", name, row["from_address"], status)
-    return JSONResponse({"ok": True, "id": item["id"], "status": status})
+    return {"id": item["id"], "status": status}
 
 
 def row_note(body: dict) -> str:
@@ -184,16 +208,26 @@ async def heartbeat(request: Request):
         body = {}
     mailbox = str((body or {}).get("mailbox") or "procurement")[:200]
     err = str((body or {}).get("error") or "")[:1000]
-    db = _db()
-    row = {"last_seen": _iso(), "emails_seen": int((body or {}).get("emailsSeen") or 0), "stale_alerted_at": None}
-    if err:
-        row.update(last_error=err, last_error_at=_iso())
+    record_check(_db(), mailbox, int((body or {}).get("emailsSeen") or 0), err)
+    return JSONResponse({"ok": True})
+
+
+def record_check(db, mailbox: str, emails_seen: int, error: str = "", *, reached: bool = True,
+                 clear_error: bool = False) -> None:
+    """A mailbox check happened. reached=False: the mailbox couldn't be read at
+    all, so last_seen stays and the page (and the daily job) see it go stale."""
+    row: dict = {"emails_seen": emails_seen}
+    if reached:
+        row.update(last_seen=_iso(), stale_alerted_at=None)
+    if error:
+        row.update(last_error=error[:1000], last_error_at=_iso())
+    elif clear_error:
+        row.update(last_error=None)
     have = db.from_("ap_inbox_heartbeat").select("mailbox").eq("mailbox", mailbox).limit(1).execute().data or []
     if have:
         db.from_("ap_inbox_heartbeat").update(row).eq("mailbox", mailbox).execute()
     else:
         db.from_("ap_inbox_heartbeat").insert({"mailbox": mailbox, **row}).execute()
-    return JSONResponse({"ok": True})
 
 
 @router.post("/api/ap/inbox/process")
@@ -469,7 +503,7 @@ async def inbox_page(request: Request, status: str = ""):
     return ap_router._render(request, "inbox", {
         "user": user, "rows": rows, "status": status if status in FILTERS else "", "filters": FILTERS,
         "inbox_labels": inbox.STATUS_LABELS, "counts": _counts(db), "health": mailbox_health(db),
-        "intake_on": bool(AP_INBOX_API_KEY), "reading_on": invoice_reader.enabled(),
+        "intake_on": bool(AP_INBOX_API_KEY) or imap_on(), "imap_on": imap_on(), "reading_on": invoice_reader.enabled(),
         "live_stamp": stamp, "live_url": f"/api/ap/inbox/live?status={status}",
         "live_page": f"/ap/inbox?status={status}" if status else "/ap/inbox"})
 
@@ -567,3 +601,127 @@ async def run_daily(db, limit: int = 5) -> dict:
             except Exception:
                 logger.exception("AP inbox: stale-mailbox alert failed")
     return {"inbox_processed": done, "inbox_stale_alerts": alerted}
+
+
+# ─── Mailbox read by APEX over IMAP (DreamHost) ───────────────────────────────
+
+IMAP_BATCH = 25                 # emails downloaded per check at most; the rest wait for the next one
+IMAP_SECONDS = 90               # time for the mailbox part of a check
+JOB_SECONDS = 240               # a whole cron check, inside Vercel's 300 s limit
+READ_SECONDS = 100              # time an invoice reading may take: don't start one with less left
+
+
+def imap_on() -> bool:
+    return bool(config.AP_INBOX_IMAP_USER and config.AP_INBOX_IMAP_PASSWORD)
+
+
+def _hide(text: str) -> str:
+    pw = config.AP_INBOX_IMAP_PASSWORD
+    return text.replace(pw, "***") if pw else text
+
+
+def poll_mailbox(db, *, today=None, budget: float = IMAP_SECONDS, connect=None) -> dict:
+    """Store the attachments of the mailbox's new emails. Blocking (imaplib):
+    call it in a thread from async code. Never raises: a failure is recorded on
+    the mailbox and shown on the AP Inbox page."""
+    if not imap_on():
+        return {"imap": "off"}
+    user, folder = config.AP_INBOX_IMAP_USER, config.AP_INBOX_IMAP_FOLDER
+    t0, stored, emails, failed, errors = time.monotonic(), 0, 0, 0, []
+    try:
+        conn = (connect or imap.connect)(config.AP_INBOX_IMAP_HOST, config.AP_INBOX_IMAP_PORT, user,
+                                         config.AP_INBOX_IMAP_PASSWORD)
+    except Exception as e:
+        why = _hide(str(e) if isinstance(e, imap.ImapError) else f"{type(e).__name__}: {e}")
+        logger.warning("AP inbox: mailbox %s not reached: %s", user, why)
+        record_check(db, user, 0, f"Mailbox not reached: {why}", reached=False)
+        return {"imap": "error", "error": why}
+    try:
+        keywords_ok = imap.select(conn, folder)
+        first = not (db.from_("ap_inbox_heartbeat").select("mailbox").eq("mailbox", user).limit(1).execute().data or [])
+        days = config.AP_INBOX_IMAP_DAYS if (first or keywords_ok) else 1
+        uids = imap.search_new(conn, imap.since(today or datetime.now(timezone.utc).date(), days), keywords_ok)
+        big = imap.sizes(conn, uids[:IMAP_BATCH])
+        for uid in uids[:IMAP_BATCH]:
+            if time.monotonic() - t0 > budget:
+                break
+            try:
+                stored += _store_email(db, conn, uid, big.get(uid, 0), folder, user)
+                if keywords_ok:
+                    imap.mark(conn, uid)
+                emails += 1
+            except Exception as e:                      # one bad email never blocks the others
+                failed += 1
+                errors.append(_hide(str(e))[:200])
+                logger.exception("AP inbox: email %s in %s failed", uid, user)
+    except Exception as e:
+        why = _hide(str(e))[:300]
+        logger.exception("AP inbox: checking %s failed", user)
+        record_check(db, user, emails, f"Mailbox check failed: {why}")
+        return {"imap": "error", "error": why, "emails": emails, "stored": stored}
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+    left = max(len(uids) - emails - failed, 0)
+    err = f"{failed} email(s) could not be read: {errors[0]}" if failed else ""
+    record_check(db, user, emails, err, clear_error=not failed)
+    return {"imap": "ok", "emails": emails, "stored": stored, "failed": failed, "left": left,
+            "keywords": keywords_ok}
+
+
+def _store_email(db, conn, uid: bytes, size: int, folder: str, mailbox: str) -> int:
+    """Store the attachments of one email → how many new ones."""
+    if size > imap.MAX_MESSAGE_BYTES:                 # don't download it: say so on the page instead
+        meta = {"messageId": f"imap:{mailbox}:{folder}:{uid.decode()}", "mailbox": mailbox,
+                "subject": "(email too large to download)"}
+        out = store_attachment(db, meta, f"email-{uid.decode()}.eml", "message/rfc822", None, too_large=True,
+                               size=size, forward_limit=imap.MAX_MESSAGE_BYTES, by="Mailbox check")
+        return 0 if out.get("duplicate") else 1
+    msg = imap.parse(imap.fetch(conn, uid))
+    meta = {"messageId": msg["message_id"] or f"imap:{mailbox}:{folder}:{uid.decode()}", "mailbox": mailbox,
+            "fromAddress": msg["from_address"], "fromName": msg["from_name"], "to": msg["to"],
+            "subject": msg["subject"], "snippet": msg["snippet"],
+            "receivedAt": msg["received_at"].isoformat() if msg["received_at"] else None}
+    new = 0
+    for att in msg["attachments"]:
+        out = store_attachment(db, meta, att["name"], att["mime"], att["data"], by="Mailbox check")
+        new += 0 if out.get("duplicate") else 1
+    return new
+
+
+async def check_mailbox(db, *, seconds: float = JOB_SECONDS) -> dict:
+    """Read the mailbox, then read the invoices waiting, while time allows."""
+    t0 = time.monotonic()
+    out = await asyncio.to_thread(poll_mailbox, db) if imap_on() else {"imap": "off"}
+    read = 0
+    while time.monotonic() - t0 < seconds - READ_SECONDS:
+        if not await process_next(db):
+            break
+        read += 1
+    return {**out, "read": read}
+
+
+@router.get("/api/jobs/ap-inbox")
+async def ap_inbox_job(request: Request):
+    """Vercel Cron, every 5 minutes. Does nothing until the mailbox is set up."""
+    if CRON_SECRET and request.headers.get("authorization", "") != f"Bearer {CRON_SECRET}":
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    if not imap_on():
+        return JSONResponse({"ok": True, "imap": "off"})
+    out = await check_mailbox(_db())
+    logger.info("AP inbox job: %s", out)
+    return JSONResponse({"ok": True, **out})
+
+
+@router.post("/api/ap/inbox/check")
+async def inbox_check_now(request: Request):
+    """The page's "Check mailbox now": the same as the cron, without waiting for it."""
+    user = get_current_user(request)
+    _require(user)
+    if not imap_on():
+        return JSONResponse({"error": "The mailbox isn't set up (AP_INBOX_IMAP_USER / AP_INBOX_IMAP_PASSWORD)"},
+                            status_code=409)
+    out = await check_mailbox(_db(), seconds=150)
+    return JSONResponse({"ok": out.get("imap") != "error", **out})

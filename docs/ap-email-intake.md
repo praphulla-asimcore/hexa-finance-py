@@ -1,19 +1,23 @@
 # AP Inbox — vendor invoices from the procurement mailbox
 
-Vendor invoices emailed to the procurement Gmail mailbox arrive in APEX on their
-own, within about a minute, as draft **AP – Overheads** bills.
+Vendor invoices emailed to the procurement mailbox arrive in APEX on their own
+as draft **AP – Overheads** bills. Two ways in, use one:
 
 ```
-Gmail (procurement)  ──every minute──▶  APEX /api/ap/inbox/ingest   (one call per attachment)
-  scripts/gmail_intake/Code.gs          APEX /api/ap/inbox/process  (reads one invoice per call)
-                                        APEX /api/ap/inbox/heartbeat (the script reports in)
+IMAP mailbox (DreamHost) ◀──every 5 minutes── APEX /api/jobs/ap-inbox  (Vercel cron)
+  APEX logs in, stores the new emails' attachments, then reads them
+  (app/services/imap_intake.py). Nothing to install in the mailbox.
+
+Gmail mailbox ──every minute──▶ APEX /api/ap/inbox/ingest    (one call per attachment)
+  scripts/gmail_intake/Code.gs   APEX /api/ap/inbox/process   (reads one invoice per call)
+                                 APEX /api/ap/inbox/heartbeat (the script reports in)
 ```
 
 ## What happens to an email
 
 1. **Stored once.** Every attachment of every email (inline logos and signatures
    skipped) is stored with the email's sender, subject and time. The same
-   attachment sent again is ignored (Gmail message id + file fingerprint).
+   attachment sent again is ignored (email message id + file fingerprint).
 2. **Read.** Claude reads the invoice: vendor, buyer, invoice number, dates,
    currency, amounts, lines. A failed read is retried on the next two runs.
 3. **Matched.**
@@ -53,7 +57,7 @@ Nothing is submitted for approval or posted to Zoho automatically.
 
 | Reason | What to do |
 |---|---|
-| Attachment too large (over 3 MB from Gmail) | Download it from the email and raise the bill by hand. |
+| Attachment too large (over 3 MB from Gmail; over 10 MB, or an email over 30 MB, from IMAP) | Download it from the email and raise the bill by hand. |
 | Not a PDF / JPG / PNG | Open the email. If it is an invoice, raise the bill by hand; otherwise dismiss. |
 | Could not be read | *Read again*, or *Prepare bill* and fill it in. |
 | Not a vendor invoice | Usually a statement, quotation or reminder: dismiss it. |
@@ -66,27 +70,47 @@ Dismissing needs a reason. Admins and finance can reopen a dismissed or
 
 ## Watching that it keeps working
 
-* The Gmail script reports in on every run. The AP Inbox page shows when the
-  mailbox was last checked and the script's last error. After
-  `AP_INBOX_STALE_MINUTES` (30) with no report the banner turns red.
+* Every mailbox check is recorded. The AP Inbox page shows when the mailbox was
+  last checked and the last error (e.g. "Mailbox not reached: login refused"
+  after the mailbox password changed). After `AP_INBOX_STALE_MINUTES` (30)
+  without a check the banner turns red. With IMAP, *Check mailbox now* on the
+  page runs a check straight away.
 * The daily AP job (`/api/jobs/ap-daily`) reads anything left waiting. If a
   mailbox has stopped reporting, it emails `AP_INBOX_FALLBACK` (else the final
   approver).
-* An email the script could not send stays unmarked and is tried again on the
-  next run. One APEX refused for good gets the Gmail label `APEX/Failed`.
-  Emails fully sent get `APEX/Sent`.
+* IMAP: each email handled is tagged with the IMAP keyword `$ApexSent` (not a
+  folder, and not shown in most mail apps). It is never marked read, moved or
+  deleted, so the procurement team's mailbox looks the same. An email that
+  could not be read stays untagged and is tried again on the next check.
+* Gmail: an email the script could not send stays unmarked and is tried again
+  on the next run. One APEX refused for good gets the Gmail label
+  `APEX/Failed`. Emails fully sent get `APEX/Sent`.
 
 ## Setup (once)
 
 1. **Database.** Run `db/ap_inbox.sql` on the APEX database (after `ap_bills.sql`).
 2. **Vercel environment variables** (project `hexa-finance-py`, Production), then redeploy:
-   * `AP_INBOX_API_KEY`: a long random value, e.g. `openssl rand -hex 32`.
    * `AP_INBOX_FALLBACK` (optional): comma-separated emails for unclear invoices
      and alerts. Default: the final approver.
    * `ANTHROPIC_API_KEY` must already be set (invoice reading).
+   * `CRON_SECRET` (recommended): Vercel sends it to the cron jobs, which refuse
+     calls without it.
+   * Then the variables for **one** of the two ways in (step 4 or 5).
 3. **Who is emailed.** Check AP → Approvers has a Finance Executive for each
    entity, or fill in `AP_INBOX_NOTIFY` in app/config.py.
-4. **Gmail script.** Signed in **as the procurement mailbox**:
+4. **IMAP mailbox (DreamHost and other mail hosts).** On Vercel, Production:
+   * `AP_INBOX_IMAP_USER`: the full mailbox address, e.g. `procurement@yourdomain.com.my`.
+   * `AP_INBOX_IMAP_PASSWORD`: that mailbox's password. Mark it *Sensitive*.
+   * `AP_INBOX_IMAP_HOST` (optional): default `imap.dreamhost.com`.
+   * `AP_INBOX_IMAP_PORT` (optional): default `993` (SSL).
+   * `AP_INBOX_IMAP_FOLDER` (optional): default `INBOX`.
+   * `AP_INBOX_IMAP_DAYS` (optional): how far back the first check looks, default 3.
+
+   Redeploy. Within 5 minutes the AP Inbox page shows "Mailbox … checked 0 min
+   ago" (or press *Check mailbox now*). If the mailbox password is ever
+   changed, change it on Vercel too, or the banner turns red after 30 minutes.
+5. **Or a Gmail mailbox:** set `AP_INBOX_API_KEY` on Vercel to a long random
+   value (e.g. `openssl rand -hex 32`), then, signed in **as the procurement mailbox**:
    1. Go to <https://script.google.com> → *New project*, name it "APEX AP Inbox".
    2. Replace `Code.gs` with `scripts/gmail_intake/Code.gs` from this repository.
    3. *Project Settings* → *Script properties*:
@@ -105,7 +129,9 @@ for that user.
 
 ## Limits
 
-* Files over 3 MB can't pass through (Vercel's request limit) and are flagged.
+* Gmail: files over 3 MB can't pass through (Vercel's request limit) and are
+  flagged. IMAP: files up to 10 MB are read.
+* IMAP: up to 25 emails per check; a bigger backlog clears over the next checks.
 * Reading is very good but not perfect, especially on scans and handwriting.
   That is why a person confirms every draft.
 * Several invoices in one PDF are read as one. Split them and raise each one

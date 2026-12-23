@@ -51,7 +51,7 @@ def _ap_tables_missing(request: Request, exc: Exception):
     msg = ("The Vendor Bills module is not set up yet: its database tables are missing. "
            "Run db/ap_bills.sql (and db/ap_inbox.sql for the AP Inbox) on the database, then reload.")
     logging.getLogger("hexa").error("Missing table or column on %s: %s", request.url.path, exc)
-    if not (request.url.path.startswith(("/ap", "/api/ap/", "/api/jobs/ap-daily"))):
+    if not (request.url.path.startswith(("/ap", "/api/ap/", "/api/jobs/ap-daily", "/api/jobs/ap-inbox"))):
         return Response("Internal Server Error", status_code=500)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"error": msg, "errors": [msg]}, status_code=503)
