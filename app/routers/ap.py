@@ -216,6 +216,21 @@ async def ap_new(request: Request, from_: str = Query("", alias="from"), pr: str
                                     "pr_limits": AP_PR_REQUIRED_ABOVE, "po_tol": AP_PO_TOLERANCE_PCT})
 
 
+@router.get("/ap/claims/new")
+async def ap_claim_new(request: Request, pr: str = ""):
+    """A staff claim: business spend an employee paid to several vendors,
+    raised against its approved PR and repaid by bank transfer."""
+    user = get_current_user(request)
+    if user.get("role") not in AP_CREATE_ROLES:
+        raise HTTPException(403, "Your role can't raise AP requests")
+    pr_pick = None
+    if pr:
+        rows = _db().from_("ap_purchase_requests").select("id,entity").eq("id", pr).limit(1).execute().data or []
+        pr_pick = rows[0] if rows else None
+    from app.config import AP_PO_TOLERANCE_PCT
+    return _render(request, "claim_new", {"user": user, "orgs": ORGS, "pr_pick": pr_pick, "po_tol": AP_PO_TOLERANCE_PCT})
+
+
 def _resubmittable(db, request_id: str, user: dict) -> dict:
     """A rejected or cancelled request the user may raise again."""
     src = _get_request(db, request_id)
@@ -343,6 +358,7 @@ async def ap_create(
     kind: str = Form("bill"), amount: str = Form(""), pr_id: str = Form(""),
     reviewer_id: str = Form(""), approver_id: str = Form(""), inbox_id: str = Form(""),
     draft_id: str = Form(""), document: UploadFile | None = File(None),
+    receipts: list[UploadFile] | None = File(None),
 ):
     user = get_current_user(request)
     if user.get("role") not in AP_CREATE_ROLES:
@@ -383,12 +399,23 @@ async def ap_create(
         except Exception as e:
             return JSONResponse({"errors": [f"Could not check the vendor and accounts in Zoho: {e}"]},
                                 status_code=502)
-        if kind != rules.KIND_ADVANCE and (any(l.get("tax_id") for l in line_list if isinstance(l, dict)) or tag_list):
+        if kind == rules.KIND_BILL and (any(l.get("tax_id") for l in line_list if isinstance(l, dict)) or tag_list):
             taxes, tag_defs, warn = await _taxes_and_tags(org["id"])
             if warn:
                 return JSONResponse({"errors": warn}, status_code=502)
 
-    if kind == rules.KIND_ADVANCE:
+    receipt_files = []
+    if kind == rules.KIND_CLAIM:
+        for f in receipts or []:
+            if f is not None and f.filename:
+                receipt_files.append({"data": await f.read(), "name": f.filename, "mime": (f.content_type or "").lower()})
+        clean, errors = rules.validate_claim(
+            {"entity": entity, "vendor_id": vendor_id, "business_purpose": business_purpose, "fund_type": fund_type,
+             "exchange_rate": exchange_rate, "lines": line_list},
+            vendors=vendors, accounts=accounts, today=date.today(), receipts=receipt_files)
+        if not errors and not pr_id.strip():
+            errors = ["A staff claim is raised against the approved purchase request for the spend: choose it"]
+    elif kind == rules.KIND_ADVANCE:
         clean, errors = rules.validate_advance(
             {"entity": entity, "vendor_id": vendor_id, "invoice_number": invoice_number, "due_date": due_date,
              "amount": amount, "fund_type": fund_type, "business_purpose": business_purpose,
@@ -404,10 +431,26 @@ async def ap_create(
             vendors=vendors, accounts=accounts, today=date.today(), document=doc, taxes=taxes, tags=tag_defs)
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
-    if pr_id.strip() and not route_rules.may_bill_po(approver_rows(db), entity, user):
+    if kind == rules.KIND_CLAIM:
+        errors = _link_claim(db, clean, pr_id.strip())
+        if not errors:
+            from app.services.claim_pdf import build_claim_pdf
+            try:
+                pdf = build_claim_pdf({**clean, "prepared_by_name": user.get("name") or user.get("email", "")},
+                                      receipt_files)
+            except ValueError as e:
+                errors = [str(e)]
+            else:
+                if len(pdf) > rules.MAX_DOC_BYTES:
+                    errors = [f"The receipts come to {len(pdf) / 1024 / 1024:.1f} MB together; the Zoho bill takes up to "
+                              "10 MB: attach smaller scans or photos"]
+                doc = {"data": pdf, "name": f"Claim receipts {clean['invoice_number']}.pdf", "mime": "application/pdf"}
+        if errors:
+            return JSONResponse({"errors": errors}, status_code=422)
+    elif pr_id.strip() and not route_rules.may_bill_po(approver_rows(db), entity, user):
         return JSONResponse({"errors": [f"Bills against a purchase order are raised by {(entity or '').upper()}'s "
                                         "Finance Executive: send them the invoice"]}, status_code=403)
-    errors = _link_po(db, clean, pr_id.strip())
+    errors = [] if kind == rules.KIND_CLAIM else _link_po(db, clean, pr_id.strip())
     if errors:
         return JSONResponse({"errors": errors}, status_code=422)
     matched = bool(clean.get("pr_id")) and (clean.get("po_match") or {}).get("status") == "matched"
@@ -458,6 +501,24 @@ def _link_po(db, clean: dict, pr_id: str) -> list:
     return []
 
 
+def _link_claim(db, clean: dict, pr_id: str) -> list:
+    """Raise a staff claim against its approved PR: it counts against what is
+    left on the PR (finance approval only when within it). The PR's vendor and
+    PO don't apply, so the Zoho bill is not linked to the PO."""
+    rows = db.from_("ap_purchase_requests").select("*").eq("id", pr_id).limit(1).execute().data or []
+    if not rows:
+        return ["That purchase request is not in APEX"]
+    pr = rows[0]
+    linked = db.from_("ap_requests").select("pr_id,status,gross_amount,total_amount").eq("pr_id", pr_id).execute().data or []
+    match, errors = pr_rules.match_claim(pr, entity=clean["entity"], currency=clean["currency"],
+                                         gross=float(clean["gross_amount"]), billed=pr_rules.billed_against(pr_id, linked))
+    if errors:
+        return errors
+    clean.update(pr_id=pr["id"], pr_reference=pr["reference"], po_match=match,
+                 needs_final=pr_rules.bill_needs_final(clean["entity"], clean["total_base"], match))
+    return []
+
+
 async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict | None = None, ip=None,
                         recurring: dict | None = None, known_read: dict | None = None) -> tuple[dict | None, tuple[str, int] | None]:
     """Save a validated request and send it for approval. Shared by the form
@@ -471,6 +532,8 @@ async def store_request(db, clean: dict, doc: dict, preparer: dict, *, src: dict
     invoice_read, check = None, None
     if clean.get("kind") == rules.KIND_ADVANCE:
         pass                                   # a quotation / PO, not an invoice to check
+    elif clean.get("kind") == rules.KIND_CLAIM:
+        check = {"status": "claim", "message": f"Staff claim: {len(clean['lines'])} receipt line(s), receipts in the attached PDF"}
     elif recurring:
         check = {"status": "recurring",
                  "message": f"Raised by recurring template from {recurring['source_reference']}; "
@@ -613,8 +676,8 @@ def _token_row(db, token: str) -> dict | None:
 def _check_html(check: dict | None) -> str:
     if not check:
         return ""
-    color = {"match": "#16a34a", "mismatch": "#b91c1c"}.get(check.get("status"), "#b45309")
-    return (f"<tr><td class='k'>Invoice check</td><td style='color:{color};font-weight:600'>"
+    color = {"match": "#16a34a", "mismatch": "#b91c1c", "claim": "#475569"}.get(check.get("status"), "#b45309")
+    return (f"<tr><td class='k'>{'Receipts' if check.get('status') == 'claim' else 'Invoice check'}</td><td style='color:{color};font-weight:600'>"
             f"{html.escape(check.get('message') or '')}</td></tr>")
 
 
@@ -623,7 +686,8 @@ def _po_html(req: dict) -> str:
     if not req.get("pr_id") or not m:
         return ""
     color = "#16a34a" if m.get("status") == "matched" else "#b91c1c"
-    return (f"<tr><td class='k'>Purchase order</td><td><b>{html.escape(req.get('pr_reference') or '')}</b> · "
+    label = "Purchase request" if req.get("kind") == rules.KIND_CLAIM else "Purchase order"
+    return (f"<tr><td class='k'>{label}</td><td><b>{html.escape(req.get('pr_reference') or '')}</b> · "
             f"<span style='color:{color};font-weight:600'>{html.escape(m.get('message') or '')}</span></td></tr>")
 
 
@@ -648,23 +712,27 @@ def _summary_html(req: dict) -> str:
     rate = (f"<tr><td class='k'>Exchange rate</td><td>{float(req['exchange_rate']):,.6f} → "
             f"{get_entity_currency(req['entity'])} {float(req['total_base']):,.2f}</td></tr>"
             if req.get("exchange_rate") else "")
+    claim = req.get("kind") == rules.KIND_CLAIM
     return (f"<table>"
             f"<tr><td class='k'>Reference</td><td><b>{e(req['reference'])}</b></td></tr>"
             f"<tr><td class='k'>Entity</td><td>{e(req.get('entity_name') or req['entity'])}</td></tr>"
-            f"<tr><td class='k'>Vendor</td><td>{e(req['vendor_name'])}</td></tr>"
-            f"<tr><td class='k'>Invoice</td><td>{e(req['invoice_number'])} dated {str(req['invoice_date'])[:10]}, "
-            f"due {str(req['due_date'])[:10]}</td></tr>"
+            + (f"<tr><td class='k'>Staff claim</td><td>Repaid to <b>{e(req['vendor_name'])}</b> by bank transfer "
+               f"({e(req['invoice_number'])})</td></tr>" if claim else
+               f"<tr><td class='k'>Vendor</td><td>{e(req['vendor_name'])}</td></tr>"
+               f"<tr><td class='k'>Invoice</td><td>{e(req['invoice_number'])} dated {str(req['invoice_date'])[:10]}, "
+               f"due {str(req['due_date'])[:10]}</td></tr>")
             + (f"<tr><td class='k'>Invoice total</td><td>{ccy} {float(req.get('gross_amount') or 0):,.2f} "
                f"(tax {ccy} {float(req.get('tax_total') or 0):,.2f})</td></tr>" if req.get("tax_total") else "")
             + (f"<tr><td class='k'>Withholding tax</td><td>{e(req.get('wht_label') or '')} − {ccy} "
                f"{float(req['wht_amount']):,.2f}</td></tr>" if req.get("wht_amount") else "")
-            + f"<tr><td class='k'>Due to vendor</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
+            + f"<tr><td class='k'>{'To repay' if claim else 'Due to vendor'}</td><td><b>{ccy} {float(req['total_amount']):,.2f}</b></td></tr>{rate}"
             + _check_html(req.get("amount_check")) + _po_html(req) +
             f"<tr><td class='k'>Fund type</td><td>{e(AP_FUND_TYPES.get(req['fund_type'], req['fund_type']))}</td></tr>"
             f"<tr><td class='k'>Purpose</td><td>{e(req['business_purpose'])}</td></tr>"
-            f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
-            f"<tr><td class='k'>Registration form</td><td>{e(req.get('vendor_registration') or '')}</td></tr>"
-            f"<tr><td class='k'>Prepared by</td><td>{e(req.get('prepared_by_name') or '')}</td></tr>"
+            + ("" if claim else
+               f"<tr><td class='k'>Contract on file</td><td>{e(req.get('contract_on_file') or '')}</td></tr>"
+               f"<tr><td class='k'>Registration form</td><td>{e(req.get('vendor_registration') or '')}</td></tr>")
+            + f"<tr><td class='k'>Prepared by</td><td>{e(req.get('prepared_by_name') or '')}</td></tr>"
             + (f"<tr><td class='k'>Reporting tags</td><td>{e(' · '.join(t['tag_name'] + ': ' + t['option_name'] for t in req['tags']))}</td></tr>"
                if req.get("tags") else "")
             + _route_html(req)

@@ -43,7 +43,7 @@
       <thead><tr>{% if entity %}<th></th>{% endif %}<th>Reference</th><th>Entity</th><th>Vendor</th><th>Invoice</th><th>Due</th><th>Age</th><th style="text-align:right">Balance</th>{% if entity %}<th style="text-align:right">Pay now</th>{% endif %}<th>Batch</th></tr></thead>
       <tbody>{% for r in unpaid %}
         <tr>{% if entity %}<td>{% if not r.payment_batch_id %}<input type="checkbox" class="ap-pick" value="{{ r.id }}">{% endif %}</td>{% endif %}
-          <td><a href="#" hx-get="/ap/{{ r.id }}" hx-target="#main-content" hx-push-url="true">{{ r.reference }}</a>{% if r.kind == 'advance' %} <span class="badge badge-info">Advance</span>{% endif %}</td>
+          <td><a href="#" hx-get="/ap/{{ r.id }}" hx-target="#main-content" hx-push-url="true">{{ r.reference }}</a>{% if r.kind == 'advance' %} <span class="badge badge-info">Advance</span>{% elif r.kind == 'claim' %} <span class="badge badge-info">Staff claim</span>{% endif %}</td>
           <td>{{ r.entity }}</td><td>{{ r.vendor_name }}</td><td>{{ r.invoice_number }}</td><td>{{ (r.due_date|string)[:10] }}</td>
           <td><span class="badge badge-{% if r.bucket == 'Not due' %}neutral{% elif r.bucket == '1–30 days' %}warning{% else %}danger{% endif %}">{{ r.bucket }}</span></td>
           <td style="text-align:right;white-space:nowrap">{{ r.currency }} {{ money(r.balance) }}

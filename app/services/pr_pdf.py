@@ -106,9 +106,9 @@ def _date(v) -> str:
 class _Pages(rl_canvas.Canvas):
     """Draws the header and footer on every page, with "Page x of y"."""
 
-    def __init__(self, *a, ref="", generated="", **k):
+    def __init__(self, *a, ref="", generated="", heading="PURCHASE REQUEST", **k):
         super().__init__(*a, **k)
-        self._saved, self._ref, self._generated = [], ref, generated
+        self._saved, self._ref, self._generated, self._heading = [], ref, generated, heading
 
     def showPage(self):
         self._saved.append(dict(self.__dict__))
@@ -129,7 +129,7 @@ class _Pages(rl_canvas.Canvas):
             self.drawImage(str(LOGO), 16 * mm, h - 19 * mm, lw, lw * LOGO_RATIO, mask="auto")
         self.setFont("Helvetica-Bold", 8)
         self.setFillColor(INK)
-        self.drawRightString(w - 16 * mm, h - 14 * mm, "PURCHASE REQUEST")
+        self.drawRightString(w - 16 * mm, h - 14 * mm, self._heading)
         self.setFont("Helvetica", 8)
         self.setFillColor(MUTED)
         self.drawRightString(w - 16 * mm, h - 18 * mm, self._ref)
@@ -148,7 +148,8 @@ class _Pages(rl_canvas.Canvas):
         self.line(16 * mm, 14 * mm, w - 16 * mm, 14 * mm)
         self.setFont("Helvetica", 7)
         self.setFillColor(FAINT)
-        self.drawString(16 * mm, 10 * mm, f"Hexamatics Group  ·  APEX read-only record  ·  {self._generated}")
+        self.drawString(16 * mm, 10 * mm, "  ·  ".join(x for x in ("Hexamatics Group", "APEX read-only record",
+                                                                 self._generated) if x))
         self.drawRightString(w - 16 * mm, 10 * mm, f"Page {self._pageNumber} of {total}")
 
 

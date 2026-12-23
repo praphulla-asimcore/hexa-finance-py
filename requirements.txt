@@ -15,3 +15,5 @@ reportlab>=4.0
 resend>=2.5
 anthropic>=2.18
 python-dotenv>=1.0
+pypdf>=4.0
+pillow>=10.0

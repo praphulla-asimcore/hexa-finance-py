@@ -98,6 +98,29 @@ A rejected or cancelled request can be raised again once ("Edit and resubmit"): 
 form is prefilled, the old invoice file is reused unless a new one is attached, and
 the two requests are linked.
 
+## Staff claims — `/ap/claims/new`
+Business spend an employee paid themselves to several vendors (flights, hotel,
+transport for a client visit) is repaid as a **staff claim** (AP – Overheads →
+*New staff claim*, or *Raise staff claim* on an approved PR). Personal claims of
+local employees (medical, allowances) go through payroll, not here.
+
+* **Against a PR:** a claim is always raised against an approved purchase request
+  of the entity (approved with or without a PO). It counts against what is left on
+  the PR like a bill against a PO: within it (plus `AP_PO_TOLERANCE_PCT`) it needs
+  Finance Approval only, over it the full route. The PR's vendor and PO don't apply,
+  and the claim must be in the PR's currency.
+* **Lines and receipts:** one line per receipt (date, who was paid, what for,
+  expense account, amount) and the receipt files (PDF, JPG or PNG, several).
+  APEX merges them into one PDF: a Hexa cover listing the lines, then each receipt
+  (`app/services/claim_pdf.py`). That PDF is what approvers see and what is attached
+  to the Zoho bill; up to 10 MB in all.
+* **Repaid to:** the employee's contact in the entity's Zoho Books, with their bank
+  details. Finance adds each claimant once as a vendor contact.
+* **On approval:** a Zoho bill to the employee, one line per receipt, numbered
+  `CLAIM-<date>-<code>`, not linked to any PO. It is paid in the AP payment batches
+  with the vendor bills (shown as *Staff claim*).
+* Stored as an AP request with `kind = 'claim'`: no database change.
+
 ## Drafts
 Bills and purchase requests can be saved half-filled with **Save as draft** (under
 *Submit for approval*) and finished later. A draft keeps everything on the form,

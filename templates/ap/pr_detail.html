@@ -10,6 +10,9 @@
       {% if pr.status == 'po_issued' and can_bill %}
       <button class="btn btn-primary" hx-get="/ap/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise bill against this PO</button>
       {% endif %}
+      {% if pr.status in ['approved', 'po_issued', 'po_failed'] and user.role in ['admin','preparer','approver','reviewer','ap_preparer'] %}
+      <button class="btn btn-secondary" hx-get="/ap/claims/new?pr={{ pr.id }}" hx-target="#main-content" hx-push-url="true">Raise staff claim</button>
+      {% endif %}
       <a class="btn btn-secondary" href="/api/ap/pr/{{ pr.id }}/pdf" download>Download PDF</a>
       <button class="btn btn-secondary" hx-get="/ap/pr" hx-target="#main-content" hx-push-url="true">Back to list</button>
     </div>
@@ -93,7 +96,7 @@
       <thead><tr><th>Reference</th><th>Invoice</th><th>Check</th><th style="text-align:right">Invoice total</th><th>Status</th><th>Zoho Bill</th></tr></thead>
       <tbody>{% for b in bills %}{% set bl = bill_labels.get(b.status, (b.status, 'neutral')) %}
         <tr class="bene-row" style="cursor:pointer" hx-get="/ap/{{ b.id }}" hx-target="#main-content" hx-push-url="true">
-          <td><span class="pf-ref-tag">{{ b.reference }}</span></td><td>{{ b.invoice_number }}{% if b.kind == 'advance' %} (advance){% endif %}</td>
+          <td><span class="pf-ref-tag">{{ b.reference }}</span></td><td>{{ b.invoice_number }}{% if b.kind == 'advance' %} (advance){% elif b.kind == 'claim' %} (staff claim, {{ b.vendor_name }}){% endif %}</td>
           <td>{% if b.po_match %}<span class="badge badge-{% if b.po_match.status == 'matched' %}success{% else %}danger{% endif %}">{{ b.po_match.status }}</span>{% endif %}</td>
           <td style="text-align:right">{{ money(b.currency, b.gross_amount or b.total_amount) }}</td>
           <td><span class="badge badge-{{ bl[1] }}">{{ bl[0] }}</span></td><td>{{ b.zoho_bill_number or '—' }}</td></tr>
