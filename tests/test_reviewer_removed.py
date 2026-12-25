@@ -1,5 +1,5 @@
 """A case sent for check approval before its entity's reviewer step was removed
-(PTHIT, 2026-12-07) moves on to the final approver instead of waiting forever
+(HNPL, 2026-10-28; PTHIT until 2026-12-25) moves on to the final approver instead of waiting forever
 on the old reviewer's link."""
 import asyncio
 
@@ -66,9 +66,9 @@ def _mute(monkeypatch):
     return sent
 
 
-def test_parked_pthit_case_moves_to_final_approver(monkeypatch):
+def test_parked_case_moves_to_final_approver(monkeypatch):
     sent = _mute(monkeypatch)
-    kase, db = _parked("PTHIT")
+    kase, db = _parked("HNPL")
     out = asyncio.run(pc._skip_removed_reviewer(db, kase, "tester"))
     assert out["status"] == db.tables["payroll_cases"][0]["status"] == "check_reviewer_approved"
     toks = {t["token"]: t for t in db.tables["payroll_approval_tokens"]}
@@ -94,11 +94,11 @@ def test_entities_that_keep_a_reviewer_are_untouched(monkeypatch):
 
 def test_old_reviewer_link_cannot_approve(monkeypatch):
     sent = _mute(monkeypatch)
-    kase, db = _parked("PTHIT")
+    kase, db = _parked("HNPL")
     db.tables["payroll_approval_tokens"][0]["payroll_cases"] = kase
     monkeypatch.setattr(pc, "get_db", lambda: db)
     resp = asyncio.run(pc.email_approve("old", "approve"))
-    assert b"reviewer step for PTHIT has been removed" in resp.body
+    assert b"reviewer step for HNPL has been removed" in resp.body
     assert db.tables["payroll_cases"][0]["status"] == "check_reviewer_approved"
     assert "check_reviewer_name" not in db.tables["payroll_cases"][0]
     assert sent == [APPROVERS["final"]["email"]]

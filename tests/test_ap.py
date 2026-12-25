@@ -103,8 +103,9 @@ def test_amount_based_routing(monkeypatch):
     assert rules.needs_final_approval("HCSSB", 10000) is False
     assert rules.needs_final_approval("HCSSB", 10000.01) is True
     assert rules.needs_final_approval("APHHR", 1) is True             # no limit set → final always
-    assert rules.needs_final_approval("PTHIT", 1) is True             # no reviewer → final always
-    assert rules.first_approver("PTHIT")[0] == "final"
+    assert rules.needs_final_approval("HNPL", 1) is True              # no reviewer → final always
+    assert rules.first_approver("HNPL")[0] == "final"
+    assert rules.first_approver("PTHIT")[0] == "reviewer"             # Ali Qureshi, then final
     assert rules.first_approver("HCSSB")[0] == "reviewer"
 
 
