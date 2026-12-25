@@ -219,6 +219,26 @@ def test_negative_net_goes_to_other_receivables_and_back_to_salary_ctc(entities)
     assert round(sum(got.values()), 2) == 0
 
 
+def test_december_pph21_refund_is_a_debit_to_pph21_payable():
+    """December annual calculation (PMK 168/2023): TER withheld Jan-Nov above
+    the year's tax is refunded in the pay, as a negative PPh 21."""
+    emp = {"name": "Refund", "costCentre": "HUAWEI", "grossSalary": 15_000_000, "pph21": -1_500_000,
+           "bpjsTkEmployee": 450_000, "bpjsKesEmployee": 120_000, "netSalary": 15_930_000}
+    lines, carried, problem = ida.id_person_lines(emp)
+    assert problem is None and carried == 0
+    got = {k: a for k, a, _l in lines}
+    assert got["pph21"] == 1_500_000                      # debit: lowers the PPh 21 payable
+    assert got["accrued_salaries"] == -15_930_000         # the refund is paid in the net
+    assert round(sum(got.values()), 2) == 0
+    emp = {"name": "B", "costCentre": "HUAWEI", "grossSalary": 100, "bpjsTkEmployee": -5, "netSalary": 105}
+    assert "negative BPJS or deduction" in ida.id_person_lines(emp)[2]
+
+
+def test_pkwtt_end_date_means_no_end_date():
+    assert ida.leaving_month({"endDate": "PKWTT"}) is None
+    assert ida.leaving_month({"endDate": "PKWTT", "resignDate": "2026-12-05"}) == "2026-12"
+
+
 def test_thr_already_paid_and_unbalanced_rows_are_refused():
     emp = {"name": "T", "costCentre": "HUAWEI", "grossSalary": 100, "netSalary": 100, "thrPaid": 50}
     assert "THR (Already paid)" in ida.id_person_lines(emp)[2]

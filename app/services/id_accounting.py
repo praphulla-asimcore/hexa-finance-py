@@ -438,8 +438,12 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
                ("er_bpjs", g("bpjsKesEmployer"), "Employer BPJS Kesehatan"),
                ("salary_advance", g("advanceDeduction"), "Advance Deduction"),
                *_nontax_credits(emp, g("nonTaxableDeduction"))]
-    if any(a < 0 for _k, a, _l in credits) or g("nonTaxableAddition") < 0:
-        return [], 0.0, f"{name}: negative tax, BPJS or deduction in the pay row — check the file"
+    # A negative PPh 21 is allowed: the December (or leaving-month) annual
+    # calculation refunds tax withheld at TER rates Jan-Nov above the year's
+    # Article 17 tax (PMK 168/2023). It is booked as a debit to PPh 21 payable,
+    # which lowers the month's PPh 21 remittance, and paid in the Net Transfer.
+    if any(a < 0 for k, a, _l in credits if k != "pph21") or g("nonTaxableAddition") < 0:
+        return [], 0.0, f"{name}: negative BPJS or deduction in the pay row — check the file"
     cost = _r2(g("grossSalary") + g("nonTaxableAddition") + g("bpjsTkEmployer") + g("bpjsKesEmployer"))
     net = g("netSalary")
     worked = _r2(g("grossSalary") - g("pph21") - g("bpjsTkEmployee") - g("bpjsKesEmployee")
@@ -590,6 +594,8 @@ def _year_month(v) -> str | None:
     Anything else raises, so a date that cannot be read is never guessed."""
     if v in (None, ""):
         return None
+    if str(v).strip().upper() in ("PKWTT", "PERMANENT", "-"):
+        return None                    # permanent contract (PKWTT): no end date
     if hasattr(v, "year") and hasattr(v, "month"):
         return f"{v.year:04d}-{v.month:02d}"
     m = re.match(r"^(\d{4})-(\d{2})-\d{2}", str(v).strip())
