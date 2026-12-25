@@ -958,3 +958,31 @@ def test_every_fixed_pthit_account_is_pinned():
     nothing and the whole accrual refuses (finance, 17 Dec: PTHIT journals
     could not be published). Every fixed account carries its ID."""
     assert all(ida.ID_ACCOUNT_IDS.values()), [k for k, v in ida.ID_ACCOUNT_IDS.items() if not v]
+
+
+def test_mandiri_file_is_kopras_own_template_filled_in():
+    """Kopra refused the re-saved template ("Invalid File Structure", 25 Dec
+    2026): the file must keep Kopra's sheets, A–W headings, picklist and
+    protection, with only the header and record cells written."""
+    import io, zipfile, warnings
+    import openpyxl
+    from app.services import bank_files as bf
+    rows = [{"method": "In-House", "accountNumber": "0700011032500", "currency": "IDR", "amount": 25142058.59,
+             "name": "Ade & Co", "bankCode": "", "remark": "Hexa Dec26 Salary"},
+            {"method": "Online", "accountNumber": "7951739210", "currency": "IDR", "amount": 1000,
+             "name": "Hamed", "bankCode": "BSMDIDJA", "remark": "Hexa Dec26 Salary"}]
+    data = bf.build_mandiri_bulk_xlsx(rows, "2026-12-31", bf.MANDIRI_IDR_DEBIT_ACCOUNT)
+    z, t = zipfile.ZipFile(io.BytesIO(data)), zipfile.ZipFile(bf.MANDIRI_TEMPLATE_PATH)
+    assert z.namelist() == t.namelist()
+    assert [n for n in t.namelist() if z.read(n) != t.read(n)] == ["xl/worksheets/sheet1.xml", "xl/sharedStrings.xml"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wb = openpyxl.load_workbook(io.BytesIO(data))
+    ws = wb[bf.MANDIRI_SHEET]
+    assert wb.sheetnames == ["INPUT TRANSACTION HERE", "List of Bank Codes", "Country Code", "Picklist"]
+    assert ws["W16"].value == "Underlying Document Code"
+    assert (ws["B14"].value, ws["C14"].value) == (20261231, "1240007373641")
+    assert [c.value for c in ws[19]][:11] == [1, "In-House", "0700011032500", "IDR", 25142058.59, "Ade & Co",
+                                             None, None, "OUR", None, "Hexa Dec26 Salary"]
+    assert ws["H20"].value == "BSMDIDJA" and ws["B21"].value is None
+    assert bf._validate_mandiri_bulk_xlsx(data, rows, "2026-12-31", bf.MANDIRI_IDR_DEBIT_ACCOUNT) == []
