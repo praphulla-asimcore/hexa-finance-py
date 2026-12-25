@@ -986,3 +986,29 @@ def test_mandiri_file_is_kopras_own_template_filled_in():
                                              None, None, "OUR", None, "Hexa Dec26 Salary"]
     assert ws["H20"].value == "BSMDIDJA" and ws["B21"].value is None
     assert bf._validate_mandiri_bulk_xlsx(data, rows, "2026-12-31", bf.MANDIRI_IDR_DEBIT_ACCOUNT) == []
+
+
+def test_kopra_rejections_are_routed_before_upload(entities):
+    """Kopra's Dec 2026 result: Online over Rp 50M rejected ("ONLINE
+    Threshold"), IDR into a USD account rejected, 9-digit BCA rejected.
+    Over 50M now goes BI FAST; the other two go on the manual list."""
+    import copy
+    ents = copy.deepcopy(entities)
+    emps = [e for ent in ents for e in ent["employees"]
+            if (e.get("payCurrency") or "IDR").upper() == "IDR" and float(e.get("netSalary") or 0) > 0]
+    big, usd, bca = emps[0], emps[1], emps[2]
+    for e, bank, acct in ((big, "Bank BCA", "0358262697"), (usd, "Bank Mandiri", "1240009929739"),
+                          (bca, "Bank BCA", "205434426")):
+        e.update(bankName=bank, bankAccountNumber=acct, bankProblem="", bankCode="")
+    big.update(netSalary=131_787_991.90, payNet=131_787_991.90)
+    usd["bankCurrency"] = "USD"
+    db = _DB()
+    asyncio.run(bf.generate_and_store_bank_files_id(_case(ents, payment_date="2026-12-31"), db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    manual = {m["name"]: m["reason"] for m in cd["manualPayments"]}
+    assert "USD account" in manual[usd["name"]] and "BCA account has 9 digits" in manual[bca["name"]]
+    _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    rec = {r[4]: r for r in recs}[big["name"]]
+    assert rec[0] == "BI FAST" and rec[6] == "CENAIDJA"
+    assert all(r[0] == "In-House" or r[3] <= bf.MANDIRI_ONLINE_MAX or r[0] == "BI FAST" for r in recs)
+    assert not [i for i in cd["crosscheck"].get("issues", []) if i["code"].startswith("MANDIRI")]

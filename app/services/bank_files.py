@@ -1191,6 +1191,14 @@ MANDIRI_IDR_DEBIT_ACCOUNT = "1240007373641"
 # so USD payees stay on the manual list until it is set.
 MANDIRI_USD_DEBIT_ACCOUNT = ""
 MANDIRI_ACCOUNT_LEN = 13                         # every Bank Mandiri account
+BCA_ACCOUNT_LEN = 10                             # every BCA account (Kopra rejected 9-digit ones, Dec 2026)
+# Kopra's Online (real-time) transfer limit: Dec 2026 upload passed Online
+# records up to Rp 49.2M and rejected every one from Rp 52.97M ("Amount
+# should less than ONLINE Threshold"). Above it a record goes BI FAST (Bank
+# Indonesia's real-time transfer, Rp 250M a transfer; same mandatory fields
+# as Online: account, amount, bank code); above that, by hand.
+MANDIRI_ONLINE_MAX = 50_000_000
+MANDIRI_BIFAST_MAX = 250_000_000
 MANDIRI_CHARGE = "OUR"
 MANDIRI_NAME_MAX = 70
 # Destination Bank Code for Online transfers: Mandiri's own "List of Bank
@@ -1339,8 +1347,8 @@ def _validate_mandiri_bulk_xlsx(xlsx_bytes: bytes, expected: list, transfer_date
         acct = str(acct or "")
         missing = [label for label, ok in (
             ("account", acct.isdigit()), ("amount", isinstance(amount, (int, float)) and amount > 0),
-            ("bank code", method != "Online" or bool(code))) if not ok]
-        if method not in ("In-House", "Online"):
+            ("bank code", method == "In-House" or bool(code))) if not ok]
+        if method not in ("In-House", "Online", "BI FAST"):
             missing.append(f"transfer method {method!r}")
         if missing:
             issues.append({"level": "critical", "code": "MANDIRI_RECORD",
@@ -1386,7 +1394,7 @@ def _with_finance_profile_banks(kase: dict, db) -> dict:
 async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) -> dict:
     """PTHIT: IDR payees → Bank Mandiri MCM bulk-transfer file, debited from
     Bank_Mandiri_IDR — Mandiri holders In-House, other banks Online with their
-    bank code. Everyone else goes on "Manual Payments" with the reason: a
+    bank code (BI FAST above Kopra's Rp 50M Online limit). Everyone else goes on "Manual Payments" with the reason: a
     Bank Mandiri account that isn't 13 digits, a bank with no known code, a
     bank detail the pay file flagged, or a USD payee while the USD debit
     account isn't on file. Bank details are the pay file's own "Bank
@@ -1434,12 +1442,22 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
                       " — correct it in the pay file")
         elif not is_mandiri and not code:
             reason = f"No Mandiri bank code for {p['bankName'] or 'bank not given'} — pay by hand"
+        elif ccy == "IDR" and p.get("bankCurrency") == "USD":
+            reason = ("USD account — Kopra won't credit IDR to it; pay from Bank_Mandiri_USD "
+                      "(USD debit account not set up for bulk upload)")
+        elif code == "CENAIDJA" and len(p["accountNumber"]) != BCA_ACCOUNT_LEN:
+            reason = (f"BCA account has {len(p['accountNumber'])} digits, not {BCA_ACCOUNT_LEN}"
+                      " — correct it in the pay file")
+        elif not is_mandiri and p["payAmount"] > MANDIRI_BIFAST_MAX:
+            reason = f"Over Rp {MANDIRI_BIFAST_MAX:,} — above Kopra's BI FAST limit; pay by RTGS by hand"
         else:
             reason = ""
         if reason:
             manual.append({**p, "reason": reason + (f" — USD {p['payAmount']:,.2f}" if ccy == "USD" else "")})
         else:
-            upload.append({**p, "method": "In-House" if is_mandiri else "Online", "bankCode": code})
+            method = ("In-House" if is_mandiri else
+                      "Online" if p["payAmount"] <= MANDIRI_ONLINE_MAX else "BI FAST")
+            upload.append({**p, "method": method, "bankCode": code})
 
     upload_rows = [{"method": p["method"], "accountNumber": p["accountNumber"], "currency": "IDR",
                     "amount": round(p["payAmount"], 2), "name": _mandiri_name(p["payeeName"] or p["name"]),
@@ -1837,6 +1855,7 @@ def _payees_with_exclusions(kase: dict, db, triggered_by: str, use_consultant_db
                 "payAmount": float(emp.get("payNet") or emp.get("netSalary") or 0),
                 "bankProblem": emp.get("bankProblem") or "",
                 "bankCode": "" if matched else (emp.get("bankCode") or ""),
+                "bankCurrency": "" if matched else (emp.get("bankCurrency") or "").upper(),
             }
             if payee["amount"] <= 0:
                 continue
