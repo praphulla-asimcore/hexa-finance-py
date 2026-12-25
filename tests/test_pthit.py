@@ -32,7 +32,8 @@ SUB = ([None] * 13 + ["Galloping / Incentive", "Overtime", "BTA / Perdiem", "Lea
 
 
 def _row(project, name, ktp, *, basic, allow=0, add=None, unpaid=0, pph=0, ee=(0, 0, 0), er=(0, 0, 0),
-         nta=0, ntd=0, adv=0, thr_paid=0, net=None, status=None, nat="Local", bank="Bank Mandiri 1230004567890 a/n X"):
+         nta=0, ntd=0, adv=0, thr_paid=0, net=None, status=None, nat="Local", bank="Bank Mandiri 1230004567890 a/n X",
+         remarks="Monthly Tax will be borne by employee"):
     add = add or {}
     gross_m = basic + allow
     adds = [add.get(k, 0) for k in ("incentive", "overtime", "bta", "leave", "thr", "bonus", "grossup")]
@@ -40,14 +41,15 @@ def _row(project, name, ktp, *, basic, allow=0, add=None, unpaid=0, pph=0, ee=(0
     if net is None:
         net = gi - pph - sum(ee) + nta - ntd - adv - thr_paid
     return ([project, nat, status, name, None, None, None, ktp, ktp, "TK/0", basic, allow, gross_m]
-            + adds + [unpaid, gi, pph, *ee, *er, nta, ntd, adv, thr_paid, net, "Monthly Tax will be borne by employee",
+            + adds + [unpaid, gi, pph, *ee, *er, nta, ntd, adv, thr_paid, net, remarks,
                       bank, None, 0, "A", gi, 0.05, pph])
 
 
 IDR_ROWS = [
     _row("HUAWEI", "Budi Santoso", "3171000000000001", basic=10_000_000, allow=1_000_000,
          add={"overtime": 500_000}, pph=300_000, ee=(220_000, 110_000, 110_000), er=(466_400, 220_000, 440_000),
-         ntd=120_000, bank="Bank Mandiri : 131-00-0222963-3 a/n Budi Santoso"),
+         ntd=120_000, bank="Bank Mandiri : 131-00-0222963-3 a/n Budi Santoso",
+         remarks="Monthly Tax will be borne by employee. KITAS advance: 120.000"),
     _row("HUAWEI", "Wang Wei", "EA0000001", nat="Foreign", basic=50_000_000, allow=1_000_000, pph=6_000_000,
          ee=(1_020_000, 0, 120_000), er=(2_162_400, 0, 480_000), adv=4_500_000,
          bank="Bank BCA 4670286512 a/n Wang Wei"),
@@ -361,7 +363,7 @@ def test_revenue_journals_follow_finance_tracker():
               _billed("Amdocs", 9), _billed("Applications", 9), _billed("Link Net", 9), _billed("Mercans", 9),
               _billed("xFusion", 9), _billed("SUBEX-BSS", 9), _billed("Multiplier", 9),
               _billed("QualityKiosk", 9), _billed("HSPL", 9),
-              _billed("Acme", 70), _billed("HUAWEI", 0, endDate="2026-11-30")]
+              _billed("Acme", 70), _billed("HUAWEI", 0, endDate="2027-01-31")]   # not leaving: no billing needed
     journals, other, seen = ida.id_revenue_journals(people, "2026-11")
     assert [(j["key"], j["label"], j["amount"], j["count"]) for j in journals] == [
         ("revenue:ericsson", "Ericsson", 200_000, 1), ("revenue:huawei", "HUAWEI", 1_400_000, 2),
@@ -369,6 +371,55 @@ def test_revenue_journals_follow_finance_tracker():
     assert other == {"Acme": 70}                # on neither list: reported, not accrued
     assert seen == 32_900_000 + 9 * 9 + 70
     assert ida.account_label("revenue:novartis") == "Revenue - Sky Systems"
+
+
+def test_revenue_accrual_stops_when_billing_is_missing():
+    """Finance, 25 Dec 2026: revenue is never skipped for want of billing —
+    a Huawei leaver, or anyone at Ericsson / Novartis, with none stops it."""
+    for person in (_billed("HUAWEI", 0, endDate="2026-11-30"), _billed("Ericsson", 0), _billed("Novartis", 0)):
+        with pytest.raises(ValueError, match="no Total Billing"):
+            ida.id_revenue_journals([_billed("HUAWEI", 1_000_000, endDate="2026-11-30"), person], "2026-11")
+    assert ida.billing_required({"costCentre": "Ericsson"}) and not ida.billing_required({"costCentre": "HUAWEI"})
+
+
+def test_pay_file_total_billing_and_deduction_kinds():
+    """The pay file's Total Billing column feeds the revenue accrual; each
+    Non-Taxable Deduction's kind comes from its Type column or Remarks, and
+    one whose kind can't be read stops the accrual (finance, 25 Dec 2026)."""
+    head = list(HEAD) + ["Total Billing", "Non-Taxable Deduction Type"]
+    def row(name, ntd, kind=None, remarks="Monthly Tax will be borne by employee", billing=0, project="Ericsson"):
+        r = _row(project, name, name, basic=10_000_000, ntd=ntd, remarks=remarks, bank=f"Bank BCA 4670286512 a/n {name}")
+        return r + [billing, kind]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Dec 2026 (IDR)"
+    for r in [["Ericsson"], ["Salary Advise December 2026"], [], head, SUB,
+              row("Typed", 650_000, kind="Travel", billing=12_000_000),
+              row("Split", 650_000, kind="Travel: 400,000; Laptop rental: 250.000", billing=12_000_000),
+              row("In Remarks", 650_000, remarks="Tax borne by employee; Bluebird: 650,000", billing=12_000_000),
+              row("No Kind", 650_000, billing=12_000_000),
+              row("Unknown Kind", 650_000, kind="Penalty", billing=12_000_000),
+              row("No Billing", 0)]:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    ppl = _people(parse_excel_buffer(buf.getvalue(), "ID"))
+    assert ppl["Typed"]["totalBilling"] == 12_000_000
+    assert ppl["Typed"]["nonTaxableDeductions"] == {"travel": 650_000}
+    assert ppl["Split"]["nonTaxableDeductions"] == {"travel": 400_000, "laptop": 250_000}
+    assert ppl["In Remarks"]["nonTaxableDeductions"] == {"transport": 650_000}
+    lines, _c, problem = ida.id_person_lines(ppl["Split"])
+    assert problem is None
+    assert {(k, a) for k, a, l in lines if "Non-Taxable" in l} == {("travel:ericsson", -400_000),
+                                                                    ("laptop:ericsson", -250_000)}
+    for name, why in (("No Kind", "no kind given"), ("Unknown Kind", "'Penalty' is not on finance's list")):
+        _l, _c, problem = ida.id_person_lines(ppl[name])
+        assert problem and why in problem and "KITAS" not in problem.split("—")[0]
+    chk = pc._build_check_data(parse_excel_buffer(buf.getvalue(), "ID"), None, currency="IDR", country="ID")
+    codes = {(f["code"], f["employee"]) for f in chk["flags"]}
+    assert ("MISSING_BILLING", "No Billing") in codes
+    assert ("CANNOT_ACCRUE", "No Kind") in codes and ("CANNOT_ACCRUE", "Unknown Kind") in codes
+    assert not any(f["code"] == "MISSING_BILLING" and f["employee"] == "Typed" for f in chk["flags"])
 
 
 def test_unreadable_huawei_end_date_is_refused_not_guessed():
@@ -507,7 +558,7 @@ def test_mandiri_file_refuses_what_it_cannot_send(entities):
     for ent in ents:
         for e in ent["employees"]:
             if e["name"] == "Riza Example":
-                e["bankAccountNumber"] = "700012345678"          # leading 0 lost
+                e["bankAccountNumber"] = "124001020601"          # a digit short, not a lost leading 0
             if e["name"] == "Ika Contractor":
                 e["bankName"] = "Bank Antah Berantah"
     db = _DB()
@@ -519,6 +570,29 @@ def test_mandiri_file_refuses_what_it_cannot_send(entities):
     assert "No Mandiri bank code for Bank Antah Berantah" in reasons["Ika Contractor"]
     _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
     assert {r[4] for r in recs} == {"Budi Santoso", "Wang Wei"}
+
+
+def test_mandiri_account_that_lost_its_leading_zero_is_put_back(entities):
+    """Finance, 25 Dec 2026: a 12-digit Mandiri account starting 700 is the
+    13-digit 0700… account — paid in the bulk file, with the fix shown."""
+    import copy
+    ents = copy.deepcopy(entities)
+    for ent in ents:
+        for e in ent["employees"]:
+            if e["name"] == "Riza Example":
+                e["bankAccountNumber"] = "700013113548"
+    chk = pc._build_check_data(ents, None, currency="IDR", country="ID")
+    fixed = [f for f in chk["flags"] if f["code"] == "BANK_ACCOUNT_CORRECTED"]
+    assert [f["employee"] for f in fixed] == ["Riza Example"] and "0700013113548" in fixed[0]["reason"]
+    db = _DB()
+    asyncio.run(bf.generate_and_store_bank_files_id(_case(ents, payment_date="2026-10-01"), db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    assert cd["crosscheck"]["ok"], cd["crosscheck"]
+    assert "Riza Example" not in {m["name"] for m in cd["manualPayments"]}
+    _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    assert {r[4]: r[1] for r in recs}["Riza Example"] == "0700013113548"
+    assert bf.fix_mandiri_account("Bank BCA", "700013113548") == ("700013113548", "")
+    assert bf.fix_mandiri_account("Bank Mandiri", "123456789012") == ("123456789012", "")
 
 
 def test_mandiri_validator_catches_a_tampered_file():

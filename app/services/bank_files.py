@@ -1205,6 +1205,19 @@ def is_bank_mandiri(bank_name: str) -> bool:
     return norm_bank_name(bank_name) == "mandiri"
 
 
+def fix_mandiri_account(bank_name: str, account: str) -> tuple[str, str]:
+    """(account, note). A Bank Mandiri account of 12 digits starting 700 has
+    lost its leading 0 in Excel; finance (25 Dec 2026) agreed it is always
+    the 13-digit 0700… account, so the 0 is put back and the note says so.
+    Anything else comes back unchanged with no note."""
+    acct = str(account or "")
+    if is_bank_mandiri(bank_name) and len(acct) == MANDIRI_ACCOUNT_LEN - 1 and acct.isdigit() \
+            and acct.startswith("700"):
+        fixed = "0" + acct
+        return fixed, f"Bank Mandiri account {acct} had 12 digits — leading 0 put back: {fixed}"
+    return acct, ""
+
+
 def mandiri_bank_code(bank_name: str) -> str:
     from app.services.id_bank_codes import bank_code
     return bank_code(bank_name)
@@ -1311,7 +1324,8 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
     Bank Mandiri account that isn't 13 digits, a bank with no known code, a
     bank detail the pay file flagged, or a USD payee while the USD debit
     account isn't on file. Bank details are the pay file's own "Bank
-    Transfer" column — never fixed up."""
+    Transfer" column — never fixed up, except a Mandiri account that lost
+    its leading 0 (fix_mandiri_account)."""
     sel = _payees_with_exclusions(_with_finance_profile_banks(kase, db), db, triggered_by,
                                   use_consultant_db=False)
     if sel["excludedDocGate"] and not sel["payees"]:
@@ -1323,6 +1337,11 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
         remark = f"Hexa {calendar.month_abbr[int(period[4:6])]}{period[2:4]} Salary"   # "Hexa Sep26 Salary"
     else:
         remark = f"Hexa {mo}{yr[2:]} Salary"
+
+    # A Mandiri account that lost its leading 0 is put back before anything
+    # else reads it, so the bank file and the cross-check use the same number.
+    for p in sel["payees"]:
+        p["accountNumber"], p["accountNote"] = fix_mandiri_account(p["bankName"], p["accountNumber"])
 
     upload, manual = [], []
     for p in sel["payees"]:
@@ -1369,9 +1388,10 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
           ["Case", kase.get("reference", "")], ["Upload file", file_name if upload else "— (no payees)"],
           ["Total", round(sum(r["amount"] for r in upload_rows), 2)]],
          ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount (IDR)",
-          "Transfer Method", "Bank Code"],
+          "Transfer Method", "Bank Code", "Note"],
          [[n, p["payeeName"], p["employeeId"], p["costCentre"], p["bankName"], p["accountNumber"],
-           u["amount"], u["method"], u["bankCode"]] for n, (p, u) in enumerate(zip(upload, upload_rows), 1)]),
+           u["amount"], u["method"], u["bankCode"], p.get("accountNote") or ""]
+          for n, (p, u) in enumerate(zip(upload, upload_rows), 1)]),
         ("Manual Payments", [["Pay these by hand — USD payees from Bank_Mandiri_USD, IDR from Bank_Mandiri_IDR."]],
          ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount", "Currency",
           "Account Holder", "Reason"],

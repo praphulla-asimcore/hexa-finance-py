@@ -218,11 +218,18 @@ def _id_columns(head, sub) -> tuple[dict, list]:
         "basicSalary": first("basic salary"), "allowance": first("allowance"),
         "monthlyGross": first("gross salary"), "taxableDeduction": first("(taxable) deduction"),
         "grossIncome": main.get("gross income"), "pph21": first("pph 21", "pph21"),
-        "nonTaxableAddition": first("non-taxable addition"), "nonTaxableDeduction": first("non-taxable deduction"),
+        "nonTaxableAddition": first("non-taxable addition"),
+        "nonTaxableDeduction": next((i for n, i in sorted(main.items(), key=lambda kv: kv[1])
+                                     if n.startswith("non-taxable deduction") and "type" not in n), None),
         "advanceDeduction": first("advance deduction"),
         "thrPaid": next((i for n, i in main.items() if n.startswith("thr") and "already paid" in n), None),
         "net": first("net transfer", "nett transfer"),
         "remarks": first("remarks"), "bankTransfer": first("bank transfer"),
+        # Finance (25 Dec 2026): billing for the revenue accrual, and the kind
+        # of each Non-Taxable Deduction (or it is written in Remarks).
+        "totalBilling": first("total billing"),
+        "nonTaxableDeductionType": first("non-taxable deduction type", "non taxable deduction type",
+                                         "deduction type"),
     }
     missing = [f for f in ("project", "name", "grossIncome", "pph21", "net") if cols[f] is None]
 
@@ -281,6 +288,58 @@ def parse_id_bank_transfer(text: str) -> dict:
     return out
 
 
+_ID_KIND_RE = re.compile(r"([A-Za-z][A-Za-z /&()'-]*?)\s*[:=]\s*(?:Rp\.?\s*)?(\d[\d.,]*)")
+
+
+def _id_amount(text: str) -> float:
+    """'650,000' / '650.000' / '650000.50' → number (dots as thousands when
+    they group by three, the Indonesian way)."""
+    t = text.strip().rstrip(".,")
+    if re.fullmatch(r"\d{1,3}(\.\d{3})+(,\d+)?", t):
+        t = t.replace(".", "").replace(",", ".")
+    else:
+        t = t.replace(",", "")
+    try:
+        return float(t)
+    except ValueError:
+        return 0.0
+
+
+def parse_id_deduction_kinds(type_cell: str, remarks: str, total: float) -> tuple[dict, str]:
+    """The kind of a Non-Taxable Deduction → ({account kind: amount}, problem).
+    Read from the 'Non-Taxable Deduction Type' column ('Travel', or
+    'Travel: 400,000; Laptop rental: 250,000'), else from 'Kind: amount' in
+    Remarks. Kinds are finance's list (id_accounting.ID_NONTAX_DEDUCTION_TYPES).
+    Finance (25 Dec 2026): a deduction whose kind can't be read stops the
+    accrual — it no longer goes to KITAS(DP) Advance by default."""
+    from app.services.id_accounting import ID_NONTAX_DEDUCTION_TYPES, nontax_deduction_key
+    if not total:
+        return {}, ""
+    type_cell = " ".join(str(type_cell or "").split())
+    pairs = _ID_KIND_RE.findall(type_cell) or _ID_KIND_RE.findall(str(remarks or ""))
+    if type_cell and not pairs:
+        pairs = [(type_cell, None)]
+    split, unknown = {}, []
+    for kind, amount in pairs:
+        key = nontax_deduction_key(kind) if kind.strip() else None
+        if key is None:
+            unknown.append(kind.strip())
+            continue
+        a = total if amount is None else _id_amount(amount)
+        split[key] = round(split.get(key, 0.0) + a, 2)
+    if split and abs(sum(split.values()) - total) <= 0.005:
+        return split, ""
+    kinds = ", ".join(sorted({k.title() for k in ID_NONTAX_DEDUCTION_TYPES}))
+    if unknown and not split:
+        why = f"kind {', '.join(repr(u) for u in unknown)} is not on finance's list"
+    elif split:
+        why = f"the kinds given add up to {sum(split.values()):,.2f}"
+    else:
+        why = "no kind given"
+    return {}, (f"Non-Taxable Deduction {total:,.2f}: {why}. Write its kind in the 'Non-Taxable Deduction "
+                f"Type' column or in Remarks as 'Kind: amount' — kinds: {kinds}")
+
+
 def _id_fx_rate(rows) -> float | None:
     """The MoF exchange rate, written in the cell below its 'MoF Ex. Rate' label."""
     for r, row in enumerate(rows):
@@ -313,7 +372,7 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
         "basicSalary", "allowance", "monthlyGross", "incentive", "overtime", "bta", "leaveEncashment",
         "thr", "bonus", "grossUp", "taxableDeduction", "grossIncome", "pph21",
         "jhtEmployee", "jpEmployee", "kesEmployee", "jhtEmployer", "jpEmployer", "kesEmployer",
-        "nonTaxableAddition", "nonTaxableDeduction", "advanceDeduction", "thrPaid", "net")}
+        "nonTaxableAddition", "nonTaxableDeduction", "advanceDeduction", "thrPaid", "net", "totalBilling")}
     raw["otherAdditions"] = sum(_to_num(row[i]) for i in cols.get("otherAdditions", []) if i < len(row))
     if not any(raw.values()):
         return None
@@ -330,6 +389,11 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
     id_number = txt("idNumber")
     npwp = txt("npwp")
     bank = parse_id_bank_transfer(txt("bankTransfer"))
+    kinds, kind_problem = parse_id_deduction_kinds(txt("nonTaxableDeductionType"), txt("remarks"),
+                                                   idr["nonTaxableDeduction"])
+    if fx != 1.0 and kinds:   # amounts written in the cell are the sheet's currency
+        kinds = {k: round(v * fx, 2) for k, v in kinds.items()}
+        kinds[max(kinds, key=kinds.get)] += round(idr["nonTaxableDeduction"] - sum(kinds.values()), 2)
     return {
         "employeeId":    id_number or (npwp if any(ch.isdigit() for ch in npwp) else "") or name,
         "name":          name,
@@ -356,6 +420,7 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
         "bpjsTkEmployer":  bpjs_tk_er, "bpjsKesEmployer": idr["kesEmployer"],
         "nonTaxableAddition": idr["nonTaxableAddition"], "nonTaxableDeduction": idr["nonTaxableDeduction"],
         "advanceDeduction":   idr["advanceDeduction"], "thrPaid": idr["thrPaid"],
+        "nonTaxableDeductions": kinds or None, "nonTaxableDeductionProblem": kind_problem,
         "netSalary":     idr["net"],
         "payCurrency":   pay_currency, "payNet": round(raw["net"], 2), "fxRate": fx,
         **bank,
@@ -368,8 +433,9 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
         "socsoEmployee": bpjs_tk_ee, "socsoEmployer": bpjs_tk_er,
         "healthEmployee": idr["kesEmployee"], "healthEmployer": idr["kesEmployer"],
         "mtd":           idr["pph21"],
-        # The file carries no billing — no CTC Client / Total Billing / Mgmt Fee.
-        "ctcClient": 0, "totalBilling": 0, "mgmtFee": 0,
+        # Total Billing (from Dec 2026) feeds the revenue accrual; no CTC Client / Mgmt Fee.
+        "ctcClient": 0, "totalBilling": idr["totalBilling"], "hasBillingColumn": cols.get("totalBilling") is not None,
+        "mgmtFee": 0,
         "favouriteBeneficiaryCode": "", "clientType": "",
         "claim": 0, "caDedn": 0,
         "epfEmployee": 0, "epfEmployer": 0, "eisEmployee": 0, "eisEmployer": 0, "hrdf": 0,

@@ -26,7 +26,7 @@ from app.services.zoho import (
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
 from app.services.id_accounting import (
     ID_USD_CURRENCY_ID, account_label as _id_account_label, id_accrual_journals, id_person_lines,
-    id_revenue_journals, is_pinned as _id_is_pinned, journal_fx, resolve_id_accounts,
+    id_revenue_journals, billing_required as id_billing_required, is_pinned as _id_is_pinned, journal_fx, resolve_id_accounts,
 )
 from app.services.bank_files import (
     generate_and_store_bank_files_payroll, get_bank_file_generator,
@@ -873,6 +873,17 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
                     flags.append({"code": "BANK_DETAILS_CHECK" if emp.get("bankAccountNumber") else "MISSING_BANK_ACCOUNT",
                                   "employee": name, "entity": entity,
                                   "employeeId": emp_id, "reason": emp["bankProblem"]})
+                if id_billing_required(emp) and float(emp.get("totalBilling") or 0) <= 0:
+                    flags.append({"code": "MISSING_BILLING", "employee": name, "entity": entity,
+                                  "employeeId": emp_id,
+                                  "reason": "No Total Billing — this client's revenue is accrued from billing, "
+                                            "so the revenue accrual will stop until it is added"})
+                if not emp.get("bankProblem") and float(emp.get("netSalary") or 0) > 0:
+                    from app.services.bank_files import fix_mandiri_account
+                    _acct, note = fix_mandiri_account(emp.get("bankName") or "", emp.get("bankAccountNumber") or "")
+                    if note:
+                        flags.append({"code": "BANK_ACCOUNT_CORRECTED", "employee": name, "entity": entity,
+                                      "employeeId": emp_id, "reason": note})
 
             # ── Zero gross ────────────────────────────────────────────────────
             if g == 0:
@@ -1724,9 +1735,10 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
 async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
     """PTHIT revenue accrual (id_accounting.id_revenue_journals): one journal
     per accrual client — DR Accrued Sales | SOFP / CR Revenue - <client> —
-    dated like the cost accrual. Invoiced clients get none. A pay-file case
-    carries no billing, so there is nothing to accrue. already_posted holds
-    journal labels ("HUAWEI", "HUAWEI IC", …)."""
+    dated like the cost accrual. Invoiced clients get none. A pay file
+    carries billing in its Total Billing column. already_posted holds
+    journal labels ("HUAWEI", "HUAWEI IC", …). Someone whose revenue is
+    accrued from billing but who carries none stops it (finance, 25 Dec 2026)."""
     people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
     try:
         yr, mo, _cycle = _parse_period(kase.get("period", ""))
