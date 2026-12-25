@@ -287,30 +287,38 @@ def build_pr_pdf(pr: dict, route: list, bills: list, billed: float, left: float,
                                      [8 * mm, 78 * mm, 14 * mm, 24 * mm, 26 * mm, 28 * mm], right=(2, 3, 5), foot=foot))
 
     # ── Approvals ──
+    def ip_of(*events):
+        """IP address of the latest of these audit events (where the decision was made)."""
+        hits = [e for e in logs if e.get("event_type") in events and e.get("ip_address")]
+        return _p(hits[-1]["ip_address"], "cell_m") if hits else _p("—", "cell_m")
+
     decided = {"done": ("Approved", "good"), "current": ("Waiting", "wait"), "rejected": ("Rejected", "bad"),
                "cancelled": ("Cancelled", "none")}
     appr = [["Requested", [_p(pr.get("prepared_by_name", "")), _p(pr.get("prepared_by_email", ""), "cell_m")],
-             _tone_text("Submitted", "good"), clock.at(pr.get("created_at"))]]
+             _tone_text("Submitted", "good"), clock.at(pr.get("created_at")), ip_of("PR_SUBMITTED")]]
     if route:
         for st in route:
             text, t = decided.get(st.get("state"), ("Not reached", "none"))
+            done = st.get("state") == "done"
             appr.append([st.get("label", ""), st.get("who") or "—", _tone_text(text, t),
-                         clock.at(st.get("at")) if st.get("state") == "done" else ""])
+                         clock.at(st.get("at")) if done else "",
+                         ip_of(f"PR_{str(st.get('step', '')).upper()}_APPROVED") if done else ""])
     else:
-        for label, name, at in (("Reviewer", "reviewer_name", "reviewed_at"),
-                                ("1st approver", "first_approver_name", "first_approved_at"),
-                                ("Final approval", "final_approver_name", "approved_at")):
+        for label, name, at, ev in (("Reviewer", "reviewer_name", "reviewed_at", "PR_REVIEWER_APPROVED"),
+                                    ("1st approver", "first_approver_name", "first_approved_at", "PR_APPROVER_APPROVED"),
+                                    ("Final approval", "final_approver_name", "approved_at", "PR_FINAL_APPROVED")):
             if pr.get(name):
-                appr.append([label, pr[name], _tone_text("Approved", "good"), clock.at(pr.get(at))])
+                appr.append([label, pr[name], _tone_text("Approved", "good"), clock.at(pr.get(at)), ip_of(ev)])
     if pr.get("rejection_reason"):
-        appr.append(["Rejected", _p(pr["rejection_reason"]), _tone_text("Rejected", "bad"), clock.at(pr.get("rejected_at"))])
+        appr.append(["Rejected", _p(pr["rejection_reason"]), _tone_text("Rejected", "bad"), clock.at(pr.get("rejected_at")),
+                     ip_of("PR_REJECTED")])
     if pr.get("zoho_po_number") or pr.get("po_issued_by"):
         appr.append(["Purchase order", [_p(pr.get("zoho_po_number") or "—"), _p(f"Issued by {pr.get('po_issued_by') or '—'}", "cell_m")],
-                     _tone_text("Issued in Zoho", "good"), clock.at(pr.get("po_issued_at"))])
+                     _tone_text("Issued in Zoho", "good"), clock.at(pr.get("po_issued_at")), ""])
     if pr.get("close_reason"):
-        appr.append(["Closed", pr["close_reason"], _tone_text("Closed", "none"), ""])
-    story += _section("Approvals", _grid(["Step", "Person", "Decision", f"Date and time ({clock.abbr})"], appr,
-                                         [34 * mm, 66 * mm, 36 * mm, 42 * mm]))
+        appr.append(["Closed", pr["close_reason"], _tone_text("Closed", "none"), "", ip_of("PR_CLOSED")])
+    story += _section("Approvals", _grid(["Step", "Person", "Decision", f"Date and time ({clock.abbr})", "IP address"], appr,
+                                         [30 * mm, 54 * mm, 30 * mm, 36 * mm, 28 * mm]))
 
     # ── Bills against the PO ──
     if claim_pr and (bills or status in ("approved", "closed")):
@@ -348,7 +356,8 @@ def build_pr_pdf(pr: dict, route: list, bills: list, billed: float, left: float,
     # ── Audit trail ──
     story.append(PageBreak())
     trail = [[clock.at(e.get("created_at")), EVENTS.get(e.get("event_type", ""), str(e.get("event_type", "")).replace("_", " ").capitalize()),
-              e.get("performed_by") or "System", _p(_detail_text(e.get("metadata")), "small")] for e in logs]
+              [_p(e.get("performed_by") or "System")] + ([_p(f"IP {e['ip_address']}", "small")] if e.get("ip_address") else []),
+              _p(_detail_text(e.get("metadata")), "small")] for e in logs]
     head = Table([[[Paragraph("AUDIT TRAIL", S["eyebrow"]), Spacer(1, 3), Paragraph(escape(ref), S["ref"]), Spacer(1, 4),
                     _p(f"{len(logs)} events, oldest first. Times in {clock.name} ({clock.abbr}).", "cell_m")]]], colWidths=[W])
     head.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0)]))

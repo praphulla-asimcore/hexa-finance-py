@@ -443,3 +443,20 @@ def test_pr_downloads_as_pdf_with_its_approvals_po_and_bills(penv):
     reader = PdfReader(io.BytesIO(r.content))
     assert reader.metadata.title == f"{pr['reference']} — Purchase Request"
     assert reader.pages[0]["/Resources"].get_object().get("/XObject")   # the Hexa logo
+
+
+def test_pr_pdf_shows_where_each_decision_was_made(penv):
+    import io
+    from pypdf import PdfReader
+    c = _client()
+    assert _raise_pr(c).status_code == 200
+    a = _client("approver", "fin")
+    for role, ip in (("reviewer", "203.0.113.7"), ("approver", "198.51.100.23"), ("finance", "192.0.2.44")):
+        tok = next(t["token"] for t in penv["db"].tables["ap_pr_approval_tokens"]
+                   if t["approver_role"] == role and t["status"] == "pending")
+        a.post(f"/ap/pr-approve/{tok}", data={"action": "approve"}, headers={"x-forwarded-for": f"{ip}, 10.0.0.1"})
+    pr = penv["db"].tables["ap_purchase_requests"][0]
+    text = "".join(p.extract_text() for p in PdfReader(io.BytesIO(c.get(f"/api/ap/pr/{pr['id']}/pdf").content)).pages)
+    assert "IP address" in text
+    for ip in ("203.0.113.7", "198.51.100.23", "192.0.2.44"):
+        assert text.count(ip) >= 2, ip            # in the approvals table and in the audit trail
