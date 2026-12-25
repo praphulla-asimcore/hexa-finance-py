@@ -226,25 +226,29 @@ def test_thr_already_paid_and_unbalanced_rows_are_refused():
     assert "differs" in ida.id_person_lines(emp)[2]
 
 
-def test_one_journal_per_client_and_one_per_huawei_ic(entities):
+def test_one_journal_per_consultant(entities):
+    """One journal per consultant, like HSSB (25 Dec 2026)."""
     people = list(_people(entities).values())
     journals, problems = ida.id_accrual_journals(people)
     assert problems == []
-    kinds = sorted((j["client"], bool(j["person"])) for j in journals)
-    assert kinds == [("HUAWEI", False), ("HUAWEI", True), ("Multiplier", False), ("SUBEX", False), ("xFusion", False)]
+    assert sorted((j["client"], j["person"]["name"]) for j in journals) == [
+        ("HUAWEI", "Budi Santoso"), ("HUAWEI", "Govind Example"), ("HUAWEI", "Ika Contractor"),
+        ("HUAWEI", "Wang Wei"), ("Multiplier", "No Bank Person"), ("SUBEX", "Bikash Example"),
+        ("SUBEX", "Reshma Example"), ("xFusion", "Riza Example")]
     for j in journals:
+        assert j["count"] == 1
         assert round(sum(a for _k, dc, a in j["lines"] if dc == "debit"), 2) == \
                round(sum(a for _k, dc, a in j["lines"] if dc == "credit"), 2)
-    huawei = next(j for j in journals if j["client"] == "HUAWEI" and not j["person"])
-    assert huawei["count"] == 3 and huawei["carried"] == 340_000
-    lines = _by_name(huawei["lines"])
-    assert lines["Consultant Salary Advance"] == ("credit", 4_500_000)   # Wang Wei's advance, untouched
+    by = {j["person"]["name"]: j for j in journals}
+    assert _by_name(by["Wang Wei"]["lines"])["Consultant Salary Advance"] == ("credit", 4_500_000)
+    govind = by["Govind Example"]
+    assert govind["carried"] == 340_000
+    lines = _by_name(govind["lines"])
     assert lines["Other Receivables"] == ("debit", 340_000)
     assert lines["Salary CTC - Huawei (recovery)"] == ("credit", 340_000)
-    ic = next(j for j in journals if j["person"])
-    assert _by_name(ic["lines"])["Salary CTC - Huawei IC"] == ("debit", 15_600_000)
-    subex = next(j for j in journals if j["client"] == "SUBEX")
-    assert "Salary CTC - HSPL" in _by_name(subex["lines"])
+    assert "Accrued Salaries and Wages" not in lines                     # nothing to pay
+    assert _by_name(by["Ika Contractor"]["lines"])["Salary CTC - Huawei IC"] == ("debit", 15_600_000)
+    assert "Salary CTC - HSPL" in _by_name(by["Bikash Example"]["lines"])
 
 
 def test_unknown_client_is_resolved_by_name_or_refused():
@@ -256,23 +260,41 @@ def test_unknown_client_is_resolved_by_name_or_refused():
 
 # ── Router: checks, accrual, revenue, payment ─────────────────────────────────
 class _DB:
+    """Stand-in for the database: records updates, keeps audit rows (so a
+    retry sees which journals were already posted)."""
     def __init__(self):
         self.updates = []
-    def from_(self, _t):
+        self.audit = []
+        self._table = None
+        self._single = False
+    def from_(self, t):
+        self._table, self._single = t, False
         return self
     def select(self, *_a, **_k):
         return self
     def update(self, payload):
         self.updates.append(payload)
         return self
-    def insert(self, _p):
+    def insert(self, p):
+        if self._table == "payroll_audit_log":
+            self.audit.append(p)
         return self
     def eq(self, *_a):
         return self
     def limit(self, *_a):
         return self
+    def single(self):
+        self._single = True
+        return self
     def execute(self):
-        return type("R", (), {"data": []})()
+        if self._table == "payroll_audit_log":
+            data = list(self.audit)
+        elif self._single:
+            ids = next((u["zoho_journal_ids"] for u in reversed(self.updates) if "zoho_journal_ids" in u), [])
+            data = {"zoho_journal_ids": ids}
+        else:
+            data = []
+        return type("R", (), {"data": data})()
 
 
 CHART = [{"id": "A-OR", "name": "Other Receivables"}, {"id": "A-CS", "name": "Consultant Salaries"},
@@ -320,23 +342,66 @@ def test_check_flags_real_pthit_issues(entities):
                                      "bpjs_kes_employee", "bpjs_kes_employer"}
 
 
-def test_accrual_posts_client_journals_tagged_by_client(monkeypatch, entities):
+def test_accrual_posts_one_journal_per_consultant_with_contact_and_client_tag(monkeypatch, entities):
     posted = []
     _zoho(monkeypatch, posted)
     db = _DB()
     res = asyncio.run(pc._auto_book_accruals(_case(entities), db))
-    assert res["success"] and res["posted"] == 5, res
+    assert res["success"] and res["posted"] == 8, res
     assert res["carriedToNextMonth"] == 340_000
     for p in posted:
         assert p["journal_date"] == "2026-09-30"
         dr = sum(l["amount"] for l in p["line_items"] if l["debit_or_credit"] == "debit")
         cr = sum(l["amount"] for l in p["line_items"] if l["debit_or_credit"] == "credit")
         assert round(dr, 2) == round(cr, 2)
+        name = p["notes"].split(" – ")[3]
+        assert {l["customer_id"] for l in p["line_items"]} == {"C-" + name}     # the consultant, on every line
+    budi = next(p for p in posted if "Budi Santoso" in p["notes"])
+    assert budi["reference_number"] == "ACCR-202609-EOM-PTHIT-3171000000000001-0000abcd"
+    assert budi["line_items"][0]["description"].startswith("PTHIT_CSI_HUAWEI_Budi Santoso_Sep'26")
+    assert budi["line_items"][0]["tags"] == [{"tag_id": "T1", "tag_option_id": "O-H"}]
     ic = next(p for p in posted if "_IC_" in p["line_items"][0]["description"])
     assert ic["line_items"][0]["customer_id"] == "C-Ika Contractor"
     assert ic["line_items"][0]["account_id"] == "3002805000009029006"
-    assert ic["line_items"][0]["tags"] == [{"tag_id": "T1", "tag_option_id": "O-H"}]
-    assert db.updates[-1]["zoho_journal_ids"] == [f"J{i}" for i in range(1, 6)]
+    assert db.updates[-1]["zoho_journal_ids"] == [f"J{i}" for i in range(1, 9)]
+
+
+def test_posting_stops_at_the_time_limit_and_a_retry_posts_only_the_rest(monkeypatch, entities):
+    """A big run can't post every consultant in one request: what is posted
+    is recorded, and a retry never posts a journal twice."""
+    posted = []
+    _zoho(monkeypatch, posted)
+    clock = iter(range(0, 10_000, 100))                 # each post takes "100 s"
+    monkeypatch.setattr(pc.time, "monotonic", lambda: next(clock))
+    db = _DB()
+    kase = _case(entities)
+    first = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert not first["success"] and first["posted"] == 2 and first["left"] == 6
+    assert "press Retry" in first["error"] and "never posted again" in first["error"]
+    clock = iter(range(0, 10_000, 1))
+    monkeypatch.setattr(pc.time, "monotonic", lambda: next(clock))
+    second = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert second["success"] and second["posted"] == 8 and second["posted_now"] == 6
+    refs = [p["reference_number"] for p in posted]
+    assert len(refs) == len(set(refs)) == 8                                 # nobody posted twice
+    assert db.updates[-1]["zoho_journal_ids"] == [f"J{i}" for i in range(1, 9)]
+
+
+def test_zoho_rate_limit_is_waited_out(monkeypatch, entities):
+    posted, calls = [], {"n": 0}
+    _zoho(monkeypatch, posted)
+    real = pc.post_journal_entry
+    async def busy_then_ok(org, payload):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("Zoho JE error [44]: You have made too many requests")
+        return await real(org, payload)
+    async def no_sleep(_s):
+        return None
+    monkeypatch.setattr(pc, "post_journal_entry", busy_then_ok)
+    monkeypatch.setattr(pc.asyncio, "sleep", no_sleep)
+    res = asyncio.run(pc._auto_book_accruals(_case(entities), _DB()))
+    assert res["success"] and res["posted"] == 8 and len(posted) == 8
 
 
 def test_no_revenue_accrual_without_billing(entities):
@@ -514,11 +579,16 @@ def test_mandiri_bulk_file_and_payment_journals(monkeypatch, entities):
     _zoho(monkeypatch, posted)
     res = asyncio.run(pc._auto_book_payment({**kase, "check_data": cd}, db))
     assert res["success"], res
-    by_ref = {p["reference_number"].split("-")[4]: p for p in posted}
-    assert set(by_ref) == {"HUAWEI", "SUBEX", "xFusion"}   # Multiplier's only payee has no bank
-    huawei = by_ref["HUAWEI"]["line_items"]
-    assert huawei[0]["account_id"] == ida.ID_ACCOUNT_IDS["accrued_salaries"]
-    assert huawei[1]["account_id"] == ida.ID_ACCOUNT_IDS["bank_idr"]
+    # One payment journal per paid consultant: no bank (No Bank Person) and net 0 (Govind) get none.
+    by_name = {p["notes"].split(" – ")[3]: p for p in posted}
+    assert set(by_name) == {"Budi Santoso", "Wang Wei", "Ika Contractor", "Riza Example",
+                            "Bikash Example", "Reshma Example"}
+    budi = by_name["Budi Santoso"]
+    assert budi["reference_number"] == "PMT-202609-EOM-PTHIT-3171000000000001-0000abcd"
+    assert budi["line_items"][0]["account_id"] == ida.ID_ACCOUNT_IDS["accrued_salaries"]
+    assert budi["line_items"][1]["account_id"] == ida.ID_ACCOUNT_IDS["bank_idr"]
+    assert budi["line_items"][0]["amount"] == round(people["Budi Santoso"]["netSalary"], 2)
+    assert {l["customer_id"] for l in budi["line_items"]} == {"C-Budi Santoso"}
     usd_journal = next(p for p in posted if p.get("currency_id"))
     assert usd_journal["exchange_rate"] == FX and usd_journal["currency_id"] == ida.ID_USD_CURRENCY_ID
     assert usd_journal["line_items"][1]["account_id"] == ida.ID_ACCOUNT_IDS["bank_usd"]
@@ -625,15 +695,17 @@ def test_mandiri_bank_codes(name, mandiri, code):
 def test_usd_payees_are_accrued_in_usd_at_the_mof_rate(entities):
     journals, problems = ida.id_accrual_journals(list(_people(entities).values()))
     assert problems == []
-    subex = next(j for j in journals if j["client"] == "SUBEX")
-    assert subex["currency"] == "USD" and subex["fx"] == FX
-    lines = _by_name(subex["lines"])
-    assert lines["Income Tax Payable - PPH21"] == ("credit", 578 + 944)          # as the payroll states it
-    assert lines["Consultant Salary Advance"] == ("credit", 666.67)
-    assert lines["Accrued Salaries and Wages"] == ("credit", round(2355.28 + 2538.96, 2))
-    dr = round(sum(a for _k, dc, a in subex["lines"] if dc == "debit"), 2)
-    cr = round(sum(a for _k, dc, a in subex["lines"] if dc == "credit"), 2)
-    assert dr == cr
+    subex = {j["person"]["name"]: j for j in journals if j["client"] == "SUBEX"}
+    assert {(j["currency"], j["fx"]) for j in subex.values()} == {("USD", FX)}
+    bikash, reshma = _by_name(subex["Bikash Example"]["lines"]), _by_name(subex["Reshma Example"]["lines"])
+    assert bikash["Income Tax Payable - PPH21"] == ("credit", 578)               # as the payroll states it
+    assert reshma["Income Tax Payable - PPH21"] == ("credit", 944)
+    assert reshma["Consultant Salary Advance"] == ("credit", 666.67)
+    assert bikash["Accrued Salaries and Wages"] == ("credit", 2355.28)
+    assert reshma["Accrued Salaries and Wages"] == ("credit", 2538.96)
+    for j in subex.values():
+        assert round(sum(a for _k, dc, a in j["lines"] if dc == "debit"), 2) == \
+               round(sum(a for _k, dc, a in j["lines"] if dc == "credit"), 2)
     assert all(j["currency"] == "IDR" for j in journals if j["client"] != "SUBEX")
 
 
@@ -641,13 +713,13 @@ def test_usd_accrual_and_payment_post_in_usd_and_clear_each_other(monkeypatch, e
     posted = []
     _zoho(monkeypatch, posted)
     asyncio.run(pc._auto_book_accruals(_case(entities), _DB()))
-    accr = next(p for p in posted if p.get("currency_id"))
+    accr = next(p for p in posted if p.get("currency_id") and "Bikash" in p["notes"])
     assert accr["exchange_rate"] == FX and accr["reference_number"].endswith("-USD-0000abcd")
     accrued_cr = sum(l["amount"] for l in accr["line_items"]
                      if l["account_id"] == ida.ID_ACCOUNT_IDS["accrued_salaries"])
     posted.clear()
     asyncio.run(pc._auto_book_payment(_case(entities, payment_date="2026-10-01"), _DB()))
-    pay = next(p for p in posted if p.get("currency_id"))
+    pay = next(p for p in posted if p.get("currency_id") and "Bikash" in p["notes"])
     assert pay["exchange_rate"] == FX
     assert pay["line_items"][0]["amount"] == round(accrued_cr, 2)     # Accrued Salaries cleared to zero
 
@@ -662,12 +734,12 @@ def test_25th_payout_dates_link_net_amdocs_and_huawei_ics_at_month_end(monkeypat
     res = asyncio.run(pc._auto_book_accruals(kase, _DB()))
     assert res["success"], res
     by_desc = {p["line_items"][0]["description"].split(" – ")[0]: p["journal_date"] for p in posted}
-    assert by_desc["PTHIT_CSI_HUAWEI_Nov'26"] == "2026-11-25"
-    assert by_desc["PTHIT_CSI_xFusion_Nov'26"] == "2026-11-25"
-    assert by_desc["PTHIT_CSI_SUBEX_Nov'26_USD"] == "2026-11-25"
-    assert by_desc["PTHIT_CSI_HUAWEI_IC_Ika_Contractor_Nov'26"] == "2026-11-30"
-    assert by_desc["PTHIT_CSI_Link Net_Nov'26"] == "2026-11-30"
-    assert by_desc["PTHIT_CSI_Amdocs_Nov'26"] == "2026-11-30"
+    assert by_desc["PTHIT_CSI_HUAWEI_Budi Santoso_Nov'26"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_xFusion_Riza Example_Nov'26"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_SUBEX_Bikash Example_Nov'26_USD"] == "2026-11-25"
+    assert by_desc["PTHIT_CSI_HUAWEI_IC_Ika Contractor_Nov'26"] == "2026-11-30"
+    assert by_desc["PTHIT_CSI_Link Net_Link Net P_Nov'26"] == "2026-11-30"
+    assert by_desc["PTHIT_CSI_Amdocs_Amdocs P_Nov'26"] == "2026-11-30"
     assert res["journal_dates"] == ["2026-11-25", "2026-11-30"]
 
     posted.clear()

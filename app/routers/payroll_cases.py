@@ -6,6 +6,8 @@ import httpx
 import calendar
 import logging
 import re as _re
+import time
+import asyncio
 import psycopg
 from datetime import datetime, timezone, date
 from fastapi import APIRouter, Request, UploadFile, File, Form, HTTPException
@@ -1642,6 +1644,117 @@ async def _id_customer_tag(org_id: str, labels) -> tuple[dict | None, dict, str 
         return None, {}, f"Customer tag resolution failed (nothing posted): {e}"
 
 
+# One journal per consultant means a few hundred Zoho posts for a PTHIT run:
+# more than one request allows (300 s on Vercel) and more than Zoho's 100
+# requests a minute. Every journal is recorded the moment Zoho accepts it
+# (audit event ZOHO_ID_JOURNAL, keyed by its reference), posting stops before
+# the time limit, and a retry posts only what is not recorded — never twice.
+ID_POST_TIME_BUDGET = 240          # seconds of posting per request
+ID_RATE_LIMIT_WAIT = 20            # seconds to wait when Zoho says too many requests
+
+
+def _id_posted_refs(db, case_id: str, stage: str) -> dict:
+    """{reference_number: journal_id} already posted for this case and stage."""
+    rows = (db.from_("payroll_audit_log").select("metadata").eq("case_id", case_id)
+            .eq("event_type", "ZOHO_ID_JOURNAL").execute().data or [])
+    out = {}
+    for r in rows:
+        m = r.get("metadata") or {}
+        if m.get("stage") == stage and m.get("ref") and m.get("journal_id"):
+            out[m["ref"]] = m["journal_id"]
+    return out
+
+
+async def _id_post_journals(db, kase: dict, org_id: str, stage: str, items: list) -> dict:
+    """Post [(label, payload)] one by one, skipping references already
+    posted. → {"done": {ref: journal_id} (all, in item order), "failed": [...],
+    "left": n not reached before the time budget, "new": n posted now}."""
+    start = time.monotonic()
+    done = _id_posted_refs(db, str(kase["id"]), stage)
+    failed, new, left = [], 0, 0
+    for i, (label, payload) in enumerate(items):
+        ref = payload["reference_number"]
+        if ref in done:
+            continue
+        if time.monotonic() - start > ID_POST_TIME_BUDGET:
+            left = sum(1 for _l, p in items[i:] if p["reference_number"] not in done)
+            break
+        journal, err = None, None
+        for attempt in range(4):
+            try:
+                journal = await post_journal_entry(org_id, payload)
+                break
+            except Exception as e:
+                err = str(e)
+                if attempt < 3 and _re.search(r"too many requests|\[44\]|rate limit|429", err, _re.I) \
+                        and time.monotonic() - start + ID_RATE_LIMIT_WAIT < ID_POST_TIME_BUDGET + 30:
+                    await asyncio.sleep(ID_RATE_LIMIT_WAIT)
+                    continue
+                break
+        jid = (journal or {}).get("journal_id")
+        if not jid:
+            failed.append({"consultant": label, "error": err or "Zoho returned no journal id"})
+            continue
+        try:
+            db.from_("payroll_audit_log").insert({
+                "case_id": str(kase["id"]), "event_type": "ZOHO_ID_JOURNAL", "performed_by": "System",
+                "metadata": {"stage": stage, "ref": ref, "journal_id": jid, "consultant": label}}).execute()
+        except Exception as e:
+            # Can't record it: stop, so a retry can't post it a second time unseen.
+            failed.append({"consultant": label, "error": f"posted as journal {jid} but not recorded ({e}) — "
+                                                         "check Zoho before retrying"})
+            done[ref] = jid
+            left = sum(1 for _l, p in items[i + 1:] if p["reference_number"] not in done)
+            break
+        done[ref] = jid
+        new += 1
+    order = [p["reference_number"] for _l, p in items]
+    return {"done": {r: done[r] for r in order if r in done}, "failed": failed, "left": left, "new": new}
+
+
+def _id_merge_journal_ids(db, case_id: str, ids: list) -> list:
+    """The case's zoho_journal_ids with these added (no duplicates, nothing lost)."""
+    fresh = db.from_("payroll_cases").select("zoho_journal_ids").eq("id", case_id).single().execute()
+    existing = [str(j) for j in ((fresh.data or {}).get("zoho_journal_ids") or [])]
+    return existing + [str(j) for j in ids if str(j) not in existing]
+
+
+def _id_progress_error(stage: str, res: dict, total: int) -> str:
+    parts = [f"{len(res['done'])} of {total} consultant {stage} journals are in Zoho"]
+    if res["left"]:
+        parts.append(f"{res['left']} not posted yet (time limit) — press Retry to post them")
+    if res["failed"]:
+        f = res["failed"][0]
+        parts.append(f"{len(res['failed'])} failed, e.g. {f['consultant']}: {f['error']}")
+    return "; ".join(parts) + ". Journals already posted are never posted again."
+
+
+def _id_person_name(emp: dict) -> str:
+    return (emp.get("name") or emp.get("employeeId") or "").strip()
+
+
+def _id_ref(emp: dict) -> str:
+    """The consultant's part of a journal reference: their KTP / passport
+    number (unique), else their name."""
+    return _id_slug(str(emp.get("employeeId") or "") or _id_person_name(emp))
+
+
+async def _id_contacts(org_id: str, people: list) -> tuple[dict, str | None]:
+    """Every consultant as a Zoho vendor contact (created when missing), as
+    HSSB does — {lower(name): contact_id}. Nothing posts if one fails."""
+    try:
+        contacts = await fetch_contacts(org_id)
+        for emp in people:
+            n = _id_person_name(emp)
+            if not n:
+                return {}, "A consultant row has no name for the Zoho contact (nothing posted)"
+            if n.lower() not in contacts:
+                contacts[n.lower()] = await create_contact(org_id, n, "vendor")
+    except Exception as e:
+        return {}, f"Contact resolution failed (nothing posted): {e}"
+    return contacts, None
+
+
 def _id_slug(text: str) -> str:
     return _re.sub(r"[^A-Za-z0-9]", "", str(text or ""))[:16] or "X"
 
@@ -1670,38 +1783,30 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
     if err:
         return {"success": False, "error": err}
 
-    contacts = {}
-    ic_names = [(j["person"].get("name") or "").strip() for j in journals if j["person"]]
-    if ic_names:
-        try:
-            contacts = await fetch_contacts(org_id)
-            for n in ic_names:
-                if n.lower() not in contacts:
-                    contacts[n.lower()] = await create_contact(org_id, n, "vendor")
-        except Exception as e:
-            return {"success": False, "error": f"Contact resolution failed (nothing posted): {e}"}
+    contacts, err = await _id_contacts(org_id, [j["person"] for j in journals])
+    if err:
+        return {"success": False, "error": err}
     cust_tag, tag_options, err = await _id_customer_tag(org_id, {j["client"] for j in journals})
     if err:
         return {"success": False, "error": err}
 
-    journal_ids, failed, dates = [], [], set()
+    items, dates = [], set()
     for j in journals:
         client, person = j["client"], j["person"]
         usd = j.get("currency") == "USD"
-        who = (person.get("name") or "").strip() if person else ""
-        desc = ((f"{entity_code}_CSI_{client}_IC_{who.replace(' ', '_')}_{mmm_yy}" if person
-                 else f"{entity_code}_CSI_{client}_{mmm_yy}") + ("_USD" if usd else ""))
+        who = _id_person_name(person)
+        ic = person.get("isIC") or any(k == "expense:huawei ic" for k, _dc, _a in j["lines"])
+        desc = (f"{entity_code}_CSI_{client}{'_IC' if ic else ''}_{who}_{mmm_yy}" + ("_USD" if usd else ""))
         option = tag_options.get(client.lower()) if cust_tag else None
-        extra = {**({"customer_id": contacts.get(who.lower())} if person else {}),
+        extra = {"customer_id": contacts.get(who.lower()),
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
         date = _id_accrual_date(kase, j.get("monthEnd", False))
         dates.add(date)
         payload = {
             "journal_date":     date,
-            "reference_number": (f"ACCR-{kase['period']}-{entity_code}-{_id_slug(who or client)}"
+            "reference_number": (f"ACCR-{kase['period']}-{entity_code}-{_id_ref(person)}"
                                  f"{'-USD' if usd else ''}-{str(kase['id'])[-8:]}"),
-            "notes": (f"CSI Payroll Accrual – {kase.get('period')} – {client}"
-                      + (f" IC – {who}" if person else f" – {j['count']} consultant(s)")
+            "notes": (f"CSI Payroll Accrual – {kase.get('period')} – {client}{' IC' if ic else ''} – {who}"
                       + (f" – USD at MoF rate {j['fx']:,.4f}" if usd else "")
                       + f" – Ref: {kase['reference']}"),
             "line_items": [{"account_id": ids[k], "debit_or_credit": dc, "amount": amt,
@@ -1710,26 +1815,29 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
         }
         if usd:
             payload.update({"currency_id": ID_USD_CURRENCY_ID, "exchange_rate": j["fx"]})
-        try:
-            journal = await post_journal_entry(org_id, payload)
-            if journal.get("journal_id"):
-                journal_ids.append(journal["journal_id"])
-        except Exception as e:
-            failed.append({"client": client + (f" IC {who}" if person else "") + (" (USD)" if usd else ""),
-                           "error": str(e)})
+        items.append((f"{who} ({client})", payload))
+    refs = [p["reference_number"] for _l, p in items]
+    if len(set(refs)) != len(refs):
+        dupes = sorted({r for r in refs if refs.count(r) > 1})
+        return {"success": False, "error": "Two consultants would share a journal reference (same KTP/passport "
+                                           f"number?): {', '.join(dupes[:3])} — fix the pay file. Nothing posted."}
 
-    if not journal_ids:
-        return {"success": False, "failed": failed,
-                "error": f"No accrual journals posted. First failure: {failed[0] if failed else 'none'}"}
-    db.from_("payroll_cases").update({
-        "zoho_org_id":      org_id,
-        "zoho_journal_ids": journal_ids,
-    }).eq("id", kase["id"]).execute()
-    return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
-            "failed": failed, "skipped": 0, "journal_date": max(dates) if dates else journal_date,
-            "journal_dates": sorted(dates),
-            # IDR-equivalent, whatever currency each journal was posted in
-            "carriedToNextMonth": _round2(sum(j["carried"] * j.get("fx", 1.0) for j in journals))}
+    res = await _id_post_journals(db, kase, org_id, "accrual", items)
+    journal_ids = list(res["done"].values())
+    if journal_ids:
+        db.from_("payroll_cases").update({
+            "zoho_org_id":      org_id,
+            "zoho_journal_ids": _id_merge_journal_ids(db, kase["id"], journal_ids),
+        }).eq("id", kase["id"]).execute()
+    complete = not res["failed"] and not res["left"]
+    out = {"success": complete, "journal_ids": journal_ids, "posted": len(journal_ids), "total": len(items),
+           "posted_now": res["new"], "failed": res["failed"], "left": res["left"], "skipped": 0,
+           "journal_date": max(dates) if dates else journal_date, "journal_dates": sorted(dates),
+           # IDR-equivalent, whatever currency each journal was posted in
+           "carriedToNextMonth": _round2(sum(j["carried"] * j.get("fx", 1.0) for j in journals))}
+    if not complete:
+        out["error"] = _id_progress_error("accrual", res, len(items))
+    return out
 
 
 async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
@@ -1826,8 +1934,8 @@ def _payment_excluded_ids(kase: dict) -> set:
 
 
 async def _auto_book_payment_id(kase: dict, db) -> dict:
-    """PTHIT payment, client-wise like the accrual: DR Accrued Salaries and
-    Wages / CR Bank_Mandiri_IDR per client for IDR payees; USD payees (paid
+    """PTHIT payment, consultant-wise like the accrual: DR Accrued Salaries and
+    Wages / CR Bank_Mandiri_IDR per consultant for IDR payees; USD payees (paid
     from Bank_Mandiri_USD) in a USD journal at the MoF rate the accrual used
     (id_accounting.journal_fx)."""
     org_id = get_entity_org(kase.get("entity", "")).get("id") or kase.get("zoho_org_id")
@@ -1837,41 +1945,44 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
     mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
     excluded = _payment_excluded_ids(kase)
 
-    groups: dict = {}   # (client, currency, fx) → [idr total, pay total, count]
+    # One payment journal per consultant, like the accrual (25 Dec 2026).
+    paid = []
     for ent in (kase.get("parsed_data") or {}).get("entities", []):
         for emp in ent.get("employees", []):
             if str(emp.get("employeeId", "")) in excluded or _round2(emp.get("netSalary")) <= 0:
                 continue
             ccy = (emp.get("payCurrency") or "IDR").upper()
-            key = ((emp.get("costCentre") or "").strip(), ccy, (journal_fx(emp) or 1.0) if ccy != "IDR" else 1.0)
-            g = groups.setdefault(key, [0.0, 0.0, 0])
-            g[0] += float(emp.get("netSalary") or 0)
-            g[1] += float(emp.get("payNet") or emp.get("netSalary") or 0)
-            g[2] += 1
-    if not groups:
+            paid.append((emp, (emp.get("costCentre") or "").strip(), ccy,
+                         (journal_fx(emp) or 1.0) if ccy != "IDR" else 1.0))
+    if not paid:
         return {"success": False, "error": "No payment rows found (no paid consultant with net salary > 0)"}
-    if any(ccy not in ("IDR", "USD") for _c, ccy, _fx in groups):
+    if any(ccy not in ("IDR", "USD") for _e, _c, ccy, _fx in paid):
         return {"success": False, "error": "PTHIT pays in IDR or USD only — check the pay currency."}
 
-    keys = {"accrued_salaries"} | {("bank_usd" if ccy == "USD" else "bank_idr") for _c, ccy, _fx in groups}
+    keys = {"accrued_salaries"} | {("bank_usd" if ccy == "USD" else "bank_idr") for _e, _c, ccy, _fx in paid}
     ids, err = await _id_accounts(org_id, keys)
     if err:
         return {"success": False, "error": err}
-    cust_tag, tag_options, err = await _id_customer_tag(org_id, {c for c, _ccy, _fx in groups})
+    cust_tag, tag_options, err = await _id_customer_tag(org_id, {c for _e, c, _ccy, _fx in paid})
+    if err:
+        return {"success": False, "error": err}
+    contacts, err = await _id_contacts(org_id, [e for e, _c, _ccy, _fx in paid])
     if err:
         return {"success": False, "error": err}
 
-    journal_ids, failed = [], []
-    for (client, ccy, fx), (idr_total, pay_total, count) in sorted(groups.items()):
-        amount = _round2(pay_total if ccy == "USD" else idr_total)
-        desc = f"{entity_code}_CSI_Payment_{client}_{mmm_yy}" + ("_USD" if ccy == "USD" else "")
+    items = []
+    for emp, client, ccy, fx in paid:
+        who = _id_person_name(emp)
+        amount = _round2(float(emp.get("payNet") or emp.get("netSalary") or 0) if ccy == "USD"
+                         else float(emp.get("netSalary") or 0))
+        desc = f"{entity_code}_CSI_Payment_{client}_{who}_{mmm_yy}" + ("_USD" if ccy == "USD" else "")
         option = tag_options.get(client.lower()) if cust_tag else None
-        extra = {"description": desc,
+        extra = {"description": desc, "customer_id": contacts.get(who.lower()),
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
         payload = {
             "journal_date":     payment_date,
-            "reference_number": f"PMT-{kase['period']}-{entity_code}-{_id_slug(client)}{'-USD' if ccy == 'USD' else ''}-{str(kase['id'])[-8:]}",
-            "notes": f"CSI Salary Payment – {kase.get('period')} – {client} – {count} consultant(s) – {ccy} – Ref: {kase['reference']}",
+            "reference_number": f"PMT-{kase['period']}-{entity_code}-{_id_ref(emp)}{'-USD' if ccy == 'USD' else ''}-{str(kase['id'])[-8:]}",
+            "notes": f"CSI Salary Payment – {kase.get('period')} – {client} – {who} – {ccy} – Ref: {kase['reference']}",
             "line_items": [
                 {"account_id": ids["accrued_salaries"], "debit_or_credit": "debit", "amount": amount, **extra},
                 {"account_id": ids["bank_usd" if ccy == "USD" else "bank_idr"], "debit_or_credit": "credit",
@@ -1880,30 +1991,28 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
         }
         if ccy == "USD":
             payload.update({"currency_id": ID_USD_CURRENCY_ID, "exchange_rate": fx})
-        try:
-            journal = await post_journal_entry(org_id, payload)
-            if journal.get("journal_id"):
-                journal_ids.append(journal["journal_id"])
-        except Exception as e:
-            failed.append({"client": f"{client} ({ccy})", "error": str(e)})
+        items.append((f"{who} ({client})", payload))
 
+    res = await _id_post_journals(db, kase, org_id, "payment", items)
+    journal_ids = list(res["done"].values())
+    complete = not res["failed"] and not res["left"]
     if not journal_ids:
-        return {"success": False, "error": f"All {len(failed)} payment journals failed. First: {failed[0]}"}
-    existing = kase.get("zoho_journal_ids") or []
-    db.from_("payroll_cases").update({
-        "zoho_org_id":      org_id,
-        "zoho_journal_ids": existing + journal_ids,
-        "zoho_posted_at":   _now(),
-        "status":           "zoho_posted",
-    }).eq("id", kase["id"]).execute()
+        return {"success": False, "error": _id_progress_error("payment", res, len(items))}
+    update = {"zoho_org_id": org_id, "zoho_journal_ids": _id_merge_journal_ids(db, kase["id"], journal_ids)}
+    if complete:
+        update.update({"zoho_posted_at": _now(), "status": "zoho_posted"})
+    db.from_("payroll_cases").update(update).eq("id", kase["id"]).execute()
+    if not complete:
+        return {"success": False, "posted": len(journal_ids), "total": len(items), "journal_ids": journal_ids,
+                "failed": len(res["failed"]), "left": res["left"], "results": res["failed"],
+                "error": _id_progress_error("payment", res, len(items))}
     _record_journal_post(
         db, kase, org_id=org_id, journal_id=journal_ids[0], journal_date=payment_date,
-        posted_count=sum(c for _i, _p, c in groups.values()),
-        posted_by_name=kase.get("payment_approved_by") or "",
+        posted_count=len(paid), posted_by_name=kase.get("payment_approved_by") or "",
     )
     await fire_aria_webhook(db, kase["id"])
-    return {"success": not failed, "posted": len(journal_ids), "failed": len(failed),
-            "journal_ids": journal_ids, "results": failed}
+    return {"success": True, "posted": len(journal_ids), "total": len(items), "failed": 0,
+            "journal_ids": journal_ids, "results": []}
 
 
 # ─── Payroll (internal employee) account IDs (HSSB org 762447369) ────────────
@@ -5570,6 +5679,29 @@ async def confirm_payment(case_id: str, request: Request):
         pay_result = {"success": False, "error": str(e)}
     await _audit_log(db, case_id, "ZOHO_PAYMENT_AUTO", user.get("name") or user.get("email"), user.get("id"), _get_ip(request), pay_result)
 
+    return await _refresh_detail(case_id, db, request, user, 9)
+
+
+@router.post("/cases/{case_id}/retry-payment-post")
+async def retry_payment_post(case_id: str, request: Request):
+    """PTHIT: post the payment journals not yet in Zoho — after the time
+    limit or a Zoho error stopped part of them. Journals already posted are
+    recorded and skipped (_id_post_journals), so nothing is posted twice."""
+    user = get_current_user(request)
+    db = get_db()
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data
+    if not kase:
+        return HTMLResponse('<div class="error-msg">Case not found.</div>')
+    if get_entity_country(kase.get("entity", "")) != "ID" or kase.get("type") == "PAYROLL":
+        return HTMLResponse('<div class="error-msg">Retry is for PTHIT CSI payment journals only.</div>')
+    if kase.get("status") != "payment_approved":
+        return await _refresh_detail(case_id, db, request, user, 9)
+    try:
+        pay_result = await _auto_book_payment(kase, db)
+    except Exception as e:
+        pay_result = {"success": False, "error": str(e)}
+    await _audit_log(db, case_id, "ZOHO_PAYMENT_AUTO", user.get("name") or user.get("email"), user.get("id"),
+                     _get_ip(request), pay_result)
     return await _refresh_detail(case_id, db, request, user, 9)
 
 
