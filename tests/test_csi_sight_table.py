@@ -79,3 +79,16 @@ def test_step2_renders_the_table(monkeypatch):
     r = _client("preparer").get("/cases/k1", headers={"HX-Request": "true"})
     assert r.status_code == 200
     assert "csi-sight-form" in r.text and "Consultant 3" in r.text and "15,000.00" in r.text
+
+
+def test_rows_sharing_an_employee_id_do_not_stall_sighting(monkeypatch):
+    """A PTHIT pay file keyed on the KTP repeated one KTP on several people
+    (Dec 2026): sighting is stored per ID, so counting rows never completed."""
+    db, built = _setup(monkeypatch)
+    twin = dict(_emp(1, 3000), name="Someone Else")          # same Employee ID as Consultant 1
+    blank = dict(_emp(9, 1000), employeeId="")                # no ID: cannot be sighted at all
+    db.tables["payroll_cases"][0]["parsed_data"]["entities"][0]["employees"] += [twin, blank]
+    assert pc._sightable_total(db.tables["payroll_cases"][0]["parsed_data"]["entities"]) == 3
+    c = _client("preparer")
+    c.post("/cases/k1/sight-selected", data={"consultant_ids": ["C1", "C2", "C3"], "status": "sighted"})
+    assert db.tables["payroll_cases"][0]["status"] == "uploaded" and built

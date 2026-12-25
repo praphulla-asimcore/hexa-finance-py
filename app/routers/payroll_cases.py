@@ -3114,7 +3114,7 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         except Exception:
             sighting_map = {}
         entities = (kase.get("parsed_data") or {}).get("entities", [])
-        total = sum(len(ent.get("employees", [])) for ent in entities)
+        total = _sightable_total(entities)
         sighting_progress = _sighting_progress(db, str(kase.get("id")), total)
     csi_table = (_csi_table(kase, sighting_map, consultant_docs)
                  if kase.get("status") == "documents_pending_review" else {"rows": [], "totals": {}})
@@ -3711,6 +3711,18 @@ async def complete_sighting(case_id: str, request: Request):
 
 # ─── Step 2 (redesigned): per-consultant click-to-sight ──────────────────────
 
+def _sightable_total(entities: list) -> int:
+    """How many consultants can be sighted: one per distinct Employee ID.
+    Sighting is stored per (case, Employee ID), so when rows share an ID
+    (PTHIT pay files key on the KTP number, and a file can repeat one by
+    mistake) sighting one marks them all; counting rows instead left the
+    step stuck short of complete for good. The shared IDs stay flagged in
+    the Step 2 check (DUPLICATE_EMPLOYEE), and consultant-wise journals
+    refuse a shared ID before anything reaches Zoho."""
+    return len({str(emp.get("employeeId") or "").strip()
+                for ent in entities for emp in ent.get("employees", [])} - {""})
+
+
 def _sighting_progress(db, case_id: str, total_employees: int) -> dict:
     rows = db.from_("consultant_sighting").select("status").eq("case_id", case_id).execute().data or []
     sighted = sum(1 for r in rows if r["status"] == "sighted")
@@ -3774,7 +3786,7 @@ async def sight_consultant(case_id: str, request: Request,
         db.from_("consultant_sighting").update(_sighting_row).eq(
             "case_id", case_id).eq("employee_id", _eid).execute()
 
-    total_employees = sum(len(ent.get("employees", [])) for ent in entities)
+    total_employees = _sightable_total(entities)
     progress = _sighting_progress(db, case_id, total_employees)
     if progress["complete"]:
         check_data = _build_check_data(entities, case_id=str(case_id), db=db,
@@ -3838,7 +3850,7 @@ async def mark_missing(case_id: str, request: Request,
         db.from_("consultant_sighting").update(_sighting_row).eq(
             "case_id", case_id).eq("employee_id", _eid).execute()
 
-    total_employees = sum(len(ent.get("employees", [])) for ent in entities)
+    total_employees = _sightable_total(entities)
     progress = _sighting_progress(db, case_id, total_employees)
     if progress["complete"]:
         check_data = _build_check_data(entities, case_id=str(case_id), db=db,
@@ -3913,7 +3925,7 @@ async def sight_all_consultants(case_id: str, request: Request):
             "newlySighted": newly_sighted,
         })
 
-    total_employees = sum(len(ent.get("employees", [])) for ent in entities)
+    total_employees = _sightable_total(entities)
     progress = _sighting_progress(db, case_id, total_employees)
     if progress["complete"]:
         check_data = _build_check_data(entities, case_id=str(case_id), db=db,
@@ -3992,7 +4004,7 @@ async def sight_selected(case_id: str, request: Request):
             "status": status, "count": len(marked), "consultants": marked,
         })
 
-    total_employees = sum(len(ent.get("employees", [])) for ent in entities)
+    total_employees = _sightable_total(entities)
     progress = _sighting_progress(db, case_id, total_employees)
     if progress["complete"]:
         check_data = _build_check_data(entities, case_id=str(case_id), db=db,
