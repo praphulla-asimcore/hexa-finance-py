@@ -2,6 +2,12 @@
 
 Status as of 3 Nov 2026 (bank file updated 25 Nov 2026; accounting updated 8 Dec 2026 to finance's **final** "APEX Required Accounting Entries_PTHIT_2.xlsx"). The PTHIT CSI flow is built and was dry-run on the September 2026 pay file ("PTHIT CSI Template.xlsx") with Zoho and the database faked. Nothing has been posted to PTHIT's Zoho yet. Accounting follows the final "APEX Required Accounting Entries_PTHIT_2.xlsx". The rules are in `app/services/id_accounting.py`.
 
+## Journals per consultant (25 Dec 2026)
+
+PTHIT now books like HSSB: **one accrual journal and one payment journal per consultant**, with the consultant as the Zoho contact and the client as the Customer tag. Finance's sheet first asked for one journal per client; the accounts and amounts are unchanged, only the grouping. Revenue accrual stays one journal per client, and remittance one per scheme.
+
+A PTHIT run can have a few hundred consultants, more than one request can post (300 s) and more than Zoho's 100 requests a minute. Each journal is recorded in the case's audit log (`ZOHO_ID_JOURNAL`) the moment Zoho accepts it. Posting stops after 240 s, and **Retry** (Step 3 for the accrual, Step 7 for the payment) posts only what is not recorded yet, so no journal is posted twice. A Zoho "too many requests" answer is waited out (20 s) and retried.
+
 ## To confirm with finance
 
 Each item below is built one way today. Changing it is a small code change once finance answers.
@@ -14,7 +20,7 @@ Each item below is built one way today. Changing it is a small code change once 
 | 4 | Who are **Huawei's 4 ICs**? Finance books them consultant-wise on Salary CTC - Huawei IC, but the file has no marker for them. | All Huawei people book to Salary CTC - Huawei. Writing **IC** in the Status column (C) books that person separately. | — |
 | 5 | Is "Applications" in finance's sheet the **Amdocs** client? | "Applications" and "Amdocs" both map to Salary CTC - Amdocs. Neither appears in the September file. | — |
 | 6 | How should **Non-Taxable Addition** (column AD) be booked? Example: a penalty refunded from July. | Debits the client's Salary CTC account together with gross income. | Rp 13.5M over 4 people |
-| 7 | **Payment journals:** is one journal per client, DR Accrued Salaries and Wages / CR Bank_Mandiri_IDR, right? Finance's sheet gives no payment entry outside intercompany. | Built that way. USD payees go in a USD journal against Bank_Mandiri_USD at the file's MoF rate. | Rp 11.89B over 387 payees |
+| 7 | **Payment journals:** ~~one journal per client~~ now one per consultant (25 Dec 2026), DR Accrued Salaries and Wages / CR Bank_Mandiri_IDR. Previously asked: is one journal per client right? Finance's sheet gives no payment entry outside intercompany. | Built that way. USD payees go in a USD journal against Bank_Mandiri_USD at the file's MoF rate. | Rp 11.89B over 387 payees |
 | 8 | ~~**Revenue accrual**~~ **Answered (final sheet):** Huawei / Applications / Wipro / Ericsson are accrued client-wise, DR **Accrued Sales \| SOFP** / CR **Revenue - <client>**. xFusion, Subex-BSS, QualityKiosk, Multiplier and HSPL are invoiced before month end and are not accrued. | Built that way from the consultants' billing (`total_billing` in the HexaFlow feed; Huawei ICs bill under Huawei). From Dec 2026 the pay file carries a **Total Billing** column. Anyone whose revenue is accrued from billing (a Huawei leaver, Ericsson, Wipro / Novartis) who has none stops the revenue accrual (finance, 25 Dec 2026); Step 2 flags Ericsson / Novartis rows as MISSING_BILLING. The accounts are looked up by name in PTHIT's Zoho. If one is missing (e.g. "Revenue - Wipro"), nothing is posted and the error names the account. | — |
 | 9 | Is **Novartis** (or Link Net, Sky Systems) a revenue-accrual client? They are on neither revenue list in the final sheet. | Not accrued. Their billing is listed in the Step 3 revenue note so finance can see it. | — |
 

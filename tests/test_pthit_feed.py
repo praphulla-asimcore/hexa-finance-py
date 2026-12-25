@@ -103,7 +103,7 @@ def test_lohans_sample_maps_onto_the_pay_file_fields():
     assert problem is None and carried == 0       # the row balances: net = gross − PPh21 − EE BPJS
 
 
-def test_ingest_accepts_the_sample_and_groups_by_client(client, state):
+def test_ingest_accepts_the_sample(client, state):
     other = _person(consultant_id="HEX-0001", name="Second", cost_centre="Huawei",
                     engagement_type="independent_consultant", pay_group="IC", end_date="2027-06-30")
     r = _post(client, _run([SAMPLE, other]))
@@ -114,7 +114,7 @@ def test_ingest_accepts_the_sample_and_groups_by_client(client, state):
     people = [e for ent in pd["entities"] for e in ent["employees"]]
     journals, problems = ida.id_accrual_journals(people)
     assert problems == []
-    ic = next(j for j in journals if j["person"])
+    ic = next(j for j in journals if j["person"]["name"] == "Second")
     assert ic["lines"][0][0] == "expense:huawei ic"   # IC from engagement_type, not the Status text
     chk = pc._build_check_data(pd["entities"], None, currency="IDR", country="ID")
     assert not [f for f in chk["flags"] if f["code"] == "CANNOT_ACCRUE"]

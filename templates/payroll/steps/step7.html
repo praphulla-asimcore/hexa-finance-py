@@ -24,7 +24,16 @@
     {% else %}
     <div class="pf-info-banner pf-banner-warning">
       ⚠ Auto-posting failed: {{ meta.get('error','Unknown error') }}
+      {% if kase.entity == 'PTHIT' and kase.status == 'payment_approved' %}
+      <div style="margin-top:10px">
+        <button class="btn btn-primary" hx-post="/cases/{{ kase.id }}/retry-payment-post"
+                hx-target="#case-detail-inner" hx-swap="innerHTML"
+                hx-disabled-elt="this">Retry — Post Remaining Payment Journals</button>
+        <small style="opacity:.75;font-size:12px;margin-left:8px">Journals already in Zoho are not posted again.</small>
+      </div>
+      {% else %}
       <br/><small style="opacity:.75;font-size:12px">Contact your system administrator to post manually in Zoho Books.</small>
+      {% endif %}
     </div>
     {% endif %}
     {% endif %}
@@ -62,6 +71,16 @@
     {# ── Accounting entries summary ── #}
     <div class="pf-detail-card" style="margin-top:16px">
       <div class="pf-detail-card-title">Accounting Entry — Per Consultant (Net Salary)</div>
+      {% if kase.entity == 'PTHIT' %}
+      <div class="pf-je-row" style="font-weight:600">
+        <span>DR Accrued Salaries and Wages</span>
+        <span>Net Transfer per consultant</span>
+      </div>
+      <div class="pf-je-row pf-je-credit">
+        <span>CR Bank_Mandiri_IDR (USD payees: Bank_Mandiri_USD, at the MoF rate)</span>
+        <span>Net Transfer per consultant</span>
+      </div>
+      {% else %}
       <div class="pf-je-row" style="font-weight:600">
         <span>DR HSSB-041 — Consultant Salary Payable</span>
         <span>Net Salary per consultant</span>
@@ -70,6 +89,7 @@
         <span>CR HSSB-003 — Cash at Bank - MBB_MYR</span>
         <span>Net Salary per consultant</span>
       </div>
+      {% endif %}
       <div class="pf-je-narration">
         Ref: PMT-{{ kase.reference }} · Approved by: {{ kase.payment_approved_by or '—' }}
       </div>

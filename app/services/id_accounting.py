@@ -1,9 +1,10 @@
 """PTHIT (PT Hexamatics Info Tech, Indonesia) journals, per finance's FINAL
 "APEX Required Accounting Entries_PTHIT_2.xlsx" (2026-12).
 
-Cost accrual: ONE journal per client ("client wise"), except Huawei's
-independent contractors, who get one journal each on Salary CTC - Huawei IC.
-Each person contributes, in IDR:
+Cost accrual: ONE journal per consultant, the consultant as the Zoho contact
+and the client as the Customer tag, as HSSB books (25 Dec 2026; finance's
+sheet first asked for client-wise journals). Huawei's independent
+contractors book to Salary CTC - Huawei IC. Each journal, in IDR:
 
     DR Salary CTC - <client>          Gross Income + Non-Taxable Addition
                                       + employer BPJS (TK and Kesehatan)
@@ -87,7 +88,7 @@ and Multiplier are invoiced: no accrual. The uploaded pay file carries billing i
 its Total Billing column (from Dec 2026; older files have none). A client on neither list is not
 accrued and is named in the result for finance.
 
-Payment: per client and pay currency — DR Accrued Salaries and Wages,
+Payment: per consultant (contact and Customer tag as the accrual) — DR Accrued Salaries and Wages,
 CR Bank_Mandiri_IDR (IDR payees) or Bank_Mandiri_USD (USD payees, in USD at
 the MoF rate, which is the rate the accrual was posted at).
 
@@ -538,9 +539,9 @@ def _usd_lines(signed: list, emp: dict) -> list:
 
 
 def id_accrual_journals(people: list) -> tuple[list, list]:
-    """people → ([{"client", "person" (IC only), "currency", "fx", "monthEnd",
-    "lines": [(key, dc, amt)], "carried"}], problems). One journal per client
-    and pay currency; Huawei ICs one each. USD journals carry USD amounts."""
+    """people → ([{"client", "person", "currency", "fx", "monthEnd",
+    "lines": [(key, dc, amt)], "carried"}], problems). One journal per
+    consultant (and pay currency). USD journals carry USD amounts."""
     groups: dict = {}
     problems = []
     for emp in people:
@@ -564,9 +565,10 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
             problems.append(f"{emp.get('name') or '?'}: pay currency {ccy} — PTHIT pays in IDR or USD only")
             continue
         ic = expense_key(emp) == "expense:huawei ic"
-        who = ("ic", emp.get("employeeId") or emp.get("name")) if ic else ("client", client_key(client))
-        gk = (*who, ccy, fx)
-        g = groups.setdefault(gk, {"client": client, "person": emp if ic else None, "currency": ccy, "fx": fx,
+        # One journal per consultant, tagged with them as the contact, like
+        # HSSB (25 Dec 2026; replaces finance's earlier client-wise journals).
+        gk = (emp.get("employeeId") or "", emp.get("name") or "", client_key(client), ccy, fx)
+        g = groups.setdefault(gk, {"client": client, "person": emp, "currency": ccy, "fx": fx,
                                    "monthEnd": month_end_accrual(client, ic),
                                    "signed": [], "carried": 0.0, "count": 0})
         g["signed"] += lines
