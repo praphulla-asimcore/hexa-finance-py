@@ -467,6 +467,23 @@ def test_revenue_accrual_stops_when_billing_is_missing():
     assert ida.billing_required({"costCentre": "Ericsson"}) and not ida.billing_required({"costCentre": "HUAWEI"})
 
 
+def test_independent_consultant_status_is_an_ic():
+    """The Dec 2026 file writes the Huawei ICs' Status as 'Independent Consultant'."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Dec 2026 (IDR)"
+    rows = [_row("Huawei IC", n, f"E00000{i}", nat="Foreign", basic=100_000_000, status=st)
+            for i, (n, st) in enumerate((("A", "Independent Consultant"), ("B", "IC"),
+                                         ("C", "independent contractor"), ("D", None),
+                                         ("E", "Former Employee")))]
+    for r in [["All Project"], ["Salary Advise December 2026"], [None] * 10 + [1], HEAD, SUB, *rows]:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    got = {p["name"]: p["isIC"] for p in _people(parse_excel_buffer(buf.getvalue(), "ID")).values()}
+    assert got == {"A": True, "B": True, "C": True, "D": False, "E": False}
+
+
 def test_pay_file_total_billing_and_deduction_kinds():
     """The pay file's Total Billing column feeds the revenue accrual; each
     Non-Taxable Deduction's kind comes from its Type column or Remarks, and

@@ -404,7 +404,7 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
         # Huawei's independent contractors are booked one by one (finance's
         # PTHIT entries). The file has no marker for them yet, so "IC" in the
         # Status column is what identifies one.
-        "isIC":          bool(re.search(r"\bIC\b|independent contractor", status, re.I)),
+        "isIC":          bool(re.search(r"\bIC\b|independent (?:contractor|consultant)", status, re.I)),
         "idNumber":      id_number, "npwp": npwp, "maritalStatus": txt("maritalStatus"),
         "joinDate": cell("joinDate"), "endDate": cell("endDate"), "resignDate": cell("resignDate"),
         "remarks":       txt("remarks"),
