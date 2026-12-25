@@ -147,7 +147,8 @@ PAYROLL_REVIEWER: dict = {"name": "Asim", "email": "asim.ovc977@gmail.com"}
 # global (APPROVERS) for every entity — only the reviewer varies by entity so far.
 REVIEWER_BY_ENTITY: dict = {
     "HNPL": None,   # 2026-10-28: Ujjwal removed; Praphulla (final) then Director only
-    "PTHIT": None,  # 2026-12-07: Ikhram removed for now; Praphulla (final) only — reviewer may be added later
+    # 2026-12-25: Ali Qureshi reviews PTHIT (CSI checks and AP requests); Praphulla stays final approver.
+    "PTHIT": {"name": "Ali Qureshi", "email": "ali@hexamatics.com"},
 }
 
 
