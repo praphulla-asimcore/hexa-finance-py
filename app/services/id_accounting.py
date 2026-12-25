@@ -80,9 +80,11 @@ Huawei: only people leaving in the month (their total_billing; regular
 consultants are invoiced in advance through the BRD), on Revenue - Huawei -
 Resigned. Huawei IC: ctc_hexa, on Revenue - Huawei IC. Ericsson, and Wipro /
 Novartis (Wipro is the client, Novartis its project; Salary CTC and Revenue -
-Sky Systems): everyone's total_billing. Amdocs, Link Net, Mercans, Subex/HSPL, xFusion, QualityKiosk
-and Multiplier are invoiced: no accrual. The uploaded pay file has no billing,
-so a pay-file case accrues no revenue. A client on neither list is not
+Sky Systems): everyone's total_billing. A person whose revenue is accrued from
+billing but who carries none stops the revenue accrual (finance, 25 Dec 2026).
+Amdocs, Link Net, Mercans, Subex/HSPL, xFusion, QualityKiosk
+and Multiplier are invoiced: no accrual. The uploaded pay file carries billing in
+its Total Billing column (from Dec 2026; older files have none). A client on neither list is not
 accrued and is named in the result for finance.
 
 Payment: per client and pay currency — DR Accrued Salaries and Wages,
@@ -423,6 +425,8 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     credit < 0. Returns (lines, negative net refundable from the person, problem)."""
     name = emp.get("name") or emp.get("employeeId") or "?"
     g = lambda k: _r2(emp.get(k))
+    if emp.get("nonTaxableDeductionProblem"):
+        return [], 0.0, f"{name}: {emp['nonTaxableDeductionProblem']}"
     if g("thrPaid"):
         return [], 0.0, (f"{name}: THR (Already paid) {g('thrPaid'):,.2f} — no account for it "
                          "in the PTHIT accounting entries")
@@ -612,6 +616,7 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
     groups: dict = {}
     other: dict = {}
     seen = 0.0
+    missing = []
     for emp in people:
         billing = _r2(emp.get("totalBilling"))
         seen = _r2(seen + max(billing, 0.0))
@@ -631,6 +636,12 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
             amount = billing if leaving == period_month else 0.0
         else:
             amount = billing
+        # Finance (25 Dec 2026): a person whose revenue is accrued from their
+        # billing must carry it — revenue is never skipped for want of it.
+        if amount <= 0 and billing <= 0 and rk in ID_REVENUE_ACCRUAL_CLIENTS and basis != "ctc" \
+                and (basis != "leavers" or leaving == period_month):
+            missing.append(f"{emp.get('name') or '?'} ({client})")
+            continue
         if amount <= 0:
             continue
         if rk not in ID_REVENUE_ACCRUAL_CLIENTS:
@@ -641,4 +652,15 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
                                    "amount": 0.0, "count": 0, "monthEnd": month_end_accrual(client, is_ic)})
         g["amount"] = _r2(g["amount"] + amount)
         g["count"] += 1
+    if missing:
+        raise ValueError("no Total Billing for " + ", ".join(missing) + " — their revenue is accrued from "
+                         "billing (finance's Revenue Accrual Tracker); add it to the pay file and upload again")
     return [g for _k, g in sorted(groups.items())], other, seen
+
+
+def billing_required(emp: dict) -> bool:
+    """True when the person's revenue is accrued from their billing whatever
+    the month (Ericsson, Wipro / Novartis / Sky Systems). Huawei needs it
+    only from people leaving in the month, which Step 2 can't tell."""
+    rk = revenue_key((emp.get("costCentre") or "").strip(), bool(emp.get("isIC")))
+    return rk in ID_REVENUE_ACCRUAL_CLIENTS and ID_REVENUE_BASIS.get(rk, "billing") == "billing"
