@@ -3,6 +3,7 @@ import calendar
 import os
 import re
 import base64
+import zipfile
 import hashlib
 from datetime import datetime, timezone
 import httpx
@@ -1165,15 +1166,21 @@ async def generate_and_store_bank_files(kase: dict, db, triggered_by: str) -> di
     }
 
 
-# ─── Indonesia (PTHIT) — Bank Mandiri MCM bulk transfer ──────────────────────
-# "PTHIT Bulk Template.xlsx" from finance (Bank Mandiri's MCM bulk-transfer
-# sheet), stored with its sample payees removed. Mandiri's rules: the sheet
-# name, header and record positions must not change; one file per debit
-# account (HEADER row 14: Transfer Date yyyymmdd, Debit Account No.); records
-# from row 19. Per transfer method the template's own colour rules make a
-# column mandatory, optional or ignored — In-House (Mandiri → Mandiri): Acc
-# No. + Amount; Online (other bank, real-time): + Destination Bank Code.
-MANDIRI_TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "assets", "mandiri_mcm_bulk_template.xlsx")
+# ─── Indonesia (PTHIT) — Bank Mandiri Kopra bulk payroll transfer ───────────
+# Bank Mandiri's own Kopra "New Format Payroll" template (Payroll by File
+# Upload, from Mandiri on 25 Dec 2026), stored with its sample header and
+# sample rows emptied. Kopra rejects anything that isn't its template
+# ("Invalid File Structure"): the four sheets (INPUT TRANSACTION HERE, List of
+# Bank Codes, Country Code, hidden Picklist), columns A–W, the Transfer Method
+# picklist and the sheet protection must all survive. So the file is filled by
+# writing the cells straight into the template's own XML, never by re-saving
+# it through a spreadsheet library (that drops the picklist and more).
+# HEADER row 14: Transfer Date yyyymmdd (a number, as in Mandiri's sample),
+# Debit Account No. (text). Records from row 19. Per method, from the
+# template's colour rules: In-House needs Acc No. + Amount; Online adds the
+# Destination Bank Code. Name, currency, charge and remark are optional there,
+# and the Bank Indonesia columns Q–W are ignored or optional for both.
+MANDIRI_TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "assets", "mandiri_kopra_payroll_template.xlsx")
 MANDIRI_SHEET = "INPUT TRANSACTION HERE"
 MANDIRI_HEADER_ROW = 14
 MANDIRI_FIRST_RECORD_ROW = 19
@@ -1228,27 +1235,68 @@ def _mandiri_name(name: str) -> str:
     return " ".join(re.sub(r"[^A-Za-z0-9 ]", " ", name or "").split())[:MANDIRI_NAME_MAX]
 
 
+def _xml_text(v: str) -> str:
+    return (str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
 def build_mandiri_bulk_xlsx(rows: list, transfer_date: str, debit_account: str) -> bytes:
     """rows: [{method, accountNumber, currency, amount, name, bankCode, remark}]
-    → Bank Mandiri MCM bulk-transfer workbook (Mandiri's own template)."""
+    → Bank Mandiri Kopra bulk payroll workbook: Mandiri's own template with
+    only the header and record cells written (see the note above)."""
     if len(rows) > MANDIRI_MAX_RECORDS:
         raise ValueError(f"{len(rows)} payees — Mandiri's template takes {MANDIRI_MAX_RECORDS} per file")
-    wb = openpyxl.load_workbook(MANDIRI_TEMPLATE_PATH)
-    ws = wb[MANDIRI_SHEET]
-    ws.cell(MANDIRI_HEADER_ROW, 2).value = int(transfer_date.replace("-", ""))
-    ws.cell(MANDIRI_HEADER_ROW, 3).value = debit_account
+    zin = zipfile.ZipFile(MANDIRI_TEMPLATE_PATH)
+    sheet = zin.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    sst = zin.read("xl/sharedStrings.xml").decode("utf-8")
+    strings: list = []
+    base = int(re.search(r'uniqueCount="(\d+)"', sst).group(1))
+
+    def text(v) -> str:
+        strings.append(v)
+        return str(base + len(strings) - 1)
+
+    def fill(row_xml: str, n: int, values: dict) -> str:
+        """values: {column letter: ("s", text) | ("n", number)} written into the
+        row's existing (empty, styled) cells."""
+        for col, (kind, val) in values.items():
+            if val in (None, ""):
+                continue
+            ref = f"{col}{n}"
+            pat = re.compile(rf'<c r="{ref}"( s="\d+")?/>')
+            if not pat.search(row_xml):
+                raise ValueError(f"Mandiri template cell {ref} is not empty")
+            cell = (f'<c r="{ref}"\\1 t="s"><v>{text(val)}</v></c>' if kind == "s"
+                    else f'<c r="{ref}"\\1><v>{val}</v></c>')
+            row_xml = pat.sub(cell, row_xml, count=1)
+        return row_xml
+
+    wanted = {MANDIRI_HEADER_ROW: {"B": ("n", int(transfer_date.replace("-", ""))), "C": ("s", debit_account)}}
     for i, r in enumerate(rows):
-        row = MANDIRI_FIRST_RECORD_ROW + i
-        ws.cell(row, 2).value = r["method"]
-        ws.cell(row, 3).value = r["accountNumber"]
-        ws.cell(row, 4).value = r["currency"]
-        ws.cell(row, 5).value = round(float(r["amount"]), 2)
-        ws.cell(row, 6).value = r["name"]
-        ws.cell(row, 8).value = r["bankCode"] or None
-        ws.cell(row, 9).value = MANDIRI_CHARGE
-        ws.cell(row, 11).value = r["remark"]
+        amount = round(float(r["amount"]), 2)
+        wanted[MANDIRI_FIRST_RECORD_ROW + i] = {
+            "B": ("s", r["method"]), "C": ("s", r["accountNumber"]), "D": ("s", r["currency"]),
+            "E": ("n", int(amount) if amount == int(amount) else amount), "F": ("s", r["name"]),
+            "H": ("s", r["bankCode"] or ""), "I": ("s", MANDIRI_CHARGE), "K": ("s", r["remark"])}
+
+    def row_sub(m):
+        n = int(m.group(1))
+        return fill(m.group(0), n, wanted[n]) if n in wanted else m.group(0)
+    sheet = re.sub(r'<row r="(\d+)"[^>]*>.*?</row>', row_sub, sheet, flags=re.S)
+
+    if strings:
+        add = "".join(f'<si><t xml:space="preserve">{_xml_text(v)}</t></si>' for v in strings)
+        m = re.search(r'<sst[^>]* count="(\d+)"', sst)
+        if m:
+            sst = re.sub(r'(<sst[^>]*) count="\d+"', rf'\g<1> count="{int(m.group(1)) + len(strings)}"', sst, count=1)
+        sst = re.sub(r'uniqueCount="\d+"', f'uniqueCount="{base + len(strings)}"', sst, count=1)
+        sst = sst.replace("</sst>", add + "</sst>")
     buf = io.BytesIO()
-    wb.save(buf)
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = (sheet.encode("utf-8") if item.filename == "xl/worksheets/sheet1.xml"
+                    else sst.encode("utf-8") if item.filename == "xl/sharedStrings.xml"
+                    else zin.read(item.filename))
+            zout.writestr(item, data)
     return buf.getvalue()
 
 
@@ -1257,9 +1305,27 @@ def _validate_mandiri_bulk_xlsx(xlsx_bytes: bytes, expected: list, transfer_date
     """Re-read the upload file as the bank would and check it against what was
     meant to be paid: header, every record's mandatory fields, and the rows
     themselves (account, currency, amount — nothing dropped or added)."""
-    ws = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)[MANDIRI_SHEET]
-    grid = list(ws.iter_rows(min_row=MANDIRI_HEADER_ROW, max_col=11, values_only=True))
     issues = []
+    # Structure: Kopra refuses a file that isn't its template ("Invalid File
+    # Structure"), so the sheets, the record headings (A–W) and the Transfer
+    # Method picklist must be exactly the template's.
+    def _shape(data: bytes):
+        z = zipfile.ZipFile(io.BytesIO(data))
+        wb_ = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+        heads = [tuple(r) for r in wb_[MANDIRI_SHEET].iter_rows(min_row=15, max_row=18, max_col=23, values_only=True)]
+        sheet_xml = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        return (wb_.sheetnames, heads, "Picklist!$A$1:$A$6" in sheet_xml, "<sheetProtection" in sheet_xml)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")            # openpyxl: "Data Validation extension is not supported"
+        got_shape = _shape(xlsx_bytes)
+        want_shape = _shape(open(MANDIRI_TEMPLATE_PATH, "rb").read())
+        ws = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)[MANDIRI_SHEET]
+        grid = list(ws.iter_rows(min_row=MANDIRI_HEADER_ROW, max_col=11, values_only=True))
+    if got_shape != want_shape:
+        issues.append({"level": "critical", "code": "MANDIRI_STRUCTURE",
+                       "message": "Mandiri file does not match Kopra's template (sheets, headings, "
+                                  "Transfer Method picklist or protection) — Kopra would refuse it."})
     head = grid[0]
     if str(head[1]) != transfer_date.replace("-", "") or str(head[2] or "") != debit_account:
         issues.append({"level": "critical", "code": "MANDIRI_HEADER",
