@@ -1016,3 +1016,178 @@ def test_kopra_rejections_are_routed_before_upload(entities):
     assert rec[0] == "BI FAST" and rec[6] == "CENAIDJA"
     assert all(r[0] == "In-House" or r[3] <= bf.MANDIRI_ONLINE_MAX or r[0] == "BI FAST" for r in recs)
     assert not [i for i in cd["crosscheck"].get("issues", []) if i["code"].startswith("MANDIRI")]
+
+
+# ── Partial posting (26 Dec 2026): clean consultants post, problem ones wait ──
+def _untyped(entities):
+    """The fixture's entities with Budi's row given a deduction of no kind."""
+    import copy
+    ents = copy.deepcopy(entities)
+    budi = next(e for ent in ents for e in ent["employees"] if e["name"] == "Budi Santoso")
+    budi["nonTaxableDeductionProblem"] = "Non-Taxable Deduction 120,000.00: no kind given. Write its kind …"
+    return ents, budi
+
+
+def test_accrual_holds_a_problem_consultant_and_posts_the_rest(monkeypatch, entities):
+    posted = []
+    _zoho(monkeypatch, posted)
+    ents, budi = _untyped(entities)
+    kase, db = _case(ents), _DB()
+    first = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert not first["success"] and first["posted"] == 7, first
+    assert [(h["name"], h["fix"], h["key"]) for h in first["held"]] == [("Budi Santoso", "kind", h["key"])
+                                                                         for h in first["held"]]
+    assert "1 consultant(s) held" in first["error"] and "7 of 8" in first["error"]
+    assert all("Budi Santoso" not in p["notes"] for p in posted)
+
+    # Finance supplies the kind; Retry posts Budi alone — nobody twice.
+    budi["nonTaxableDeductionProblem"] = ""
+    second = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert second["success"] and second["posted"] == 8 and second["posted_now"] == 1, second
+    refs = [p["reference_number"] for p in posted]
+    assert len(refs) == len(set(refs)) == 8 and "Budi Santoso" in posted[-1]["notes"]
+
+
+def test_consultants_sharing_a_ktp_are_held_not_everyone(monkeypatch, entities):
+    import copy
+    posted = []
+    _zoho(monkeypatch, posted)
+    ents = copy.deepcopy(entities)
+    rows = [e for ent in ents for e in ent["employees"] if e["name"] in ("Budi Santoso", "Riza Example")]
+    rows[1]["employeeId"] = rows[0]["employeeId"]
+    res = asyncio.run(pc._auto_book_accruals(_case(ents), _DB()))
+    assert not res["success"] and res["posted"] == 6
+    assert sorted(h["name"] for h in res["held"]) == ["Budi Santoso", "Riza Example"]
+    assert all(h["fix"] is None for h in res["held"])          # only a corrected file fixes a KTP
+
+
+def test_revenue_holds_leavers_without_billing_and_tops_up_later(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    a = _billed("HUAWEI", 1_000_000, endDate="2026-09-30", employeeId="A1")
+    b = {**_billed("HUAWEI", 0, endDate="2026-09-30", employeeId="B1"), "name": "Bee"}
+    kase = _case([{"sheetName": "x", "employees": [a, b, _billed("HUAWEI", 9, employeeId="C1")]}])
+    first = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert not first["success"] and first["posted"] == 1 and first["total"] == 1_000_000, first
+    assert [(h["name"], h["fix"]) for h in first["held"]] == [("Bee", "billing")]
+    assert first["posted_people"] == ["A1|HUAWEI person"]
+    ref = posted[0]["reference_number"]
+
+    b["totalBilling"] = 250_000
+    again = asyncio.run(pc._auto_book_revenue_accrual(kase, None, set(first["posted_clients"]),
+                                                      set(first["posted_people"])))
+    assert again["success"] and again["posted"] == 1 and again["total"] == 250_000, again
+    top = posted[-1]
+    assert top["line_items"][0]["amount"] == 250_000 and top["reference_number"].startswith(ref + "-")
+    assert "held earlier" in top["notes"]
+    done = asyncio.run(pc._auto_book_revenue_accrual(
+        kase, None, {"HUAWEI"}, set(first["posted_people"]) | set(again["posted_people"])))
+    assert done["success"] and done["posted"] == 0 and len(posted) == 2
+
+
+def test_a_whole_file_without_billing_is_held_not_skipped(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 0, endDate="2026-09-30")]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert not res["success"] and not res.get("not_applicable") and len(res["held"]) == 1 and posted == []
+
+
+def test_revenue_posted_before_people_were_recorded_stays_complete(monkeypatch):
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 1_000_000, endDate="2026-09-30")]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None, {"HUAWEI"}, set()))
+    assert res["success"] and res["posted"] == 0 and posted == []
+
+
+def test_payment_waits_for_a_held_accrual(monkeypatch, entities):
+    posted = []
+    _zoho(monkeypatch, posted)
+    ents, budi = _untyped(entities)
+    kase, db = _case(ents, payment_date="2026-10-01"), _DB()
+    asyncio.run(pc._auto_book_accruals(kase, db))
+    pay = asyncio.run(pc._auto_book_payment(kase, db))
+    assert not pay["success"] and pay["waiting"] == ["Budi Santoso"], pay
+    assert "held until their accrual posts" in pay["error"]
+    assert not any(p["reference_number"].startswith("PMT-") and "Budi" in p["notes"] for p in posted)
+    assert not any(u.get("status") == "zoho_posted" for u in db.updates)
+
+    budi["nonTaxableDeductionProblem"] = ""
+    asyncio.run(pc._auto_book_accruals(kase, db))
+    pay2 = asyncio.run(pc._auto_book_payment(kase, db))
+    assert pay2["success"], pay2
+    pmts = [p["reference_number"] for p in posted if p["reference_number"].startswith("PMT-")]
+    assert len(pmts) == len(set(pmts))                         # nobody paid twice in Zoho
+    assert any(u.get("status") == "zoho_posted" for u in db.updates)
+
+
+class _HeldDB:
+    def __init__(self, kase, logs):
+        self.kase, self.logs, self.updates, self.audit, self._t = kase, logs, [], [], None
+    def from_(self, t):
+        self._t = t
+        return self
+    def select(self, *_a, **_k):
+        return self
+    def eq(self, *_a):
+        return self
+    def order(self, *_a):
+        return self
+    def single(self):
+        return self
+    def update(self, p):
+        self.updates.append(p)
+        self.kase.update(p)
+        return self
+    def insert(self, p):
+        self.audit.append(p)
+        return self
+    def execute(self):
+        data = self.logs if self._t == "payroll_audit_log" else self.kase
+        return type("R", (), {"data": data})()
+
+
+def test_finance_supplies_kind_and_billing_for_held_consultants(monkeypatch):
+    emp_a = {"name": "Ana", "costCentre": "HUAWEI", "nonTaxableDeduction": 120_000,
+             "nonTaxableDeductionProblem": "Non-Taxable Deduction 120,000.00: no kind given."}
+    emp_b = {"name": "Bee", "costCentre": "HUAWEI", "totalBilling": 0}
+    kase = {"id": "c1", "entity": "PTHIT", "type": "CSI", "period": "202612-EOM",
+            "parsed_data": {"entities": [{"employees": [emp_a, emp_b]}]}}
+    logs = [{"event_type": "ZOHO_ACCRUAL_AUTO", "metadata": {"success": False, "held": [
+                {"key": "e0_0", "name": "Ana", "client": "HUAWEI", "reason": "Ana: no kind", "fix": "kind",
+                 "amount": 120_000}]}},
+            {"event_type": "ZOHO_REVENUE_ACCRUAL", "metadata": {"success": False, "held": [
+                {"key": "e0_1", "name": "Bee", "client": "HUAWEI", "reason": "no Total Billing", "fix": "billing"}]}}]
+    rows = pc._id_held_rows(kase, logs)
+    assert [(r["name"], r["stage"], r["ready"]) for r in rows] == [
+        ("Ana", "Salary accrual", False), ("Bee", "Revenue accrual", False)]
+
+    db = _HeldDB(kase, logs)
+    monkeypatch.setattr(pc, "get_db", lambda: db)
+    who = {"role": "finance", "name": "Fin", "id": "u1"}
+    monkeypatch.setattr(pc, "get_current_user", lambda _r: who)
+    async def refresh(*_a, **_k):
+        return pc.HTMLResponse("ok")
+    monkeypatch.setattr(pc, "_refresh_detail", refresh)
+
+    class Req:
+        def __init__(self, form):
+            self._form, self.headers, self.client = form, {}, None
+        async def form(self):
+            return self._form
+    resp = asyncio.run(pc.fix_held("c1", Req({"kind_e0_0": "Laptop rental", "billing_e0_1": "1,250,000"})))
+    assert bytes(resp.body) == b"ok"
+    assert emp_a["nonTaxableDeductions"] == {"laptop": 120_000} and not emp_a["nonTaxableDeductionProblem"]
+    assert emp_b["totalBilling"] == 1_250_000
+    log = next(a for a in db.audit if a.get("event_type") == "HELD_CONSULTANT_FIXED")
+    assert [c["field"] for c in log["metadata"]["changes"]] == ["Non-Taxable Deduction Type", "Total Billing"]
+    assert all(r["ready"] for r in pc._id_held_rows(kase, logs))
+
+    # A kind not on finance's list is refused; the preparer can't fix at all.
+    emp_a["nonTaxableDeductionProblem"] = "x"
+    resp = asyncio.run(pc.fix_held("c1", Req({"kind_e0_0": "Snacks"})))
+    assert b"not on finance" in bytes(resp.body) and emp_a["nonTaxableDeductionProblem"] == "x"
+    who["role"] = "arranger"
+    resp = asyncio.run(pc.fix_held("c1", Req({"kind_e0_0": "Travel"})))
+    assert b"not the preparer" in bytes(resp.body)
