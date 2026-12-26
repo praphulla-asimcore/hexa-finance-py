@@ -1262,3 +1262,31 @@ def test_a_stopped_attempt_offers_retry():
     assert not pc._accrual_stalled([{**started[0], "created_at": "2026-12-26T11:08:00+00:00"}], now)
     assert not pc._accrual_stalled(started + [{"event_type": "ZOHO_ACCRUAL_AUTO"}], now)
 
+
+
+def test_pay_by_hand_list_keeps_people_out_of_the_bulk_file(monkeypatch, entities):
+    """Finance's pay-by-hand list for the month wins over good bank details
+    (26 Dec 2026); other months are not affected."""
+    monkeypatch.setattr(bf, "MANDIRI_PAY_BY_HAND", {"202609": {"budi  SANTOSO"}})
+    db = _DB()
+    asyncio.run(bf.generate_and_store_bank_files_id(_case(entities, payment_date="2026-10-01"), db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    manual = {m["name"]: m["reason"] for m in cd["manualPayments"]}
+    assert "pay-by-hand" in manual["Budi Santoso"]
+    _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    assert "Budi Santoso" not in {r[4] for r in recs} and cd["crosscheck"]["ok"]
+    db = _DB()
+    asyncio.run(bf.generate_and_store_bank_files_id(_case(entities, period="202610-EOM", payment_date="2026-11-01"),
+                                                    db, "tester"))
+    assert "Budi Santoso" not in {m["name"] for m in db.updates[-1]["check_data"]["manualPayments"]}
+
+
+def test_pay_by_hand_list_is_read_from_the_environment(monkeypatch):
+    monkeypatch.setattr(bf, "MANDIRI_PAY_BY_HAND", None)
+    monkeypatch.setenv("MANDIRI_PAY_BY_HAND", '{"202612": ["Ana  Example"]}')
+    assert bf._pay_by_hand("202612-EOM", "ana example") and not bf._pay_by_hand("202701", "Ana Example")
+    monkeypatch.delenv("MANDIRI_PAY_BY_HAND")
+    assert not bf._pay_by_hand("202612", "Ana Example")
+    monkeypatch.setenv("MANDIRI_PAY_BY_HAND", "{not json")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        bf._pay_by_hand("202612", "x")
