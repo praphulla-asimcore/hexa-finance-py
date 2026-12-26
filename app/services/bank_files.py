@@ -3,6 +3,7 @@ import calendar
 import os
 import re
 import base64
+import json
 import zipfile
 import hashlib
 from datetime import datetime, timezone
@@ -1200,6 +1201,31 @@ MANDIRI_ONLINE_MAX = 50_000_000
 # another bank at or over the Online limit is left out of the bulk file
 # and paid by hand. The bulk file holds In-House and Online only.
 MANDIRI_METHODS = ("In-House", "Online")
+# Paid by hand, by payroll month: Finance pays these outside the Kopra bulk
+# file whatever their bank details say (Praphulla, 26 Dec 2026). The list
+# holds people's names, so it is not kept in the code: it is read from the
+# MANDIRI_PAY_BY_HAND environment variable (set in Vercel), as JSON
+# {"YYYYMM": ["Name as in the pay file", ...]}. Names match ignoring case
+# and spacing.
+MANDIRI_PAY_BY_HAND: dict | None = None          # tests set it; else the env var
+
+
+def _pay_by_hand_list() -> dict:
+    if MANDIRI_PAY_BY_HAND is not None:
+        return MANDIRI_PAY_BY_HAND
+    raw = os.environ.get("MANDIRI_PAY_BY_HAND", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise ValueError("MANDIRI_PAY_BY_HAND is not valid JSON — fix it in Vercel before generating the bank file")
+    return {str(k): list(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _pay_by_hand(period: str, name: str) -> bool:
+    key = lambda n: " ".join(str(n or "").lower().split())
+    return key(name) in {key(n) for n in _pay_by_hand_list().get(str(period or "")[:6], ())}
 MANDIRI_CHARGE = "OUR"
 MANDIRI_NAME_MAX = 70
 # Destination Bank Code for Online transfers: Mandiri's own "List of Bank
@@ -1439,7 +1465,9 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
         # bank name is looked up there. A code Mandiri doesn't list is not sent.
         sent_code = (p.get("bankCode") or "").upper()
         code = "" if is_mandiri else (sent_code if sent_code in MANDIRI_CODES else mandiri_bank_code(p["bankName"]))
-        if p.get("bankProblem"):
+        if _pay_by_hand(period, p.get("name")):
+            reason = "On Finance's pay-by-hand list for this month — paid outside the bulk file"
+        elif p.get("bankProblem"):
             reason = p["bankProblem"]
         elif not p["accountNumber"].isdigit():
             reason = "Account number is masked or not all digits — check the finance profile"
