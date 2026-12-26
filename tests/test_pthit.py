@@ -399,6 +399,14 @@ def test_posting_stops_at_the_time_limit_and_a_retry_posts_only_the_rest(monkeyp
     is recorded, and a retry never posts a journal twice."""
     posted = []
     _zoho(monkeypatch, posted)
+    class _All(dict):                                   # every contact already in Zoho
+        def __contains__(self, _k):
+            return True
+        def get(self, k, _d=None):
+            return "C-" + k
+    async def existing(_org):
+        return _All()
+    monkeypatch.setattr(pc, "fetch_contacts", existing)
     clock = iter(range(0, 10_000, 100))                 # each post takes "100 s"
     monkeypatch.setattr(pc.time, "monotonic", lambda: next(clock))
     db = _DB()
@@ -1214,3 +1222,37 @@ def test_revenue_accrual_is_off_for_pthit(monkeypatch, entities):
     chk = pc._build_check_data([{"sheetName": "x", "employees": [_billed("Ericsson", 0)]}], None,
                                currency="IDR", country="ID")
     assert "MISSING_BILLING" not in {f["code"] for f in chk["flags"]}
+
+
+def test_contact_creation_stops_at_the_time_limit_and_retry_reuses_them(monkeypatch, entities):
+    """26 Dec 2026: the first Huawei run spent its whole request creating
+    ~300 Zoho contacts and was cut off with no result. Contacts now share the
+    time budget; a retry reuses the ones created and then posts."""
+    posted, made = [], {}
+    _zoho(monkeypatch, posted)
+    async def contacts(_org):
+        return dict(made)
+    async def create_contact(_org, name, _kind):
+        made[name.lower()] = "C-" + name
+        return "C-" + name
+    monkeypatch.setattr(pc, "fetch_contacts", contacts)
+    monkeypatch.setattr(pc, "create_contact", create_contact)
+    clock = iter(range(0, 100_000, 100))               # each step "100 s"
+    monkeypatch.setattr(pc.time, "monotonic", lambda: next(clock))
+    kase, db = _case(entities), _DB()
+    first = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert not first["success"] and "press Retry" in first["error"] and posted == [], first
+    assert 0 < len(made) < 8
+    clock = iter(range(0, 100_000, 1))
+    monkeypatch.setattr(pc.time, "monotonic", lambda: next(clock))
+    second = asyncio.run(pc._auto_book_accruals(kase, db))
+    assert second["success"] and second["posted"] == 8 and len(made) == 8
+
+
+def test_a_stopped_attempt_offers_retry():
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 26, 11, 10, tzinfo=timezone.utc)
+    started = [{"event_type": "ZOHO_ACCRUAL_STARTED", "created_at": "2026-12-26T10:57:29+00:00"}]
+    assert pc._accrual_stalled(started, now)
+    assert not pc._accrual_stalled([{**started[0], "created_at": "2026-12-26T11:08:00+00:00"}], now)
+    assert not pc._accrual_stalled(started + [{"event_type": "ZOHO_ACCRUAL_AUTO"}], now)
