@@ -97,6 +97,18 @@
     </button>
   </div>
 
+  {% elif accrual_started and accrual_stalled %}
+  {# The attempt was stopped by the time limit before it wrote a result. #}
+  <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:10px;padding:14px 16px;margin-bottom:16px">
+    <div style="font-weight:700;color:#92400e;margin-bottom:6px;font-size:13px">⚠ The last posting attempt stopped before it finished</div>
+    <div style="font-size:12px;color:#78350f;margin-bottom:10px">It ran out of time (a large run creates many Zoho contacts and journals).
+      Press Retry to continue — contacts and journals already in Zoho are reused, never posted twice.</div>
+    <button class="btn btn-primary btn-sm" hx-post="/cases/{{ kase.id }}/post-accrual"
+        hx-target="#case-detail-inner" hx-swap="innerHTML">
+      <span class="spinner htmx-indicator"></span> Retry — Post Accrual to Zoho
+    </button>
+  </div>
+
   {% elif accrual_started %}
   {# Posting is in flight (in another request). Show progress; the 3s poller
      refreshes this block and swaps in the result when it completes. #}

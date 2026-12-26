@@ -1667,11 +1667,14 @@ def _id_posted_refs(db, case_id: str, stage: str) -> dict:
     return out
 
 
-async def _id_post_journals(db, kase: dict, org_id: str, stage: str, items: list) -> dict:
+async def _id_post_journals(db, kase: dict, org_id: str, stage: str, items: list,
+                            started: float | None = None) -> dict:
     """Post [(label, payload)] one by one, skipping references already
     posted. → {"done": {ref: journal_id} (all, in item order), "failed": [...],
-    "left": n not reached before the time budget, "new": n posted now}."""
-    start = time.monotonic()
+    "left": n not reached before the time budget, "new": n posted now}.
+    started: when the request's work began (time.monotonic()), so time spent
+    before posting — creating contacts — counts against the same budget."""
+    start = time.monotonic() if started is None else started
     done = _id_posted_refs(db, str(kase["id"]), stage)
     failed, new, left = [], 0, 0
     for i, (label, payload) in enumerate(items):
@@ -1741,17 +1744,26 @@ def _id_ref(emp: dict) -> str:
     return _id_slug(str(emp.get("employeeId") or "") or _id_person_name(emp))
 
 
-async def _id_contacts(org_id: str, people: list) -> tuple[dict, str | None]:
+async def _id_contacts(org_id: str, people: list, deadline: float | None = None) -> tuple[dict, str | None]:
     """Every consultant as a Zoho vendor contact (created when missing), as
-    HSSB does — {lower(name): contact_id}. Nothing posts if one fails."""
+    HSSB does — {lower(name): contact_id}. Nothing posts if one fails.
+
+    A first run for a client can mean hundreds of new contacts at about one a
+    second — more than one request allows. Past deadline (time.monotonic())
+    it stops and says to retry: contacts created so far are found next time
+    (26 Dec 2026, the Huawei Dec run stopped mid-way without this)."""
     try:
         contacts = await fetch_contacts(org_id)
-        for emp in people:
-            n = _id_person_name(emp)
-            if not n:
-                return {}, "A consultant row has no name for the Zoho contact (nothing posted)"
-            if n.lower() not in contacts:
-                contacts[n.lower()] = await create_contact(org_id, n, "vendor")
+        names = [_id_person_name(emp) for emp in people]
+        if not all(names):
+            return {}, "A consultant row has no name for the Zoho contact (nothing posted)"
+        todo = [n for n in dict.fromkeys(names) if n.lower() not in contacts]
+        for i, n in enumerate(todo):
+            if deadline is not None and time.monotonic() > deadline:
+                return {}, (f"Creating Zoho contacts for the consultants: {i} of {len(todo)} created, "
+                            f"{len(todo) - i} still to create (time limit) — press Retry to continue. "
+                            "No journal has been posted yet; contacts already created are reused.")
+            contacts[n.lower()] = await create_contact(org_id, n, "vendor")
     except Exception as e:
         return {}, f"Contact resolution failed (nothing posted): {e}"
     return contacts, None
@@ -1799,6 +1811,7 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
         return {"success": False, "error": str(e)}
     mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
 
+    started = time.monotonic()
     keyed = _id_people_keyed(kase)
     people = [emp for _k, emp in keyed]
     if not people:
@@ -1816,9 +1829,10 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
     if err:
         return {"success": False, "error": err}
 
-    contacts, err = await _id_contacts(org_id, [j["person"] for j in journals])
+    contacts, err = await _id_contacts(org_id, [j["person"] for j in journals],
+                                       deadline=started + ID_POST_TIME_BUDGET)
     if err:
-        return {"success": False, "error": err}
+        return {"success": False, "error": err, "held": held}
     cust_tag, tag_options, err = await _id_customer_tag(org_id, {j["client"] for j in journals})
     if err:
         return {"success": False, "error": err}
@@ -1865,7 +1879,7 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
         return {"success": False, "held": held, "posted": 0, "total": 0,
                 "error": "Accrual not posted — " + _id_held_text(held)}
 
-    res = await _id_post_journals(db, kase, org_id, "accrual", items)
+    res = await _id_post_journals(db, kase, org_id, "accrual", items, started=started)
     journal_ids = list(res["done"].values())
     if journal_ids:
         db.from_("payroll_cases").update({
@@ -2074,7 +2088,8 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
     cust_tag, tag_options, err = await _id_customer_tag(org_id, {c for _e, c, _ccy, _fx in paid})
     if err:
         return {"success": False, "error": err}
-    contacts, err = await _id_contacts(org_id, [e for e, _c, _ccy, _fx in paid])
+    contacts, err = await _id_contacts(org_id, [e for e, _c, _ccy, _fx in paid],
+                                       deadline=time.monotonic() + ID_POST_TIME_BUDGET / 2)
     if err:
         return {"success": False, "error": err}
 
@@ -3282,6 +3297,7 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
     case_currency = (kase.get("check_data") or {}).get("currency") or get_entity_currency(kase.get("entity", ""))
     return {
         "id_held": _id_held_rows(kase, logs),
+        "accrual_stalled": _accrual_stalled(logs),
         "id_kinds": sorted({k.title() for k in ID_NONTAX_DEDUCTION_TYPES}),
         "kase": kase,
         "logs": logs,
@@ -3304,6 +3320,27 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         "currency": case_currency,
         "currency_prefix": currency_prefix(case_currency),
     }
+
+
+def _accrual_stalled(logs: list, now: datetime | None = None) -> bool:
+    """True when the last accrual attempt started over 6 minutes ago and never
+    wrote a result — the request was stopped by the platform's time limit.
+    Retry is then safe: every journal posted is recorded and skipped."""
+    started_at, result_after = None, False
+    for log in logs or []:
+        if log.get("event_type") == "ZOHO_ACCRUAL_STARTED":
+            started_at, result_after = log.get("created_at"), False
+        elif log.get("event_type") == "ZOHO_ACCRUAL_AUTO":
+            result_after = True
+    if not started_at or result_after:
+        return False
+    try:
+        t = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return ((now or datetime.now(timezone.utc)) - t).total_seconds() > 360
 
 
 def _id_held_rows(kase: dict, logs: list) -> list:
