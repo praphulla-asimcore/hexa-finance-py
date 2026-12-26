@@ -112,6 +112,14 @@ def _xlsx():
     return buf.getvalue()
 
 
+@pytest.fixture(autouse=True)
+def _revenue_logic_on(monkeypatch):
+    """PTHIT revenue accrual is off in production (26 Dec 2026); its logic
+    is kept, so these tests run it switched on. test_revenue_accrual_is_off
+    checks the production default."""
+    monkeypatch.setattr(pc, "ID_REVENUE_ACCRUAL_ON", True)
+
+
 @pytest.fixture(scope="module")
 def entities():
     return parse_excel_buffer(_xlsx(), "ID")
@@ -1191,3 +1199,18 @@ def test_finance_supplies_kind_and_billing_for_held_consultants(monkeypatch):
     who["role"] = "arranger"
     resp = asyncio.run(pc.fix_held("c1", Req({"kind_e0_0": "Travel"})))
     assert b"not the preparer" in bytes(resp.body)
+
+
+def test_revenue_accrual_is_off_for_pthit(monkeypatch, entities):
+    """Praphulla, 26 Dec 2026: no PTHIT revenue accrual for now — APEX posts
+    cost of sales only, and a missing Total Billing is not flagged."""
+    monkeypatch.setattr(pc, "ID_REVENUE_ACCRUAL_ON", False)
+    posted = []
+    _zoho(monkeypatch, posted)
+    kase = _case([{"sheetName": "x", "employees": [_billed("HUAWEI", 0, endDate="2026-09-30"),
+                                                   _billed("Ericsson", 300_000)]}])
+    res = asyncio.run(pc._auto_book_revenue_accrual(kase, None))
+    assert res["success"] and res["not_applicable"] and "off" in res["note"] and posted == []
+    chk = pc._build_check_data([{"sheetName": "x", "employees": [_billed("Ericsson", 0)]}], None,
+                               currency="IDR", country="ID")
+    assert "MISSING_BILLING" not in {f["code"] for f in chk["flags"]}
