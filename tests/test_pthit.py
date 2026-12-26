@@ -1014,8 +1014,8 @@ def test_mandiri_file_is_kopras_own_template_filled_in():
 def test_kopra_rejections_are_routed_before_upload(entities):
     """Kopra's Dec 2026 result: Online over Rp 50M rejected ("ONLINE
     Threshold"), IDR into a USD account rejected, 9-digit BCA rejected.
-    Over 50M to another bank is split into Online lines (no BI FAST, 26 Dec
-    2026); the other two go on the manual list."""
+    No BI FAST and no splitting (26 Dec 2026): Rp 50M or more to another
+    bank goes on the manual list, like the other two."""
     import copy
     ents = copy.deepcopy(entities)
     emps = [e for ent in ents for e in ent["employees"]
@@ -1032,14 +1032,9 @@ def test_kopra_rejections_are_routed_before_upload(entities):
     manual = {m["name"]: m["reason"] for m in cd["manualPayments"]}
     assert "USD account" in manual[usd["name"]] and "BCA account has 9 digits" in manual[bca["name"]]
     _head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
-    lines = [r for r in recs if r[4] == big["name"]]
-    assert [(r[0], r[1], r[6]) for r in lines] == [("Online", "0358262697", "CENAIDJA")] * 3
-    assert round(sum(r[3] for r in lines), 2) == 131_787_991.90
+    assert "Online limit" in manual[big["name"]] and big["name"] not in {r[4] for r in recs}
     assert {r[0] for r in recs} <= {"In-House", "Online"}
     assert all(r[0] == "In-House" or r[3] < bf.MANDIRI_ONLINE_MAX for r in recs)
-    wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(db.updates[-1]["bank_file_data"])))
-    row = next(r for r in wb["Mandiri Upload (IDR)"].iter_rows(values_only=True) if r[1] == big["name"])
-    assert row[6] == 131_787_991.90 and "Split into 3 Online lines" in row[9]
     assert cd["crosscheck"]["ok"], cd["crosscheck"]
     assert not [i for i in cd["crosscheck"].get("issues", []) if i["code"].startswith("MANDIRI")]
 
@@ -1267,10 +1262,3 @@ def test_a_stopped_attempt_offers_retry():
     assert not pc._accrual_stalled([{**started[0], "created_at": "2026-12-26T11:08:00+00:00"}], now)
     assert not pc._accrual_stalled(started + [{"event_type": "ZOHO_ACCRUAL_AUTO"}], now)
 
-
-def test_split_online_parts_stay_below_the_limit_and_add_up():
-    for amount in (50_000_000, 52_634_116.37, 99_999_999.99, 100_000_000, 131_787_991.90, 249_999_999.01):
-        parts = bf.split_online(amount)
-        assert all(0 < p < bf.MANDIRI_ONLINE_MAX for p in parts)
-        assert round(sum(parts), 2) == round(amount, 2) and max(parts) - min(parts) < 0.02 * len(parts)
-    assert len(bf.split_online(52_634_116.37)) == 2

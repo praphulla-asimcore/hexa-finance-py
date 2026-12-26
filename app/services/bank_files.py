@@ -1194,27 +1194,12 @@ MANDIRI_ACCOUNT_LEN = 13                         # every Bank Mandiri account
 BCA_ACCOUNT_LEN = 10                             # every BCA account (Kopra rejected 9-digit ones, Dec 2026)
 # Kopra's Online (real-time) transfer limit: Dec 2026 upload passed Online
 # records up to Rp 49.2M and rejected every one from Rp 52.97M ("Amount
-# should less than ONLINE Threshold"). Above it a record goes BI FAST (Bank
-# Indonesia's real-time transfer, Rp 250M a transfer; same mandatory fields
-# as Online: account, amount, bank code); above that, by hand.
+# should less than ONLINE Threshold").
 MANDIRI_ONLINE_MAX = 50_000_000
-MANDIRI_BIFAST_MAX = 250_000_000
-# Praphulla, 26 Dec 2026: no BI FAST — a transfer to another bank over the
-# Online limit is split into equal Online lines, each below it, to the same
-# account (each line is a separate transfer and carries its own charge).
-# Up to MANDIRI_BIFAST_MAX; above that it is still paid by RTGS by hand.
-MANDIRI_SPLIT_ONLINE = True
-
-
-def split_online(amount: float, limit: float = MANDIRI_ONLINE_MAX) -> list:
-    """amount → equal parts, each at least Rp 1,000 below limit, adding up
-    to it to the cent."""
-    cents = round(amount * 100)
-    cap = round(limit * 100) - 100_000                 # Rp 1,000 under the limit
-    n = max(1, -(-cents // cap))                       # ceil
-    base = cents // n
-    parts = [base] * (n - 1) + [cents - base * (n - 1)]
-    return [p / 100 for p in parts]
+# Praphulla, 26 Dec 2026: neither BI FAST nor splitting — a transfer to
+# another bank at or over the Online limit is left out of the bulk file
+# and paid by hand. The bulk file holds In-House and Online only.
+MANDIRI_METHODS = ("In-House", "Online")
 MANDIRI_CHARGE = "OUR"
 MANDIRI_NAME_MAX = 70
 # Destination Bank Code for Online transfers: Mandiri's own "List of Bank
@@ -1364,7 +1349,7 @@ def _validate_mandiri_bulk_xlsx(xlsx_bytes: bytes, expected: list, transfer_date
         missing = [label for label, ok in (
             ("account", acct.isdigit()), ("amount", isinstance(amount, (int, float)) and amount > 0),
             ("bank code", method == "In-House" or bool(code))) if not ok]
-        if method not in ("In-House", "Online", "BI FAST"):
+        if method not in MANDIRI_METHODS:
             missing.append(f"transfer method {method!r}")
         if missing:
             issues.append({"level": "critical", "code": "MANDIRI_RECORD",
@@ -1410,7 +1395,7 @@ def _with_finance_profile_banks(kase: dict, db) -> dict:
 async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) -> dict:
     """PTHIT: IDR payees → Bank Mandiri MCM bulk-transfer file, debited from
     Bank_Mandiri_IDR — Mandiri holders In-House, other banks Online with their
-    bank code (BI FAST above Kopra's Rp 50M Online limit). Everyone else goes on "Manual Payments" with the reason: a
+    bank code (below Kopra's Rp 50M Online limit; at or over it, by hand). Everyone else goes on "Manual Payments" with the reason: a
     Bank Mandiri account that isn't 13 digits, a bank with no known code, a
     bank detail the pay file flagged, or a USD payee while the USD debit
     account isn't on file. Bank details are the pay file's own "Bank
@@ -1475,31 +1460,19 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
         elif code == "CENAIDJA" and len(p["accountNumber"]) != BCA_ACCOUNT_LEN:
             reason = (f"BCA account has {len(p['accountNumber'])} digits, not {BCA_ACCOUNT_LEN}"
                       " — correct it in the pay file")
-        elif not is_mandiri and p["payAmount"] > MANDIRI_BIFAST_MAX:
-            reason = f"Over Rp {MANDIRI_BIFAST_MAX:,} to another bank — pay by RTGS by hand"
+        elif not is_mandiri and p["payAmount"] >= MANDIRI_ONLINE_MAX:
+            reason = (f"Rp {MANDIRI_ONLINE_MAX:,} or more to another bank — over Kopra's Online limit; "
+                      "pay by hand")
         else:
             reason = ""
         if reason:
             manual.append({**p, "reason": reason + (f" — USD {p['payAmount']:,.2f}" if ccy == "USD" else "")})
         else:
-            if is_mandiri:
-                method, parts = "In-House", [round(p["payAmount"], 2)]
-            elif p["payAmount"] < MANDIRI_ONLINE_MAX:
-                method, parts = "Online", [round(p["payAmount"], 2)]
-            elif MANDIRI_SPLIT_ONLINE:
-                method, parts = "Online", split_online(p["payAmount"])
-            else:
-                method, parts = "BI FAST", [round(p["payAmount"], 2)]
-            note = (f"Split into {len(parts)} Online lines: " + " + ".join(f"{a:,.2f}" for a in parts)
-                    if len(parts) > 1 else "")
-            upload.append({**p, "method": method, "bankCode": code, "parts": parts,
-                           "accountNote": "; ".join(x for x in (p.get("accountNote"), note) if x)})
+            upload.append({**p, "method": "In-House" if is_mandiri else "Online", "bankCode": code})
 
-    # One Kopra line per transfer: a split payee has several, same account.
     upload_rows = [{"method": p["method"], "accountNumber": p["accountNumber"], "currency": "IDR",
-                    "amount": a, "name": _mandiri_name(p["payeeName"] or p["name"]),
-                    "bankCode": p["bankCode"], "remark": remark_for(p)}
-                   for p in upload for a in p["parts"]]
+                    "amount": round(p["payAmount"], 2), "name": _mandiri_name(p["payeeName"] or p["name"]),
+                    "bankCode": p["bankCode"], "remark": remark_for(p)} for p in upload]
     file_name = f"PTHIT_Mandiri_Bulk_IDR_{dy}{mo}{yr}.xlsx"
     mandiri = build_mandiri_bulk_xlsx(upload_rows, pay_date, MANDIRI_IDR_DEBIT_ACCOUNT) if upload else None
 
