@@ -63,6 +63,9 @@ def _parked(entity):
 def _mute(monkeypatch):
     sent = []
     monkeypatch.setattr(pc, "email_check_approval", lambda to, *a, **k: sent.append(to))
+    # The skip-a-removed-reviewer mechanism, as before 26 Dec 2026 (since then
+    # Ali reviews CSI and Payroll for every entity via CASE_REVIEWER).
+    monkeypatch.setattr(pc, "CASE_REVIEWER", None)
     return sent
 
 

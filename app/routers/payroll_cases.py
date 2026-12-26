@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse, Response, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app.config import TEMPLATES_DIR, APP_URL, APPROVERS, PAYROLL_REVIEWER, REVIEWER_BY_ENTITY, ORGS, STATUTORY_NOS, ARIA_WEBHOOK_URL, get_entity_country, get_entity_currency, get_entity_org
+from app.config import TEMPLATES_DIR, APP_URL, APPROVERS, CASE_REVIEWER, PAYROLL_REVIEWER, REVIEWER_BY_ENTITY, ORGS, STATUTORY_NOS, ARIA_WEBHOOK_URL, get_entity_country, get_entity_currency, get_entity_org
 from app.services.currency import fmt_currency, currency_prefix
 from app.deps import get_current_user
 from app.services.db import get_db
@@ -209,6 +209,8 @@ def _resolve_reviewer(kase: dict) -> dict | None:
     showing the global APPROVERS["reviewer"] even for entities with an
     override), so route both through here instead of duplicating the
     selection logic."""
+    if CASE_REVIEWER:              # 26 Dec 2026: Ali reviews CSI and Payroll for every entity
+        return CASE_REVIEWER
     entity = kase.get("entity", "")
     if entity in REVIEWER_BY_ENTITY:
         return REVIEWER_BY_ENTITY[entity]
