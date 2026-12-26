@@ -877,7 +877,7 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
                     flags.append({"code": "BANK_DETAILS_CHECK" if emp.get("bankAccountNumber") else "MISSING_BANK_ACCOUNT",
                                   "employee": name, "entity": entity,
                                   "employeeId": emp_id, "reason": emp["bankProblem"]})
-                if id_billing_required(emp) and float(emp.get("totalBilling") or 0) <= 0:
+                if ID_REVENUE_ACCRUAL_ON and id_billing_required(emp) and float(emp.get("totalBilling") or 0) <= 0:
                     flags.append({"code": "MISSING_BILLING", "employee": name, "entity": entity,
                                   "employeeId": emp_id,
                                   "reason": "No Total Billing — this client's revenue is accrued from billing, "
@@ -1891,6 +1891,13 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
     return out
 
 
+# PTHIT revenue accrual: off by Praphulla's decision (26 Dec 2026) — APEX
+# posts cost of sales (salary accrual and payment) only, and Finance accrues
+# revenue outside APEX. The revenue logic below is kept: set this to True to
+# turn it back on (it then needs Total Billing in the pay file again).
+ID_REVENUE_ACCRUAL_ON = False
+
+
 def _id_person_key(emp: dict) -> str:
     """Who a revenue line belongs to, as recorded in posted_people."""
     return f"{emp.get('employeeId') or ''}|{_id_person_name(emp)}"
@@ -2887,6 +2894,9 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
         # HNPL invoices in the same month — no revenue accrual (finance, 2026-10-27).
         return {"success": True, "not_applicable": True}
     if get_entity_country(kase.get("entity", "")) == "ID":
+        if not ID_REVENUE_ACCRUAL_ON:
+            return {"success": True, "not_applicable": True,
+                    "note": "PTHIT revenue accrual is off (26 Dec 2026) — APEX posts cost of sales only."}
         return await _auto_book_revenue_accrual_id(kase, db, already_posted, posted_people)
 
     cycle = _payout_cycle(kase) or "EOM"
