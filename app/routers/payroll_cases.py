@@ -18,7 +18,9 @@ from app.config import TEMPLATES_DIR, APP_URL, APPROVERS, PAYROLL_REVIEWER, REVI
 from app.services.currency import fmt_currency, currency_prefix
 from app.deps import get_current_user
 from app.services.db import get_db
-from app.services.parser import parse_excel_buffer, parse_payroll_excel_buffer, np_entities_for_case
+from app.services.parser import (parse_excel_buffer, parse_payroll_excel_buffer, np_entities_for_case,
+                                 parse_id_deduction_kinds)
+from html import escape as html_escape
 from app.services.statutory import get_statutory_module
 from app.services.zoho import (
     post_journal_entry, create_expense, attach_journal_document,
@@ -27,7 +29,7 @@ from app.services.zoho import (
 )
 from app.services.np_accounting import NP_ACCOUNT_IDS, np_journal_lines, resolve_np_accounts
 from app.services.id_accounting import (
-    ID_USD_CURRENCY_ID, account_label as _id_account_label, id_accrual_journals, id_person_lines,
+    ID_NONTAX_DEDUCTION_TYPES, ID_USD_CURRENCY_ID, account_label as _id_account_label, id_accrual_journals, id_person_lines,
     id_revenue_journals, billing_required as id_billing_required, is_pinned as _id_is_pinned, journal_fx, resolve_id_accounts,
 )
 from app.services.bank_files import (
@@ -1759,9 +1761,35 @@ def _id_slug(text: str) -> str:
     return _re.sub(r"[^A-Za-z0-9]", "", str(text or ""))[:16] or "X"
 
 
+def _id_people_keyed(kase: dict) -> list:
+    """[(row key, employee)] in file order; the key ('e<entity>_<row>') names
+    the row for the held-consultants form."""
+    return [(f"e{ei}_{pi}", emp)
+            for ei, ent in enumerate((kase.get("parsed_data") or {}).get("entities", []))
+            for pi, emp in enumerate(ent.get("employees", []))]
+
+
+def _id_held_entry(keys: dict, emp: dict, reason: str, fix: str | None) -> dict:
+    """A held consultant as stored in the audit log. fix: what the held
+    form can supply ('kind' = Non-Taxable Deduction kind, 'billing' = Total
+    Billing), or None when only a corrected file can fix it."""
+    return {"key": keys.get(id(emp), ""), "name": _id_person_name(emp),
+            "client": (emp.get("costCentre") or "").strip(), "reason": reason, "fix": fix,
+            "amount": _round2(emp.get("nonTaxableDeduction")) if fix == "kind" else None}
+
+
+def _id_held_text(held: list) -> str:
+    names = ", ".join(f"{h['name']} ({h['reason'].split(': ', 1)[-1][:60]})" for h in held[:4])
+    return (f"{len(held)} consultant(s) held — {names}{' …' if len(held) > 4 else ''}. "
+            "Supply what is missing under 'Held consultants' (or upload a corrected file for the others) "
+            "and press Retry; the rest are not affected.")
+
+
 async def _auto_book_accruals_id(kase: dict, db) -> dict:
-    """One balanced journal per client (Huawei ICs: one each) — see
-    id_accounting. Everything is checked before anything is posted."""
+    """One balanced journal per consultant — see id_accounting. A consultant
+    with a problem is held and the others post (partial posting, 26 Dec
+    2026); once the problem is fixed, Retry posts the held ones. Every
+    journal is recorded as it posts, so none is ever posted twice."""
     org_id = get_entity_org(kase.get("entity", "")).get("id")
     if not org_id:
         return {"success": False, "error": f"No Zoho org ID for entity {kase.get('entity')}"}
@@ -1771,13 +1799,18 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
         return {"success": False, "error": str(e)}
     mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
 
-    people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
+    keyed = _id_people_keyed(kase)
+    people = [emp for _k, emp in keyed]
     if not people:
         return {"success": False, "error": "No employees in the case data."}
-    journals, problems = id_accrual_journals(people)
-    if problems:
-        return {"success": False, "error": "Accrual not posted — " + "; ".join(problems[:6])
-                + (f" (+{len(problems) - 6} more)" if len(problems) > 6 else "")}
+    keys = {id(emp): k for k, emp in keyed}
+    raw_held: list = []
+    journals, _problems = id_accrual_journals(people, held=raw_held)
+    held = [_id_held_entry(keys, h["person"], h["reason"],
+                           "kind" if h["person"].get("nonTaxableDeductionProblem") else None) for h in raw_held]
+    if not journals:
+        return {"success": False, "held": held, "posted": 0, "total": 0,
+                "error": "Accrual not posted — " + (_id_held_text(held) if held else "nothing to post.")}
 
     ids, err = await _id_accounts(org_id, {k for j in journals for k, _dc, _a in j["lines"]})
     if err:
@@ -1817,10 +1850,20 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
             payload.update({"currency_id": ID_USD_CURRENCY_ID, "exchange_rate": j["fx"]})
         items.append((f"{who} ({client})", payload))
     refs = [p["reference_number"] for _l, p in items]
-    if len(set(refs)) != len(refs):
-        dupes = sorted({r for r in refs if refs.count(r) > 1})
-        return {"success": False, "error": "Two consultants would share a journal reference (same KTP/passport "
-                                           f"number?): {', '.join(dupes[:3])} — fix the pay file. Nothing posted."}
+    dupes = {r for r in refs if refs.count(r) > 1}
+    if dupes:
+        # Two consultants would share a reference (same KTP / passport number):
+        # hold both — which journal is whose can't be told apart in Zoho.
+        for j, (_l, p) in zip(journals, items):
+            if p["reference_number"] in dupes:
+                held.append(_id_held_entry(keys, j["person"], "shares a KTP / passport number with another "
+                                           "consultant — correct it in the pay file", None))
+        keep = [p["reference_number"] not in dupes for _l, p in items]
+        items = [it for it, k in zip(items, keep) if k]
+        journals = [j for j, k in zip(journals, keep) if k]
+    if not items:
+        return {"success": False, "held": held, "posted": 0, "total": 0,
+                "error": "Accrual not posted — " + _id_held_text(held)}
 
     res = await _id_post_journals(db, kase, org_id, "accrual", items)
     journal_ids = list(res["done"].values())
@@ -1829,37 +1872,74 @@ async def _auto_book_accruals_id(kase: dict, db) -> dict:
             "zoho_org_id":      org_id,
             "zoho_journal_ids": _id_merge_journal_ids(db, kase["id"], journal_ids),
         }).eq("id", kase["id"]).execute()
-    complete = not res["failed"] and not res["left"]
+    complete = not res["failed"] and not res["left"] and not held
     out = {"success": complete, "journal_ids": journal_ids, "posted": len(journal_ids), "total": len(items),
            "posted_now": res["new"], "failed": res["failed"], "left": res["left"], "skipped": 0,
+           "held": held,
            "journal_date": max(dates) if dates else journal_date, "journal_dates": sorted(dates),
            # IDR-equivalent, whatever currency each journal was posted in
            "carriedToNextMonth": _round2(sum(j["carried"] * j.get("fx", 1.0) for j in journals))}
     if not complete:
-        out["error"] = _id_progress_error("accrual", res, len(items))
+        parts = []
+        if res["failed"] or res["left"]:
+            parts.append(_id_progress_error("accrual", res, len(items)))
+        else:
+            parts.append(f"{len(res['done'])} of {len(items) + len(held)} consultant accrual journals are in Zoho.")
+        if held:
+            parts.append(_id_held_text(held))
+        out["error"] = " ".join(parts)
     return out
 
 
-async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset()) -> dict:
+def _id_person_key(emp: dict) -> str:
+    """Who a revenue line belongs to, as recorded in posted_people."""
+    return f"{emp.get('employeeId') or ''}|{_id_person_name(emp)}"
+
+
+async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = frozenset(),
+                                        posted_people: set = frozenset()) -> dict:
     """PTHIT revenue accrual (id_accounting.id_revenue_journals): one journal
     per accrual client — DR Accrued Sales | SOFP / CR Revenue - <client> —
     dated like the cost accrual. Invoiced clients get none. A pay file
-    carries billing in its Total Billing column. already_posted holds
-    journal labels ("HUAWEI", "HUAWEI IC", …). Someone whose revenue is
-    accrued from billing but who carries none stops it (finance, 25 Dec 2026)."""
-    people = [emp for ent in (kase.get("parsed_data") or {}).get("entities", []) for emp in ent.get("employees", [])]
+    carries billing in its Total Billing column.
+
+    Partial posting (26 Dec 2026): someone whose revenue is accrued from
+    billing but who carries none is held and the rest of their client's
+    journal posts. Once their billing is supplied, Retry posts a top-up
+    journal for the held people only. posted_people holds who is already
+    in a posted journal; already_posted the labels ("HUAWEI", …) of journals
+    posted before people were recorded — those are complete."""
+    keyed = _id_people_keyed(kase)
+    people = [emp for _k, emp in keyed]
+    keys = {id(emp): k for k, emp in keyed}
+    raw_missing: list = []
     try:
         yr, mo, _cycle = _parse_period(kase.get("period", ""))
-        journals, other, seen = id_revenue_journals(people, f"{yr:04d}-{mo:02d}")
+        journals, other, seen = id_revenue_journals(people, f"{yr:04d}-{mo:02d}", missing_out=raw_missing)
     except ValueError as e:
         return {"success": False, "error": f"Revenue accrual not posted — {e}"}
+    held = [_id_held_entry(keys, h["person"], h["reason"], "billing" if h["reason"] == "no Total Billing" else None)
+            for h in raw_missing]
     other_note = ("Billing for client(s) not on finance's accrual or invoiced list, not accrued: "
                   + ", ".join(f"{c} {a:,.2f}" for c, a in sorted(other.items()))) if other else ""
-    if not seen:
+    if not seen and not held:
         return {"success": True, "not_applicable": True,
                 "note": "No billing amounts in this PTHIT run — revenue accrual not posted."}
-    journals = [j for j in journals if j["label"] not in already_posted]
+    todo = []
+    for j in journals:
+        recorded = {_id_person_key(e) for e, _a in j["items"]} & set(posted_people)
+        if j["label"] in already_posted and not recorded:
+            continue                   # posted whole before people were recorded
+        items = [(e, a) for e, a in j["items"] if _id_person_key(e) not in posted_people]
+        if not items:
+            continue
+        todo.append({**j, "items": items, "amount": _round2(sum(a for _e, a in items)), "count": len(items),
+                     "topup": bool(recorded)})
+    journals = todo
     if not journals:
+        if held:
+            return {"success": False, "held": held, "posted": 0, "journal_ids": [], "posted_clients": [],
+                    "posted_people": [], "failed": [], "error": "Revenue accrual not posted — " + _id_held_text(held)}
         return {"success": True, "posted": 0, "journal_ids": [], "posted_clients": [], "failed": [],
                 "note": "Nothing (left) to accrue — invoiced clients, and Huawei consultants not "
                         "leaving this month, are not accrued."
@@ -1880,9 +1960,12 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
         return {"success": False, "error": err}
 
     mmm_yy, entity_code = _period_mmm_yy(kase.get("period", "")), kase.get("entity", "PTHIT")
-    journal_ids, posted_clients, failed = [], [], []
+    journal_ids, posted_clients, posted_now, failed = [], [], [], []
     for j in journals:
         client, label = j["client"], j["label"]
+        who = sorted(_id_person_key(e) for e, _a in j["items"])
+        # A top-up for people held earlier gets its own reference.
+        suffix = ("-" + hashlib.sha1("\n".join(who).encode()).hexdigest()[:6]) if j["topup"] else ""
         option = tag_options.get(client.lower()) if cust_tag else None
         extra = {"description": f"{entity_code}_EOR_Revenue_Accrual_{label}_{mmm_yy}",
                  **({"tags": [{"tag_id": cust_tag["tag_id"], "tag_option_id": option}]} if option else {})}
@@ -1890,8 +1973,9 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
             journal = await post_journal_entry(org_id, {
                 # Same date as the client's cost accrual.
                 "journal_date":     _id_accrual_date(kase, j["monthEnd"]),
-                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(label)}-{str(kase['id'])[-8:]}",
-                "notes": f"Revenue Accrual – {kase.get('period')} – {label} – {j['count']} consultant(s) – Ref: {kase['reference']}",
+                "reference_number": f"REVACCR-{kase['period']}-{entity_code}-{_id_slug(label)}-{str(kase['id'])[-8:]}{suffix}",
+                "notes": (f"Revenue Accrual – {kase.get('period')} – {label} – {j['count']} consultant(s)"
+                          + (" (held earlier)" if j["topup"] else "") + f" – Ref: {kase['reference']}"),
                 "line_items": [
                     {"account_id": ids["accrued_sales"], "debit_or_credit": "debit",  "amount": j["amount"], **extra},
                     {"account_id": ids[j["key"]],        "debit_or_credit": "credit", "amount": j["amount"], **extra},
@@ -1900,6 +1984,7 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
             if journal.get("journal_id"):
                 journal_ids.append(journal["journal_id"])
                 posted_clients.append(label)
+                posted_now += who
         except Exception as e:
             failed.append({"client": label, "error": str(e)})
 
@@ -1911,13 +1996,16 @@ async def _auto_book_revenue_accrual_id(kase: dict, db, already_posted: set = fr
             "zoho_journal_ids": existing + journal_ids,
         }).eq("id", kase["id"]).execute()
     if failed and not journal_ids:
-        return {"success": False, "failed": failed, "posted_clients": [],
+        return {"success": False, "failed": failed, "posted_clients": [], "posted_people": [], "held": held,
                 "error": f"No revenue accrual journals posted. First failure: {failed[0]}"}
-    return {"success": not failed, "journal_ids": journal_ids, "posted": len(journal_ids),
-            "posted_clients": posted_clients, "journal_date": journal_date, "failed": failed,
-            "total": _round2(sum(j["amount"] for j in journals)),
+    errors = ([f"{len(failed)} client journal(s) failed: {failed[0]}"] if failed else []) \
+        + ([_id_held_text(held)] if held else [])
+    return {"success": not failed and not held, "journal_ids": journal_ids, "posted": len(journal_ids),
+            "posted_clients": posted_clients, "posted_people": posted_now, "held": held,
+            "journal_date": journal_date, "failed": failed,
+            "total": _round2(sum(j["amount"] for j in journals if j["label"] in posted_clients)),
             **({"note": other_note} if other_note else {}),
-            **({"error": f"{len(failed)} client journal(s) failed: {failed[0]}"} if failed else {})}
+            **({"error": " ".join(errors)} if errors else {})}
 
 
 def _payment_excluded_ids(kase: dict) -> set:
@@ -1946,16 +2034,29 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
     excluded = _payment_excluded_ids(kase)
 
     # One payment journal per consultant, like the accrual (25 Dec 2026).
-    paid = []
+    # Partial posting (26 Dec 2026): a consultant whose accrual journal is
+    # still held has their payment held too, so Accrued Salaries never goes
+    # below zero for them; Retry posts it once their accrual is in. (Only
+    # when this case recorded accrual journals at all — older cases didn't.)
+    accrued = _id_posted_refs(db, str(kase["id"]), "accrual") if db is not None else {}
+    case_tail = str(kase["id"])[-8:]
+    paid, waiting = [], []
     for ent in (kase.get("parsed_data") or {}).get("entities", []):
         for emp in ent.get("employees", []):
             if str(emp.get("employeeId", "")) in excluded or _round2(emp.get("netSalary")) <= 0:
                 continue
             ccy = (emp.get("payCurrency") or "IDR").upper()
+            ref = f"ACCR-{kase['period']}-{entity_code}-{_id_ref(emp)}{'-USD' if ccy == 'USD' else ''}-{case_tail}"
+            if accrued and ref not in accrued:
+                waiting.append(_id_person_name(emp))
+                continue
             paid.append((emp, (emp.get("costCentre") or "").strip(), ccy,
                          (journal_fx(emp) or 1.0) if ccy != "IDR" else 1.0))
+    wait_note = (f"{len(waiting)} payment(s) held until their accrual posts: {', '.join(waiting[:4])}"
+                 f"{' …' if len(waiting) > 4 else ''} — press Retry once it has.") if waiting else ""
     if not paid:
-        return {"success": False, "error": "No payment rows found (no paid consultant with net salary > 0)"}
+        return {"success": False, "waiting": waiting,
+                "error": wait_note or "No payment rows found (no paid consultant with net salary > 0)"}
     if any(ccy not in ("IDR", "USD") for _e, _c, ccy, _fx in paid):
         return {"success": False, "error": "PTHIT pays in IDR or USD only — check the pay currency."}
 
@@ -1995,17 +2096,20 @@ async def _auto_book_payment_id(kase: dict, db) -> dict:
 
     res = await _id_post_journals(db, kase, org_id, "payment", items)
     journal_ids = list(res["done"].values())
-    complete = not res["failed"] and not res["left"]
+    complete = not res["failed"] and not res["left"] and not waiting
     if not journal_ids:
-        return {"success": False, "error": _id_progress_error("payment", res, len(items))}
+        return {"success": False, "waiting": waiting,
+                "error": " ".join(x for x in (_id_progress_error("payment", res, len(items)), wait_note) if x)}
     update = {"zoho_org_id": org_id, "zoho_journal_ids": _id_merge_journal_ids(db, kase["id"], journal_ids)}
     if complete:
         update.update({"zoho_posted_at": _now(), "status": "zoho_posted"})
     db.from_("payroll_cases").update(update).eq("id", kase["id"]).execute()
     if not complete:
+        progress = _id_progress_error("payment", res, len(items)) if (res["failed"] or res["left"]) else \
+            f"{len(journal_ids)} of {len(items) + len(waiting)} consultant payment journals are in Zoho."
         return {"success": False, "posted": len(journal_ids), "total": len(items), "journal_ids": journal_ids,
-                "failed": len(res["failed"]), "left": res["left"], "results": res["failed"],
-                "error": _id_progress_error("payment", res, len(items))}
+                "failed": len(res["failed"]), "left": res["left"], "results": res["failed"], "waiting": waiting,
+                "error": " ".join(x for x in (progress, wait_note) if x)}
     _record_journal_post(
         db, kase, org_id=org_id, journal_id=journal_ids[0], journal_date=payment_date,
         posted_count=len(paid), posted_by_name=kase.get("payment_approved_by") or "",
@@ -2769,7 +2873,8 @@ def _revenue_entities(db, case_entity: str, clients) -> tuple[dict, list]:
     return out, problems
 
 
-async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = frozenset()) -> dict:
+async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = frozenset(),
+                                     posted_people: set = frozenset()) -> dict:
     """One journal per non-APC client of a 7th/15th-payout CSI case, dated
     like the cost accrual (_accrual_date), in the entity that invoices the
     client (_revenue_entities). already_posted: clients booked by an earlier
@@ -2782,7 +2887,7 @@ async def _auto_book_revenue_accrual(kase: dict, db, already_posted: set = froze
         # HNPL invoices in the same month — no revenue accrual (finance, 2026-10-27).
         return {"success": True, "not_applicable": True}
     if get_entity_country(kase.get("entity", "")) == "ID":
-        return await _auto_book_revenue_accrual_id(kase, db, already_posted)
+        return await _auto_book_revenue_accrual_id(kase, db, already_posted, posted_people)
 
     cycle = _payout_cycle(kase) or "EOM"
     if cycle not in _REVENUE_ACCRUAL_CYCLES:
@@ -3166,6 +3271,8 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
             excluded_consultants = _excluded_consultants(db, str(kase.get("id")), kase)
     case_currency = (kase.get("check_data") or {}).get("currency") or get_entity_currency(kase.get("entity", ""))
     return {
+        "id_held": _id_held_rows(kase, logs),
+        "id_kinds": sorted({k.title() for k in ID_NONTAX_DEDUCTION_TYPES}),
         "kase": kase,
         "logs": logs,
         "selected_step": selected_step,
@@ -3187,6 +3294,32 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         "currency": case_currency,
         "currency_prefix": currency_prefix(case_currency),
     }
+
+
+def _id_held_rows(kase: dict, logs: list) -> list:
+    """PTHIT consultants held back from the accrual or revenue journals (the
+    latest attempt of each), with what the held form can supply and whether
+    it has been supplied since ('ready': press Retry)."""
+    if get_entity_country(kase.get("entity", "")) != "ID":
+        return []
+    last = {}
+    for log in logs or []:
+        if log.get("event_type") in ("ZOHO_ACCRUAL_AUTO", "ZOHO_REVENUE_ACCRUAL"):
+            last[log["event_type"]] = log.get("metadata") or {}
+    rows = dict(_id_people_keyed(kase))
+    out = []
+    for ev, stage in (("ZOHO_ACCRUAL_AUTO", "Salary accrual"), ("ZOHO_REVENUE_ACCRUAL", "Revenue accrual")):
+        meta = last.get(ev) or {}
+        if meta.get("success"):
+            continue
+        for h in meta.get("held") or []:
+            emp = rows.get(h.get("key")) or {}
+            ready = (h.get("fix") == "kind" and bool(emp) and not emp.get("nonTaxableDeductionProblem")) or \
+                    (h.get("fix") == "billing" and _round2(emp.get("totalBilling")) > 0)
+            out.append({**h, "stage": stage, "ready": ready,
+                        "current": (emp.get("nonTaxableDeductionType") if h.get("fix") == "kind"
+                                    else emp.get("totalBilling")) or ""})
+    return out
 
 
 def _get_active_step(status: str) -> int:
@@ -4956,7 +5089,7 @@ async def post_accrual_manual(case_id: str, request: Request):
     # Cost and revenue accruals are guarded separately so a retry posts only the
     # part that hasn't succeeded — never a duplicate Zoho journal.
     logs_resp = db.from_("payroll_audit_log").select("event_type,metadata").eq("case_id", case_id).execute()
-    cost_done, rev_done, rev_posted_clients = False, False, set()
+    cost_done, rev_done, rev_posted_clients, rev_posted_people = False, False, set(), set()
     for log in (logs_resp.data or []):
         meta = log.get("metadata") or {}
         if log.get("event_type") == "ZOHO_ACCRUAL_AUTO":
@@ -4964,6 +5097,7 @@ async def post_accrual_manual(case_id: str, request: Request):
         elif log.get("event_type") == "ZOHO_REVENUE_ACCRUAL":
             rev_done = rev_done or bool(meta.get("success"))
             rev_posted_clients.update(meta.get("posted_clients") or [])
+            rev_posted_people.update(meta.get("posted_people") or [])
     if cost_done and rev_done:
         return await _refresh_detail(case_id, db, request, user, 3)
 
@@ -5004,7 +5138,7 @@ async def post_accrual_manual(case_id: str, request: Request):
 
     if not rev_done:
         try:
-            revenue_result = await _auto_book_revenue_accrual(kase, db, rev_posted_clients)
+            revenue_result = await _auto_book_revenue_accrual(kase, db, rev_posted_clients, rev_posted_people)
         except Exception as e:
             revenue_result = {"success": False, "error": str(e)}
         await _audit_log(db, case_id, "ZOHO_REVENUE_ACCRUAL",
@@ -5012,6 +5146,74 @@ async def post_accrual_manual(case_id: str, request: Request):
                          _get_ip(request), revenue_result)
 
     return await _refresh_detail(case_id, db, request, user, 3)
+
+
+# ─── Step 3a2b: PTHIT held consultants (partial posting) ─────────────────────
+
+@router.post("/cases/{case_id}/fix-held")
+async def fix_held(case_id: str, request: Request):
+    """Finance supplies what a held PTHIT consultant's journal is missing —
+    the kind of their Non-Taxable Deduction, or their Total Billing — after
+    the check is approved, so Retry can post them. Nothing paid changes: the
+    kind only picks the Zoho account, and billing only feeds the revenue
+    accrual. Every change is audit-logged with its old value."""
+    user = get_current_user(request)
+    db = get_db()
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data
+    if not kase:
+        return HTMLResponse('<div class="error-msg">Case not found.</div>')
+    if get_entity_country(kase.get("entity", "")) != "ID":
+        return HTMLResponse('<div class="error-msg">Held consultants are for PTHIT cases only.</div>')
+    if user.get("role") == "arranger":
+        return HTMLResponse('<div class="error-msg">Held consultants are fixed by Finance, not the preparer.</div>')
+    logs = db.from_("payroll_audit_log").select("event_type,metadata").eq("case_id", case_id) \
+        .order("created_at").execute().data or []
+    held = {h["key"]: h for h in _id_held_rows(kase, logs) if h.get("fix")}
+    form = await request.form()
+    parsed = kase.get("parsed_data") or {}
+    changes, errors = [], []
+    for key, h in held.items():
+        value = str(form.get(f"{h['fix']}_{key}") or "").strip()
+        if not value:
+            continue
+        m = _re.fullmatch(r"e(\d+)_(\d+)", key)
+        try:
+            emp = parsed["entities"][int(m.group(1))]["employees"][int(m.group(2))]
+        except (AttributeError, IndexError, KeyError, TypeError):
+            continue
+        if _id_person_name(emp) != h["name"]:
+            errors.append(f"{h['name']}: the case's rows changed — reload the page")
+            continue
+        if h["fix"] == "kind":
+            kinds, problem = parse_id_deduction_kinds(value, "", float(emp.get("nonTaxableDeduction") or 0))
+            if problem:
+                errors.append(f"{h['name']}: {problem.split(' Write its kind')[0]}")
+                continue
+            changes.append({"name": h["name"], "field": "Non-Taxable Deduction Type",
+                            "old": emp.get("nonTaxableDeductionType") or "", "new": value})
+            emp.update({"nonTaxableDeductionType": value, "nonTaxableDeductions": kinds,
+                        "nonTaxableDeductionProblem": ""})
+        else:
+            try:
+                amount = round(float(value.replace(",", "")), 2)
+            except ValueError:
+                amount = 0
+            if amount <= 0:
+                errors.append(f"{h['name']}: Total Billing must be a positive amount")
+                continue
+            changes.append({"name": h["name"], "field": "Total Billing",
+                            "old": emp.get("totalBilling") or 0, "new": amount})
+            emp["totalBilling"] = amount
+    if changes:
+        db.from_("payroll_cases").update({"parsed_data": parsed}).eq("id", case_id).execute()
+        await _audit_log(db, case_id, "HELD_CONSULTANT_FIXED", user.get("name") or user.get("email"),
+                         user.get("id"), _get_ip(request), {"changes": changes})
+    resp = await _refresh_detail(case_id, db, request, user, 3)
+    if errors:
+        note = "".join(f"<li>{html_escape(e)}</li>" for e in errors)
+        return HTMLResponse(f'<div class="error-msg"><ul style="margin:0;padding-left:16px">{note}</ul></div>'
+                            + bytes(resp.body).decode())
+    return resp
 
 
 # ─── Step 3a3: Finance review of 13th month (AWS) payout differences ─────────

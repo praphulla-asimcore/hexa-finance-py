@@ -76,7 +76,7 @@
   {% set meta = audit_accrual.metadata or {} %}
   <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:10px;padding:14px 16px;margin-bottom:16px">
     <div style="font-weight:700;color:#92400e;margin-bottom:6px;font-size:13px">
-      ⚠ Accrual not posted to Zoho Books
+      {% if meta.get('posted') %}⚠ Accrual partly posted to Zoho Books — {{ meta.posted }} journal(s) in{% if meta.get('held') %}, {{ meta.held | length }} consultant(s) held{% endif %}{% else %}⚠ Accrual not posted to Zoho Books{% endif %}
     </div>
     <div style="font-size:12px;color:#78350f;margin-bottom:10px">{{ meta.get('error', 'Unknown error') }}</div>
     {% if meta.get('aws_review') %}
@@ -134,7 +134,7 @@
     {% else %}
     <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:10px;padding:14px 16px;margin-bottom:16px">
       <div style="font-weight:700;color:#92400e;margin-bottom:6px;font-size:13px">
-        ⚠ Revenue accrual not posted to Zoho Books
+        {% if rev_meta.get('posted') %}⚠ Revenue accrual partly posted — {{ rev_meta.posted }} journal(s) in{% if rev_meta.get('held') %}, {{ rev_meta.held | length }} consultant(s) held{% endif %}{% else %}⚠ Revenue accrual not posted to Zoho Books{% endif %}
       </div>
       <div style="font-size:12px;color:#78350f;margin-bottom:10px">{{ rev_meta.get('error', 'Unknown error') }}</div>
       <button class="btn btn-primary btn-sm"
@@ -146,6 +146,49 @@
       </button>
     </div>
     {% endif %}
+  {% endif %}
+
+  {# ── PTHIT held consultants (partial posting): Finance supplies the missing
+       deduction kind or Total Billing, then Retry posts them. ── #}
+  {% if id_held %}
+  <div style="border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;margin-bottom:16px">
+    <div style="font-weight:700;font-size:13px;margin-bottom:4px">Held consultants ({{ id_held | length }})</div>
+    <div style="font-size:12px;color:#6b7280;margin-bottom:10px">
+      Their journals wait; everyone else's are posted. Fill in what is missing and save, then press Retry above.
+      Nothing paid changes here: the kind only picks the Zoho account, and billing only feeds the revenue accrual.
+      Rows marked "needs a corrected file" can't be fixed here.
+    </div>
+    <form hx-post="/cases/{{ kase.id }}/fix-held" hx-target="#case-detail-inner" hx-swap="innerHTML">
+      <datalist id="id-kinds">{% for k in id_kinds %}<option value="{{ k }}">{% endfor %}</datalist>
+      <table class="pf-table" style="width:100%;font-size:12px">
+        <thead><tr><th style="text-align:left">Consultant</th><th style="text-align:left">Entry</th>
+          <th style="text-align:left">Why held</th><th style="text-align:left">Supply</th></tr></thead>
+        <tbody>
+        {% for h in id_held %}
+          <tr>
+            <td>{{ h.name }}<div style="color:#6b7280">{{ h.client }}</div></td>
+            <td>{{ h.stage }}</td>
+            <td>{{ h.reason.split(': ', 1)[-1] | truncate(110) }}</td>
+            <td>
+              {% if h.ready %}<span style="color:#15803d">✓ supplied ({{ h.current }}) — press Retry</span>
+              {% elif h.fix == 'kind' %}
+                <input name="kind_{{ h.key }}" list="id-kinds" placeholder="Kind of {{ '{:,.2f}'.format(h.amount or 0) }}"
+                       value="{{ h.current }}" style="width:180px">
+              {% elif h.fix == 'billing' %}
+                <input name="billing_{{ h.key }}" inputmode="decimal" placeholder="Total Billing (IDR)" style="width:160px">
+              {% else %}<span style="color:#6b7280">needs a corrected file</span>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% if id_held | selectattr('fix') | rejectattr('ready') | list %}
+      <button class="btn btn-secondary btn-sm" style="margin-top:10px" type="submit">
+        <span class="spinner htmx-indicator"></span> Save
+      </button>
+      {% endif %}
+    </form>
+  </div>
   {% endif %}
 
   {# ── Approver chain ── #}

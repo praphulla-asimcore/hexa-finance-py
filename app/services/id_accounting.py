@@ -542,31 +542,42 @@ def _usd_lines(signed: list, emp: dict) -> list:
     return out
 
 
-def id_accrual_journals(people: list) -> tuple[list, list]:
+def id_accrual_journals(people: list, held: list | None = None) -> tuple[list, list]:
     """people → ([{"client", "person", "currency", "fx", "monthEnd",
     "lines": [(key, dc, amt)], "carried"}], problems). One journal per
-    consultant (and pay currency). USD journals carry USD amounts."""
+    consultant (and pay currency). USD journals carry USD amounts.
+
+    held: when a list is given, a consultant with a problem is added to it
+    as {"person", "reason"} instead of to problems, so the others' journals
+    can post while they wait (partial posting, 26 Dec 2026)."""
     groups: dict = {}
     problems = []
+
+    def hold(emp, reason):
+        if held is None:
+            problems.append(reason)
+        else:
+            held.append({"person": emp, "reason": reason})
+
     for emp in people:
         lines, carried, problem = id_person_lines(emp)
         if problem:
-            problems.append(problem)
+            hold(emp, problem)
             continue
         client = (emp.get("costCentre") or "").strip()
         if not client:
-            problems.append(f"{emp.get('name') or '?'}: no Project (client) on the row")
+            hold(emp, f"{emp.get('name') or '?'}: no Project (client) on the row")
             continue
         ccy = (emp.get("payCurrency") or "IDR").upper()
         fx = 1.0
         if ccy == "USD":
             fx = journal_fx(emp)
             if fx <= 0 or float(emp.get("fxRate") or 0) <= 0:
-                problems.append(f"{emp.get('name') or '?'}: paid in USD but no MoF rate on the row")
+                hold(emp, f"{emp.get('name') or '?'}: paid in USD but no MoF rate on the row")
                 continue
             lines, carried = _usd_lines(lines, emp), _r2(carried / float(emp["fxRate"]))
         elif ccy != "IDR":
-            problems.append(f"{emp.get('name') or '?'}: pay currency {ccy} — PTHIT pays in IDR or USD only")
+            hold(emp, f"{emp.get('name') or '?'}: pay currency {ccy} — PTHIT pays in IDR or USD only")
             continue
         ic = expense_key(emp) == "expense:huawei ic"
         # One journal per consultant, tagged with them as the contact, like
@@ -585,7 +596,7 @@ def id_accrual_journals(people: list) -> tuple[list, list]:
                              "currency": g["currency"], "fx": g["fx"], "monthEnd": g["monthEnd"],
                              "carried": g["carried"], "lines": net_lines(g["signed"])})
         except ValueError as e:
-            problems.append(f"{g['client']} ({g['currency']}): {e}")
+            hold(g["person"], f"{g['person'].get('name') or g['client']} ({g['currency']}): {e}")
     return journals, problems
 
 
@@ -610,7 +621,8 @@ def leaving_month(emp: dict) -> str | None:
     return _year_month(emp.get("resignDate")) or _year_month(emp.get("endDate"))
 
 
-def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, float]:
+def id_revenue_journals(people: list, period_month: str,
+                        missing_out: list | None = None) -> tuple[list, dict, float]:
     """people → ([{"client", "label", "key", "amount", "count", "monthEnd"}]
     for the revenue-accrual clients, {client: billing} for clients on neither
     list, total billing seen). period_month is the case's 'YYYY-MM'.
@@ -620,7 +632,13 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
     totalBilling; Huawei ICs their ctcHexa (PO value); Ericsson and Novartis
     (Sky Systems) everyone's totalBilling. Billing is the feed's totalBilling
     (IDR, before VAT); a run with none (a pay file) accrues nothing.
-    Invoiced clients are left out on purpose."""
+    Invoiced clients are left out on purpose.
+
+    Someone who must carry billing and has none (or an end date that can't
+    be read) raises — unless missing_out is a list: then they are added to
+    it as {"person", "reason"} and left out, so the others can post (partial
+    posting, 26 Dec 2026). Each journal lists its people as
+    "items": [(person, amount)]."""
     groups: dict = {}
     other: dict = {}
     seen = 0.0
@@ -640,7 +658,10 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
             try:
                 leaving = leaving_month(emp)
             except ValueError as e:
-                raise ValueError(f"{emp.get('name') or '?'}: end date — {e}") from None
+                if missing_out is None:
+                    raise ValueError(f"{emp.get('name') or '?'}: end date — {e}") from None
+                missing_out.append({"person": emp, "reason": f"end date — {e}"})
+                continue
             amount = billing if leaving == period_month else 0.0
         else:
             amount = billing
@@ -649,6 +670,8 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
         if amount <= 0 and billing <= 0 and rk in ID_REVENUE_ACCRUAL_CLIENTS and basis != "ctc" \
                 and (basis != "leavers" or leaving == period_month):
             missing.append(f"{emp.get('name') or '?'} ({client})")
+            if missing_out is not None:
+                missing_out.append({"person": emp, "reason": "no Total Billing"})
             continue
         if amount <= 0:
             continue
@@ -657,10 +680,12 @@ def id_revenue_journals(people: list, period_month: str) -> tuple[list, dict, fl
             continue
         label = f"{client} IC" if rk == "huawei ic" else client
         g = groups.setdefault(rk, {"client": client, "label": label, "key": f"revenue:{rk}",
-                                   "amount": 0.0, "count": 0, "monthEnd": month_end_accrual(client, is_ic)})
+                                   "amount": 0.0, "count": 0, "monthEnd": month_end_accrual(client, is_ic),
+                                   "items": []})
         g["amount"] = _r2(g["amount"] + amount)
         g["count"] += 1
-    if missing:
+        g["items"].append((emp, amount))
+    if missing and missing_out is None:
         raise ValueError("no Total Billing for " + ", ".join(missing) + " — their revenue is accrued from "
                          "billing (finance's Revenue Accrual Tracker); add it to the pay file and upload again")
     return [g for _k, g in sorted(groups.items())], other, seen
