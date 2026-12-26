@@ -1199,6 +1199,22 @@ BCA_ACCOUNT_LEN = 10                             # every BCA account (Kopra reje
 # as Online: account, amount, bank code); above that, by hand.
 MANDIRI_ONLINE_MAX = 50_000_000
 MANDIRI_BIFAST_MAX = 250_000_000
+# Praphulla, 26 Dec 2026: no BI FAST — a transfer to another bank over the
+# Online limit is split into equal Online lines, each below it, to the same
+# account (each line is a separate transfer and carries its own charge).
+# Up to MANDIRI_BIFAST_MAX; above that it is still paid by RTGS by hand.
+MANDIRI_SPLIT_ONLINE = True
+
+
+def split_online(amount: float, limit: float = MANDIRI_ONLINE_MAX) -> list:
+    """amount → equal parts, each at least Rp 1,000 below limit, adding up
+    to it to the cent."""
+    cents = round(amount * 100)
+    cap = round(limit * 100) - 100_000                 # Rp 1,000 under the limit
+    n = max(1, -(-cents // cap))                       # ceil
+    base = cents // n
+    parts = [base] * (n - 1) + [cents - base * (n - 1)]
+    return [p / 100 for p in parts]
 MANDIRI_CHARGE = "OUR"
 MANDIRI_NAME_MAX = 70
 # Destination Bank Code for Online transfers: Mandiri's own "List of Bank
@@ -1408,9 +1424,20 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
     yr, mo, dy = pay_date.split("-")
     period = str(kase.get("period") or "")
     if period[:6].isdigit() and 1 <= int(period[4:6]) <= 12:
-        remark = f"Hexa {calendar.month_abbr[int(period[4:6])]}{period[2:4]} Salary"   # "Hexa Sep26 Salary"
+        mmmyy = f"{calendar.month_abbr[int(period[4:6])]}{period[2:4]}"
     else:
-        remark = f"Hexa {mo}{yr[2:]} Salary"
+        mmmyy = f"{calendar.month_abbr[int(mo)]}{yr[2:]}"
+
+    def remark_for(p: dict) -> str:
+        """'<Client> MMMYY Salary', e.g. 'Huawei Dec26 Salary' (Praphulla,
+        26 Dec 2026; was 'Hexa Dec26 Salary'). The client is the payee's
+        Project; an all-capitals name longer than 4 letters is written in
+        title case (HUAWEI → Huawei), short codes (HSPL) and mixed case
+        (xFusion) are kept."""
+        client = re.sub(r"[^A-Za-z0-9 ]", "", str(p.get("entity") or "")).strip()
+        if client.isupper() and len(client) > 4:
+            client = client.title()
+        return f"{client} {mmmyy} Salary".strip() if client else f"Hexa {mmmyy} Salary"
 
     # A Mandiri account that lost its leading 0 is put back before anything
     # else reads it, so the bank file and the cross-check use the same number.
@@ -1449,19 +1476,30 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
             reason = (f"BCA account has {len(p['accountNumber'])} digits, not {BCA_ACCOUNT_LEN}"
                       " — correct it in the pay file")
         elif not is_mandiri and p["payAmount"] > MANDIRI_BIFAST_MAX:
-            reason = f"Over Rp {MANDIRI_BIFAST_MAX:,} — above Kopra's BI FAST limit; pay by RTGS by hand"
+            reason = f"Over Rp {MANDIRI_BIFAST_MAX:,} to another bank — pay by RTGS by hand"
         else:
             reason = ""
         if reason:
             manual.append({**p, "reason": reason + (f" — USD {p['payAmount']:,.2f}" if ccy == "USD" else "")})
         else:
-            method = ("In-House" if is_mandiri else
-                      "Online" if p["payAmount"] <= MANDIRI_ONLINE_MAX else "BI FAST")
-            upload.append({**p, "method": method, "bankCode": code})
+            if is_mandiri:
+                method, parts = "In-House", [round(p["payAmount"], 2)]
+            elif p["payAmount"] < MANDIRI_ONLINE_MAX:
+                method, parts = "Online", [round(p["payAmount"], 2)]
+            elif MANDIRI_SPLIT_ONLINE:
+                method, parts = "Online", split_online(p["payAmount"])
+            else:
+                method, parts = "BI FAST", [round(p["payAmount"], 2)]
+            note = (f"Split into {len(parts)} Online lines: " + " + ".join(f"{a:,.2f}" for a in parts)
+                    if len(parts) > 1 else "")
+            upload.append({**p, "method": method, "bankCode": code, "parts": parts,
+                           "accountNote": "; ".join(x for x in (p.get("accountNote"), note) if x)})
 
+    # One Kopra line per transfer: a split payee has several, same account.
     upload_rows = [{"method": p["method"], "accountNumber": p["accountNumber"], "currency": "IDR",
-                    "amount": round(p["payAmount"], 2), "name": _mandiri_name(p["payeeName"] or p["name"]),
-                    "bankCode": p["bankCode"], "remark": remark} for p in upload]
+                    "amount": a, "name": _mandiri_name(p["payeeName"] or p["name"]),
+                    "bankCode": p["bankCode"], "remark": remark_for(p)}
+                   for p in upload for a in p["parts"]]
     file_name = f"PTHIT_Mandiri_Bulk_IDR_{dy}{mo}{yr}.xlsx"
     mandiri = build_mandiri_bulk_xlsx(upload_rows, pay_date, MANDIRI_IDR_DEBIT_ACCOUNT) if upload else None
 
@@ -1474,8 +1512,8 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
          ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount (IDR)",
           "Transfer Method", "Bank Code", "Note"],
          [[n, p["payeeName"], p["employeeId"], p["costCentre"], p["bankName"], p["accountNumber"],
-           u["amount"], u["method"], u["bankCode"], p.get("accountNote") or ""]
-          for n, (p, u) in enumerate(zip(upload, upload_rows), 1)]),
+           round(p["payAmount"], 2), p["method"], p["bankCode"], p.get("accountNote") or ""]
+          for n, p in enumerate(upload, 1)]),
         ("Manual Payments", [["Pay these by hand — USD payees from Bank_Mandiri_USD, IDR from Bank_Mandiri_IDR."]],
          ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount", "Currency",
           "Account Holder", "Reason"],
