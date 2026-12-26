@@ -461,12 +461,18 @@ def test_hnpl_internal_payroll_bank_file_remarks():
 
 
 # ── Check approval chain: HNPL has no reviewer step ──────────────────────────
-def test_hnpl_has_no_reviewer_other_entities_keep_theirs():
+def test_ali_reviews_csi_and_payroll_for_every_entity(monkeypatch):
+    """26 Dec 2026: Ali Qureshi reviews CSI and Payroll for every entity,
+    Praphulla stays the final approver. Without CASE_REVIEWER the old
+    per-entity rules apply."""
     from app.config import APPROVERS, PAYROLL_REVIEWER
+    ali = {"name": "Ali Qureshi", "email": "ali@hexamatics.com"}
+    for entity in ("HNPL", "PTHIT", "HSSB", "Datacrats"):
+        for kind in ("CSI", "PAYROLL"):
+            assert pc._resolve_reviewer({"entity": entity, "type": kind}) == ali
+    assert APPROVERS["final"]["email"] == "praphulla@hexamatics.com"
+    monkeypatch.setattr(pc, "CASE_REVIEWER", None)
     assert pc._resolve_reviewer({"entity": "HNPL", "type": "CSI"}) is None
-    assert pc._resolve_reviewer({"entity": "HNPL", "type": "PAYROLL"}) is None
-    assert pc._resolve_reviewer({"entity": "PTHIT", "type": "CSI"}) == {"name": "Ali Qureshi",
-                                                                         "email": "ali@hexamatics.com"}
     assert pc._resolve_reviewer({"entity": "HSSB", "type": "CSI"}) == APPROVERS["reviewer"]
     assert pc._resolve_reviewer({"entity": "HSSB", "type": "PAYROLL"}) == PAYROLL_REVIEWER
 

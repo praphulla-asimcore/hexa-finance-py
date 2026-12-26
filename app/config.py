@@ -141,6 +141,12 @@ APPROVERS: dict = {
 # reviewer approval. Other case types (CSI) use APPROVERS["reviewer"] above.
 PAYROLL_REVIEWER: dict = {"name": "Asim", "email": "asim.ovc977@gmail.com"}
 
+# CSI and Payroll check approvals, every entity (Praphulla, 26 Dec 2026):
+# Ali Qureshi reviews, then the final approver (APPROVERS["final"]). This
+# takes precedence over PAYROLL_REVIEWER and REVIEWER_BY_ENTITY for payroll
+# cases; AP requests still use REVIEWER_BY_ENTITY / APPROVERS["reviewer"].
+CASE_REVIEWER: dict = {"name": "Ali Qureshi", "email": "ali@hexamatics.com"}
+
 # Per-entity reviewer override, takes precedence over both APPROVERS["reviewer"]
 # and PAYROLL_REVIEWER above. None means the entity has NO reviewer step: the
 # check goes straight to the final approver. Final approver and director stay
