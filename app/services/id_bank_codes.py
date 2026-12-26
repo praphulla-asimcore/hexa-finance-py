@@ -154,7 +154,13 @@ _ALIASES = {
     "dbs": "DBSBIDJA", "permata": "BBBAIDJA", "danamon": "BDINIDJA", "btn": "BTANIDJA",
     "mega": "MEGAIDJA", "panin": "PINBIDJA", "sinarmas": "SBJKIDJA", "jago": "JAGBIDJA",
     "sbi": "IDMOIDJ1", "cimb": "BNIAIDJA",
+    "seabank": "SSPIIDJA", "sea bank": "SSPIIDJA",     # list: "PT Bank Seabank Indonesia"
 }
+
+# A branch written after the bank ("BSI KCP Tempo Paviliion", "BCA KC Sudirman"):
+# Kantor Cabang (Pembantu / Utama), Cabang Pembantu. Cut only when the full
+# name doesn't match, and only at one of these words.
+_BRANCH = re.compile(r"\b(?:kcp|kcu|kc|capem|cabang|branch)\b.*$")
 
 _DROP = {"bank", "pt", "tbk", "persero"}
 
@@ -181,5 +187,9 @@ _INDEX = _index()
 
 
 def bank_code(name: str) -> str:
-    """'Bank BCA' → 'CENAIDJA'; 'BCA Syariah' → 'SYCAIDJ1'; unknown → ''."""
-    return _INDEX.get(norm_bank_name(name), "")
+    """'Bank BCA' → 'CENAIDJA'; 'BCA Syariah' → 'SYCAIDJ1'; 'BSI KCP Tempo'
+    → 'BSMDIDJA' (branch dropped); unknown → ''."""
+    n = norm_bank_name(name)
+    if n in _INDEX:
+        return _INDEX[n]
+    return _INDEX.get(_BRANCH.sub("", n).strip(), "")
