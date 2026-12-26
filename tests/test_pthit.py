@@ -722,6 +722,10 @@ def test_mandiri_validator_catches_a_tampered_file():
     ("Bank BSI Syariah", False, "BSMDIDJA"), ("BANK SYARIAH INDONESIA", False, "BSMDIDJA"),
     ("BANK CIMB NIAGA", False, "BNIAIDJA"), ("Bank HSBC", False, "HSBCIDJA"),
     ("Bank Syariah", False, ""), ("", False, ""),       # not specific enough → not guessed
+    # Dec 2026 pay file: a branch after the bank, and Seabank's short name
+    ("BSI KCP Tempo Paviliion", False, "BSMDIDJA"), ("Bank BCA KC Sudirman", False, "CENAIDJA"),
+    ("Bank Seabank", False, "SSPIIDJA"), ("PT Bank Seabank Indonesia", False, "SSPIIDJA"),
+    ("KCP Tempo Paviliion", False, ""),                 # a branch alone names no bank
 ])
 def test_mandiri_bank_codes(name, mandiri, code):
     assert bf.is_bank_mandiri(name) is mandiri
