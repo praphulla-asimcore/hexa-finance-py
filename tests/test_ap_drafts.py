@@ -152,3 +152,35 @@ def test_admins_and_finance_see_everyones_drafts_read_only(penv):
     mine = owner.get(f"/ap/drafts/{d['id']}").text
     assert "Open and edit" in mine and "Everyone" not in owner.get("/ap/pr").text
     assert "Everyone" not in _client(role="admin", uid="fin").get("/ap").text       # PR drafts stay under PRs
+
+
+def test_pr_draft_files_go_one_by_one_and_submit_takes_them_from_the_draft(penv):
+    """27 Dec 2026: Vercel refuses a request over 4.5 MB, so the PR page saves
+    the draft without files, sends each file on its own, and a large submit
+    takes the files from the draft."""
+    from datetime import date, timedelta
+    from tests.test_ap_pr import _form as pr_form
+    c = _client()
+    r = c.post("/api/ap/drafts", data={"kind_of_draft": "pr", "files_separately": "1", "entity": "HCSSB",
+                                       "title": "Laptops", "lines": "[]", "tags": "[]"},
+               files=[("documents", ("ignored.pdf", b"%PDF x", "application/pdf"))])
+    assert r.status_code == 200, r.text
+    did = r.json()["id"]
+    d = _drafts(penv)[0]
+    assert d["documents"] == [] and "files_separately" not in d["fields"]
+    for name in ("q1.pdf", "q2.pdf"):
+        r = c.post(f"/api/ap/drafts/{did}/files", files={"file": (name, b"%PDF-1.4 " + name.encode(), "application/pdf")})
+        assert r.status_code == 200, r.text
+    assert [x["name"] for x in _drafts(penv)[0]["documents"]] == ["q1.pdf", "q2.pdf"]
+    assert _client(uid="u2").post(f"/api/ap/drafts/{did}/files",
+                                  files={"file": ("x.pdf", b"%PDF", "application/pdf")}).status_code == 404   # owner only
+    assert c.post(f"/api/ap/drafts/{did}/files", data={}).status_code == 422
+
+    data = {k: v for k, v in pr_form(vendor_id="V1", needed_by=(date.today() + timedelta(days=30)).isoformat()).items()
+            if k != "lines"}
+    data.update(approver_id="ap1", draft_id=did, files_from_draft="1",
+                lines=json.dumps([{"account_id": "A2", "description": "Laptop", "quantity": "5", "rate": "1000"}]))
+    r = c.post("/api/ap/pr", data=data)
+    assert r.status_code == 200, r.text
+    pr = penv["db"].tables["ap_purchase_requests"][0]
+    assert [x["name"] for x in pr["documents"]] == ["q1.pdf", "q2.pdf"] and _drafts(penv) == []

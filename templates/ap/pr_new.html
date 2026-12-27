@@ -305,26 +305,61 @@
     return fd;
   }
   // ── Draft: the form as it is, kept for later; nothing is checked or sent for approval ──
+  // A reply that isn't APEX's JSON: usually Vercel refusing the request (413: over 4.5 MB).
+  async function prReply(r, what) {
+    const j = await r.json().catch(() => null);
+    if (j) return j;
+    if (r.status === 413) return {errors: [`${what} is too large to send (Vercel takes at most 4.5 MB in one go): compress it or split it into smaller files`]};
+    return {errors: [`${what}: the server replied ${r.status} ${r.statusText || ''}. Try again in a minute; if it keeps failing, send Finance a screenshot`]};
+  }
+  // Saves the form as a draft, then each file on its own → draft id, or null (errors shown).
+  async function prStoreDraft(btn) {
+    const fd = formData();
+    fd.delete('documents');                        // the files go one by one below
+    fd.set('kind_of_draft', 'pr'); fd.set('draft_label', form.title.value.trim()); fd.set('files_separately', '1');
+    const big = S.files.filter(f => f.size > 4 * 1024 * 1024);
+    if (big.length) { prErrors(big.map(f => `${f.name} is ${(f.size / 1024 / 1024).toFixed(1)} MB: files over 4 MB can't be uploaded, so compress it or split it`)); return null; }
+    btn.textContent = 'Saving…';
+    const r = await fetch('/api/ap/drafts', {method: 'POST', body: fd});
+    const j = await prReply(r, 'The draft');
+    if (!r.ok) { prErrors(j.errors || [j.error || 'Could not save the draft']); return null; }
+    $('pr-draft-id').value = j.id;
+    history.replaceState({}, '', '/ap/pr/new?draft=' + j.id);
+    for (let i = 0; i < S.files.length; i++) {
+      btn.textContent = `Saving file ${i + 1} of ${S.files.length}…`;
+      const one = new FormData(); one.append('file', S.files[i]);
+      const rf = await fetch(`/api/ap/drafts/${j.id}/files`, {method: 'POST', body: one});
+      const jf = await prReply(rf, S.files[i].name);
+      if (!rf.ok) { prErrors([`The draft is saved, but not every file: ${(jf.errors || ['upload failed']).join('; ')}`]); return null; }
+    }
+    return j.id;
+  }
   window.prSaveDraft = async function () {
-    const btn = $('pr-save-draft'), fd = formData();
-    fd.set('kind_of_draft', 'pr'); fd.set('draft_label', form.title.value.trim());
-    btn.disabled = true; btn.textContent = 'Saving…';
+    const btn = $('pr-save-draft');
+    btn.disabled = true;
     try {
-      const r = await fetch('/api/ap/drafts', {method: 'POST', body: fd});
-      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
-      if (!r.ok) { prErrors(j.errors || [j.error || 'Could not save the draft']); return; }
-      $('pr-draft-id').value = j.id; prErrors([]);
+      const id = await prStoreDraft(btn);
+      if (!id) return;
+      prErrors([]);
       $('pr-draft-msg').textContent = 'Draft saved at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '. Find it under AP – PR → My drafts.';
-      history.replaceState({}, '', '/ap/pr/new?draft=' + j.id);
     } finally { btn.disabled = false; btn.textContent = 'Save as draft'; }
   };
   window.prSubmit = async function (ev) {
     ev.preventDefault();
-    const btn = $('pr-submit'), fd = formData();
+    const btn = $('pr-submit');
+    let fd = formData();
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
+      // Too much to send at once (Vercel takes 4.5 MB): keep the files on the
+      // draft one by one first, then submit taking them from the draft.
+      if (S.files.reduce((t, f) => t + f.size, 0) > 3.5 * 1024 * 1024) {
+        const id = await prStoreDraft(btn);
+        if (!id) return false;
+        fd = formData(); fd.delete('documents'); fd.set('draft_id', id); fd.set('files_from_draft', '1');
+        btn.textContent = 'Submitting…';
+      }
       const r = await fetch('/api/ap/pr', {method: 'POST', body: fd});
-      const j = await r.json().catch(() => ({errors: ['Unexpected server response']}));
+      const j = await prReply(r, 'The request');
       if (!r.ok) { prErrors(j.errors || [j.error || 'Failed']); return false; }
       htmx.ajax('GET', '/ap/pr/' + j.id, {target: '#main-content'});
       history.pushState({}, '', '/ap/pr/' + j.id);
