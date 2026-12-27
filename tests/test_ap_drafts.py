@@ -39,7 +39,8 @@ def test_half_filled_bill_is_kept_as_a_draft_only_its_owner_sees(env):
     assert "Draft" in form and f'value="{d["id"]}"' in form and "INV-9" in form
     assert _client(uid="u2").get(f"/ap/new?draft={d['id']}").status_code == 404
     assert c.get(f"/api/ap/drafts/{d['id']}/files/0").content == PDF
-    assert _client(uid="u2").get(f"/api/ap/drafts/{d['id']}/files/0").status_code == 404
+    assert _client(uid="u2").get(f"/api/ap/drafts/{d['id']}/files/0").status_code == 404   # bills: owner only
+    assert _client(role="admin", uid="u2").get(f"/ap/drafts/{d['id']}").status_code == 404
 
     # Saved again: the same draft is updated, not a second one.
     _save_bill(c, draft_id=d["id"], file=False, entity="HCSSB", invoice_number="INV-10")
@@ -114,3 +115,40 @@ def test_draft_of_an_emailed_invoice_stays_tied_to_the_email(ienv):
     page = c.get(f"/ap/new?draft={d['id']}").text
     assert f'name="inbox_id" value="{item["id"]}"' in page and "Prepared by APEX from the email" in page
     assert f"/api/ap/inbox/{item['id']}/file" in page
+
+
+def test_admins_and_finance_see_everyones_drafts_read_only(penv):
+    """27 Dec 2026: admins and Finance see all PR drafts, read-only; only the
+    owner can open the form, change, submit or delete one. Bill drafts stay
+    private (test above)."""
+    owner = _client(role="reviewer", uid="ali")
+    r = owner.post("/api/ap/drafts", data={"kind_of_draft": "pr", "draft_label": "Office chairs", "entity": "PTHIT",
+                                           "title": "Office chairs", "justification": "New hires",
+                                           "lines": json.dumps([{"description": "Chair", "quantity": "4", "amount": "800"}]),
+                                           "tags": "[]"},
+                   files=[("documents", ("quote.pdf", b"%PDF quote", "application/pdf"))])
+    assert r.status_code == 200, r.text
+    d = _drafts(penv)[0]
+
+    for role in ("admin", "approver", "preparer"):                                  # admins and Finance
+        c = _client(role=role, uid="fin")
+        page = c.get("/ap/pr").text
+        assert "Everyone&#39;s drafts (1)" in page or "Everyone's drafts (1)" in page
+        assert "Office chairs" in page and "ali@x.com" in page
+        view = c.get(f"/ap/drafts/{d['id']}").text
+        assert "Office chairs" in view and "New hires" in view and "Chair" in view and "quote.pdf" in view
+        assert "Read-only" in view and "Open and edit" not in view
+        assert c.get(f"/api/ap/drafts/{d['id']}/files/0").content == b"%PDF quote"
+        assert c.get(f"/ap/pr/new?draft={d['id']}").status_code == 404                # can't open the form
+        assert c.post(f"/api/ap/drafts/{d['id']}/delete").status_code == 404           # nor delete it
+        assert c.post("/api/ap/drafts", data={"kind_of_draft": "pr", "draft_id": d["id"], "lines": "[]",
+                                              "tags": "[]"}).status_code == 404          # nor change it
+
+    other = _client(role="reviewer", uid="someone")                                 # not Finance
+    assert "Everyone" not in other.get("/ap/pr").text
+    assert other.get(f"/ap/drafts/{d['id']}").status_code == 404
+    assert other.get(f"/api/ap/drafts/{d['id']}/files/0").status_code == 404
+
+    mine = owner.get(f"/ap/drafts/{d['id']}").text
+    assert "Open and edit" in mine and "Everyone" not in owner.get("/ap/pr").text
+    assert "Everyone" not in _client(role="admin", uid="fin").get("/ap").text       # PR drafts stay under PRs

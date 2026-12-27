@@ -1,0 +1,41 @@
+{# Read-only view of a draft (owner, admins and Finance). #}
+<div class="pf-screen fade-in">
+  <div class="pf-list-header">
+    <div>
+      <h1 class="screen-title"><span class="badge badge-warning" style="vertical-align:middle">Draft</span>
+        {{ d.label or {'bill': 'Untitled bill', 'claim': 'Untitled staff claim', 'pr': 'Untitled purchase request'}[what] }}</h1>
+      <p class="screen-subtitle">{{ {'bill': 'Vendor bill', 'claim': 'Staff claim', 'pr': 'Purchase request'}[what] }} draft
+        saved by {{ d.owner_email or 'unknown' }} · last saved {{ (d.updated_at or d.created_at or '')[:16]|replace('T',' ') }} UTC.
+        Not submitted: no reference number, nothing sent for approval.</p>
+    </div>
+    <div style="display:flex;gap:8px">
+      {% if mine %}<button class="btn btn-primary" hx-get="{{ open }}" hx-target="#main-content" hx-push-url="true">Open and edit</button>{% endif %}
+      <button class="btn btn-secondary" hx-get="{{ '/ap/pr' if what == 'pr' else '/ap' }}" hx-target="#main-content" hx-push-url="true">Back</button>
+    </div>
+  </div>
+  {% if not mine %}<p style="font-size:13px;color:var(--text-muted);margin:0 0 12px">Read-only: only {{ d.owner_email or 'the person who saved it' }} can finish and submit this draft.</p>{% endif %}
+
+  <div class="card" style="padding:0;overflow:auto;margin-bottom:16px">
+    <table class="bene-table"><tbody>
+      {% for k, v in rows %}<tr><td style="width:220px;color:var(--text-muted)">{{ k }}</td><td style="white-space:pre-wrap">{{ v }}</td></tr>
+      {% else %}<tr><td style="color:var(--text-muted)">Nothing filled in yet.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+
+  {% if lines %}
+  <div class="card" style="padding:0;overflow:auto;margin-bottom:16px">
+    <div style="padding:12px 16px 4px;font-weight:700">Lines ({{ lines|length }})</div>
+    <table class="bene-table">
+      <thead><tr>{% for c in cols %}<th>{{ c.replace('_', ' ')|capitalize }}</th>{% endfor %}</tr></thead>
+      <tbody>{% for ln in lines %}<tr>{% for c in cols %}<td>{{ ln.get(c) or '' }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <div class="card" style="padding:12px 16px">
+    <div style="font-weight:700;margin-bottom:6px">Attachments ({{ files|length }})</div>
+    {% for f in files %}<div><a href="/api/ap/drafts/{{ d.id }}/files/{{ loop.index0 }}" target="_blank">{{ f.name }}</a>
+      <span style="color:var(--text-muted);font-size:12px">{{ ((f.size or 0) / 1024)|round(0)|int }} KB</span></div>
+    {% else %}<div style="color:var(--text-muted)">None</div>{% endfor %}
+  </div>
+</div>
