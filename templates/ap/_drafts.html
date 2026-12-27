@@ -26,3 +26,23 @@ window.apxDeleteDraft = async function (id) {
 };
 </script>
 {% endif %}
+{# Admins and Finance: everyone else's drafts, read-only. #}
+{% if others_drafts and not status %}
+<div class="card" style="padding:0;overflow:auto;margin-bottom:16px;border-left:4px solid #94a3b8">
+  <div style="padding:12px 16px 4px;font-weight:700">Everyone's drafts ({{ others_drafts|length }})
+    <span style="font-weight:400;font-size:12.5px;color:var(--text-muted)"> · not submitted yet; only the person who saved one can finish and submit it</span></div>
+  <table class="bene-table">
+    <tbody>
+    {% for d in others_drafts %}
+    <tr class="bene-row" style="cursor:pointer" hx-get="{{ d.open }}" hx-target="#main-content" hx-push-url="true">
+      <td style="width:150px"><span class="badge badge-warning">Draft</span>{% if d.what == 'claim' %} <span class="badge badge-info">Staff claim</span>{% endif %}</td>
+      <td>{{ d.entity or '—' }}</td>
+      <td><b>{{ d.label or {'bill': 'Untitled bill', 'claim': 'Untitled staff claim', 'pr': 'Untitled purchase request'}[d.what] }}</b></td>
+      <td style="font-size:12.5px">{{ d.owner_email or '—' }}</td>
+      <td style="color:var(--text-muted);font-size:12.5px;white-space:nowrap">Saved {{ (d.updated_at or d.created_at or '')[:16]|replace('T',' ') }} UTC</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

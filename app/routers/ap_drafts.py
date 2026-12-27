@@ -1,7 +1,10 @@
 """Drafts of vendor bills, staff claims and purchase requests.
 
 A draft is its owner's half-filled form, kept until they submit or delete it:
-no reference number, no approval, seen by nobody else. "Save as draft" sends
+no reference number, no approval. Only its owner can open, change, submit or
+delete it. Admins and Finance (FINANCE_ROLES) can also see everyone's
+purchase-request (AP – PR) drafts, read-only (Praphulla, 27 Dec 2026), to
+chase unfinished PRs; bill and staff-claim drafts stay their owner's alone. "Save as draft" sends
 the form exactly as "Submit" would (all checks are left to the submit); opening
 the draft fills the form in again, files included, and submitting it goes
 through the normal create endpoint with draft_id, which removes the draft.
@@ -47,6 +50,14 @@ def _mine(user: dict, row: dict) -> bool:
     return str(row.get("owner_id")) == str(user.get("id"))
 
 
+SHARED_KINDS = ("pr",)                # drafts admins and Finance can see, read-only
+
+
+def sees_all(user: dict, kind: str = "pr") -> bool:
+    """Admins and Finance see everyone's PR drafts, read-only."""
+    return kind in SHARED_KINDS and user.get("role") in ap_router.FINANCE_ROLES
+
+
 def kind_of(row: dict) -> str:
     """bill, claim or pr: claims are stored as bill drafts with fields.kind = claim."""
     if row.get("kind") == "bill" and fields_of(row).get("kind") == "claim":
@@ -63,6 +74,32 @@ def get_draft(db, draft_id: str, user: dict, kind: str | None = None) -> dict:
     if not rows or not _mine(user, rows[0]) or (kind and kind_of(rows[0]) != kind):
         raise HTTPException(404, "Draft not found")
     return rows[0]
+
+
+def viewable_draft(db, draft_id: str, user: dict) -> dict:
+    """The draft, for its owner or for admins and Finance; else 404."""
+    try:
+        rows = db.from_(TABLE).select("*").eq("id", draft_id).limit(1).execute().data or []
+    except Exception:
+        rows = []
+    if not rows or not (_mine(user, rows[0]) or sees_all(user, kind_of(rows[0]))):
+        raise HTTPException(404, "Draft not found")
+    return rows[0]
+
+
+def others_drafts(db, user: dict, kind: str) -> list:
+    """Everyone else's drafts of one kind, for admins and Finance; [] for
+    anyone else or when the table is missing. Each opens read-only."""
+    if not sees_all(user, kind):
+        return []
+    try:
+        rows = db.from_(TABLE).select(LIST_COLS + ",owner_email").eq("kind", kind) \
+                 .order("updated_at", desc=True).execute().data or []
+    except Exception:
+        return []
+    out = [{**{k: v for k, v in r.items() if k != "fields"}, "what": kind_of(r), "open": f"/ap/drafts/{r['id']}"}
+           for r in rows if not _mine(user, r)]
+    return sorted(out, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
 
 
 def my_drafts(db, user: dict, kind: str) -> list:
@@ -161,7 +198,7 @@ async def save_draft(request: Request):
 @router.get("/api/ap/drafts/{draft_id}/files/{index}")
 async def draft_file(request: Request, draft_id: str, index: int):
     user = get_current_user(request)
-    docs = get_draft(_db(), draft_id, user).get("documents") or []
+    docs = viewable_draft(_db(), draft_id, user).get("documents") or []
     if not 0 <= index < len(docs):
         raise HTTPException(404, "File not found")
     d = docs[index]
@@ -176,3 +213,26 @@ async def delete_draft(request: Request, draft_id: str):
     get_draft(db, draft_id, user)
     db.from_(TABLE).delete().eq("id", draft_id).execute()
     return JSONResponse({"ok": True})
+
+
+# Read-only view of a draft: what the owner has filled in so far.
+_LABELS = {"entity": "Entity", "title": "Title", "vendor_name": "Vendor", "vendor_id": "Vendor ID",
+           "currency": "Currency", "amount": "Amount", "invoice_number": "Invoice number", "invoice_date": "Invoice date",
+           "due_date": "Due date", "business_purpose": "Business purpose", "department": "Department",
+           "fund_type": "Fund type", "required_by": "Required by", "justification": "Justification"}
+_HIDDEN = {"kind", "lines", "tags", "approver_id", "reviewer_id", "inbox_id"}
+
+
+@router.get("/ap/drafts/{draft_id}")
+async def view_draft(request: Request, draft_id: str):
+    user = get_current_user(request)
+    d = viewable_draft(_db(), draft_id, user)
+    f = fields_of(d)
+    rows = [(_LABELS.get(k, k.replace("_", " ").capitalize()), v) for k, v in f.items()
+            if k not in _HIDDEN and str(v or "").strip()]
+    lines = [ln for ln in (f.get("lines") or []) if isinstance(ln, dict)]
+    cols = [k for k in ("description", "item_name", "quantity", "rate", "amount", "account_name", "account_id")
+            if any(str(ln.get(k) or "").strip() for ln in lines)]
+    ctx = {"user": user, "d": d, "what": kind_of(d), "rows": rows, "lines": lines, "cols": cols,
+           "files": files_meta(d), "mine": _mine(user, d), "open": OPEN_URL[kind_of(d)] + str(d["id"])}
+    return ap_router._render(request, "draft_view", ctx)

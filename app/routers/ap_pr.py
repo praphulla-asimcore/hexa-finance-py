@@ -141,6 +141,7 @@ async def pr_list(request: Request, status: str = ""):
     from app.routers import ap_drafts
     return _render(request, "pr_list", {"user": user, "rows": rows, "status": status, "live_stamp": list_stamp(rows),
                                         "drafts": ap_drafts.my_drafts(db, user, "pr"), "draft_kind": "pr",
+                                     "others_drafts": ap_drafts.others_drafts(db, user, "pr"),
                                         "live_url": f"/api/ap/live?what=prs&status={status}",
                                         "live_page": f"/ap/pr?status={status}" if status else "/ap/pr"})
 
