@@ -279,6 +279,13 @@ async def pr_create(request: Request):
     except (ValueError, AssertionError):
         return JSONResponse({"errors": ["The items could not be read"]}, status_code=422)
     docs = []
+    if str(form.get("files_from_draft") or "") == "1" and form.get("draft_id"):
+        # The page kept the files on the user's own draft one by one (over
+        # Vercel's 4.5 MB request limit together); take them from there.
+        from app.routers import ap_drafts
+        d = ap_drafts.get_draft(_db(), str(form.get("draft_id")), user, "pr")
+        docs = [{"data": base64.b64decode(x["data"]), "name": x.get("name") or "quotation.pdf",
+                 "mime": (x.get("mime") or "").lower()} for x in d.get("documents") or []]
     for f in form.getlist("documents"):
         if getattr(f, "filename", None):
             docs.append({"data": await f.read(), "name": f.filename, "mime": (f.content_type or "").lower()})

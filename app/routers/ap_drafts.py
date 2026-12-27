@@ -34,7 +34,7 @@ FILE_FIELD = {"bill": "document", "claim": "receipts", "pr": "documents"}
 MAX_FILE_BYTES = 10 * 1024 * 1024
 LIST_COLS = "id,kind,owner_id,entity,label,fields,updated_at,created_at"
 # What a form posts that isn't a field to keep.
-_SKIP = {"document", "documents", "receipts", "draft_id", "kind_of_draft"}
+_SKIP = {"document", "documents", "receipts", "draft_id", "kind_of_draft", "files_separately"}
 SETUP_MSG = "Drafts are not set up yet: run db/ap_drafts.sql on the database."
 
 
@@ -167,7 +167,11 @@ async def save_draft(request: Request):
     if kind == "claim":
         fields["kind"] = "claim"
     docs = []
-    for f in form.getlist(FILE_FIELD[kind]):
+    # files_separately: the page sends the attachments one by one afterwards
+    # (/api/ap/drafts/{id}/files), so no single request goes over Vercel's
+    # 4.5 MB request limit (27 Dec 2026). The draft's files are reset here.
+    separately = str(form.get("files_separately") or "") == "1"
+    for f in ([] if separately else form.getlist(FILE_FIELD[kind])):
         if getattr(f, "filename", None):
             data = await f.read()
             if len(data) > MAX_FILE_BYTES:
@@ -193,6 +197,35 @@ async def save_draft(request: Request):
         logger.exception("AP drafts: saving failed")
         return JSONResponse({"errors": [SETUP_MSG]}, status_code=503)
     return JSONResponse({"ok": True, "id": created[0]["id"]})
+
+
+MAX_FILES = 10
+
+
+@router.post("/api/ap/drafts/{draft_id}/files")
+async def add_draft_file(request: Request, draft_id: str):
+    """One attachment added to the user's own draft (sent one at a time)."""
+    user = get_current_user(request)
+    form = await request.form()
+    db = _db()
+    d = get_draft(db, draft_id, user)
+    f = form.get("file")
+    if not getattr(f, "filename", None):
+        return JSONResponse({"errors": ["No file was sent"]}, status_code=422)
+    data = await f.read()
+    if len(data) > MAX_FILE_BYTES:
+        return JSONResponse({"errors": [f"{f.filename} is over 10 MB"]}, status_code=422)
+    docs = list(d.get("documents") or [])
+    if len(docs) >= MAX_FILES:
+        return JSONResponse({"errors": [f"A draft can keep at most {MAX_FILES} files"]}, status_code=422)
+    docs.append({"name": f.filename[:255], "mime": (f.content_type or "").lower(), "size": len(data),
+                 "data": base64.b64encode(data).decode()})
+    try:
+        db.from_(TABLE).update({"documents": docs, "updated_at": _now()}).eq("id", draft_id).execute()
+    except Exception:
+        logger.exception("AP drafts: adding a file failed")
+        return JSONResponse({"errors": [f"{f.filename} could not be saved: try again"]}, status_code=503)
+    return JSONResponse({"ok": True, "files": len(docs)})
 
 
 @router.get("/api/ap/drafts/{draft_id}/files/{index}")
