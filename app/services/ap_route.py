@@ -17,7 +17,11 @@ The Finance Approval step goes to everyone on that list for the entity; the
 first to act decides, and the other links are withdrawn. A route with no
 reviewer named (recurring bills and requests from before the reviewer could
 be picked) sends the Reviewer step the same way, to the whole reviewer list. Nobody approves their own
-request, and nobody takes two steps on one request.
+request, and nobody takes two steps on one request — except that when the
+Finance Approval list has nobody else left, whoever took an earlier step
+(e.g. the 1st Approver) may give Finance Approval too (Praphulla, 28 Dec
+2026: Ali's HSSB PR, Finance list Ali and Dato Thiru, Thiru 1st Approver).
+The preparer never approves their own request.
 
 The chosen route is stored on the request (approval_route). Requests from
 before routes existed have none and finish on the old reviewer / final flow.
@@ -139,8 +143,12 @@ def involved(route: dict, preparer_email: str) -> list:
 
 def step_pool(rows: list, entity: str, route: dict, step: str, preparer_email: str) -> list:
     """Who gets the link for a Reviewer or Finance step: everyone on that list
-    for the entity except the preparer and whoever took another step."""
-    return [_person(p) for p in eligible(rows, entity, step, involved(route, preparer_email))]
+    for the entity except the preparer and whoever took another step. For
+    Finance, if that leaves nobody, everyone on the list but the preparer."""
+    pool = eligible(rows, entity, step, involved(route, preparer_email))
+    if not pool and step == FINANCE:
+        pool = eligible(rows, entity, step, [preparer_email])
+    return [_person(p) for p in pool]
 
 
 def finance_pool(rows: list, entity: str, route: dict, preparer_email: str) -> list:
