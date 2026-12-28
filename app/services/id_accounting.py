@@ -198,6 +198,11 @@ ID_NONTAX_DEDUCTION_TYPES: dict = {
     "laptop repair": "other_receivable",
     "salary overpayment": "accrued_salaries",  # last month's overpayment → Accrued Salaries and Wages
     "other": "salary_ctc",                     # e.g. lost card → Salary CTC - <client>
+    # 28 Dec 2026: PPh 21 under-deducted in earlier months and recovered from
+    # the consultant in this payroll is tax owed to DJP → Income Tax Payable - PPH21.
+    "pph21": "pph21",
+    "under deducted pph21": "pph21",
+    "pph21 under deduction": "pph21",
 }
 
 

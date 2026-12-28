@@ -288,7 +288,7 @@ def parse_id_bank_transfer(text: str) -> dict:
     return out
 
 
-_ID_KIND_RE = re.compile(r"([A-Za-z][A-Za-z /&()'-]*?)\s*[:=]\s*(?:Rp\.?\s*)?(\d[\d.,]*)")
+_ID_KIND_RE = re.compile(r"([A-Za-z][A-Za-z0-9 /&()'-]*?)\s*[:=]\s*(?:Rp\.?\s*)?(\d[\d.,]*)")
 
 
 def _id_amount(text: str) -> float:

@@ -1290,3 +1290,55 @@ def test_pay_by_hand_list_is_read_from_the_environment(monkeypatch):
     monkeypatch.setenv("MANDIRI_PAY_BY_HAND", "{not json")
     with pytest.raises(ValueError, match="not valid JSON"):
         bf._pay_by_hand("202612", "x")
+
+
+def test_pph21_under_deduction_kind_credits_pph21_payable():
+    """28 Dec 2026: PPh 21 under-deducted earlier and recovered in this payroll
+    is a Non-Taxable Deduction kind that credits Income Tax Payable - PPH21."""
+    from app.services.parser import parse_id_deduction_kinds
+    for kind in ("Under deducted PPh21", "PPh21 under deduction", "PPh21"):
+        assert parse_id_deduction_kinds(kind, "", 294_625) == ({"pph21": 294_625}, "")
+    split, problem = parse_id_deduction_kinds("", "Under deducted PPh21: 294,625", 294_625)
+    assert (split, problem) == ({"pph21": 294_625}, "")
+    emp = {"name": "Ana", "costCentre": "SUBEX", "grossSalary": 1_000_000, "pph21": 50_000,
+           "nonTaxableDeduction": 20_000, "nonTaxableDeductions": {"pph21": 20_000},
+           "netSalary": 930_000, "ctcHexa": 1_000_000}
+    from app.services import id_accounting
+    lines, _neg, problem = id_accounting.id_person_lines(emp)
+    assert problem is None
+    pph = [a for k, a, _l in lines if k == "pph21"]
+    assert sorted(pph) == [-50_000, -20_000]                # both credit Income Tax Payable - PPH21
+
+
+def test_usd_salaries_get_their_own_mandiri_bulk_file(monkeypatch, entities):
+    """28 Dec 2026: USD payees go in a separate Kopra file, debited from
+    Bank_Mandiri_USD, In-House, in USD — once its account number is set."""
+    monkeypatch.setenv("MANDIRI_USD_DEBIT_ACCOUNT", "1240012343658")
+    import copy
+    entities = copy.deepcopy(entities)
+    usd_accts = iter(["1240009929739", "1240009922874"])     # the sample's own are 14 digits
+    for e in entities:
+        for p in e["employees"]:
+            if p.get("payCurrency") == "USD":
+                p["bankAccountNumber"] = next(usd_accts)
+    db = _DB()
+    kase = _case(entities, payment_date="2026-10-01")
+    asyncio.run(bf.get_bank_file_generator("ID")(kase, db, "tester"))
+    cd = db.updates[-1]["check_data"]
+    assert cd["crosscheck"]["ok"], cd["crosscheck"]
+    assert cd["manualPayments"] == []
+    head, recs = _mandiri_records(base64.b64decode(cd["bankTxt"]["data"]))
+    assert {r[2] for r in recs} == {"IDR"}
+    assert cd["bankTxtUsd"]["name"] == "PTHIT_Mandiri_Bulk_USD_01102026.xlsx"
+    head, recs = _mandiri_records(base64.b64decode(cd["bankTxtUsd"]["data"]))
+    assert head == (20261001, "1240012343658")
+    by_name = {r[4]: r for r in recs}
+    assert set(by_name) == {"Bikash Example", "Reshma Example"}
+    assert by_name["Bikash Example"][:3] == ["In-House", by_name["Bikash Example"][1], "USD"]
+    assert by_name["Bikash Example"][3] == round(3000 - 578 - 60 - 120000 / FX, 2)
+    wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(db.updates[-1]["bank_file_data"])))
+    assert wb.sheetnames == ["Mandiri Upload (IDR)", "Mandiri Upload (USD)", "Manual Payments"]
+
+    monkeypatch.setenv("MANDIRI_USD_DEBIT_ACCOUNT", "1240007373641")   # the IDR account: refused
+    with pytest.raises(ValueError, match="3658"):
+        asyncio.run(bf.get_bank_file_generator("ID")(kase, _DB(), "tester"))
