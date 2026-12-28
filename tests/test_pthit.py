@@ -1370,3 +1370,22 @@ def test_deduction_kind_read_from_a_note_cell():
     assert kinds("", "", 100, ["Ok", "Rounding"])[0] == {}
     assert kinds("", "", 100, [note, "Travel to site"])[0] == {}             # two kinds: not guessed
     assert kinds("Travel", "", 100, [note]) == ({"travel": 100}, "")       # the Type column wins
+
+
+def test_pph21_catch_up_borne_by_company_is_expensed():
+    """28 Dec 2026: tax borne by the company and the Net Transfer not reduced
+    by the PPh 21 catch-up → DR Salary CTC / CR PPh 21 payable for it."""
+    from app.services import id_accounting
+    base = {"name": "Usep", "costCentre": "SUBEX", "grossSalary": 1_000_000, "pph21": 50_000,
+            "bpjsTkEmployee": 20_000, "nonTaxableDeduction": 30_000, "nonTaxableDeductions": {"pph21": 30_000},
+            "netSalary": 930_000, "remarks": "Monthly Tax & BPJS will be borne by company"}
+    lines, _c, problem = id_accounting.id_person_lines(base)
+    assert problem is None
+    assert [a for k, a, _l in lines if k.startswith("expense:")] == [1_030_000]
+    assert sorted(a for k, a, _l in lines if k == "pph21") == [-50_000, -30_000]
+    assert round(sum(a for _k, a, _l in lines), 2) == 0
+    # Tax borne by the employee (only BPJS by the company): still held.
+    emp = {**base, "remarks": "Monthly Tax will be borne by employee but BPJS borne by company"}
+    assert "Net Transfer differs" in id_accounting.id_person_lines(emp)[2]
+    # A net that is off by anything else is still held.
+    assert "Net Transfer differs" in id_accounting.id_person_lines({**base, "netSalary": 920_000})[2]

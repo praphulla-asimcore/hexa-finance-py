@@ -426,6 +426,10 @@ def _nontax_credits(emp: dict, total: float) -> list:
     return out
 
 
+# "Monthly Tax & BPJS will be borne by company" — not "Tax … by employee but BPJS borne by company".
+_TAX_BORNE_BY_COMPANY = re.compile(r"\btax\b(?:\s*(?:&|and)\s*bpjs)?\s+(?:will\s+)?(?:be\s+)?borne\s+by\s+(?:the\s+)?company", re.I)
+
+
 def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     """Signed lines for one person: [(account key, amount, label)], debit > 0,
     credit < 0. Returns (lines, negative net refundable from the person, problem)."""
@@ -462,6 +466,15 @@ def id_person_lines(emp: dict) -> tuple[list, float, str | None]:
     # USD rows: net is the cent-rounded USD amount converted, so up to half a
     # US cent at the MoF rate of rounding sits between it and the parts.
     tolerance = max(0.05, 0.006 * float(emp.get("fxRate") or 1))
+    # Praphulla, 28 Dec 2026: PPh 21 under-deducted earlier, for a consultant
+    # whose tax is borne by the company, is not taken from their pay (the Net
+    # Transfer leaves it in): PTHIT bears it — DR Salary CTC / CR Income Tax
+    # Payable - PPH21. Only when the row says so and the net shows exactly that.
+    borne = _r2((emp.get("nonTaxableDeductions") or {}).get("pph21"))
+    if (abs(diff) > tolerance and borne > 0 and abs(diff + borne) <= tolerance
+            and _TAX_BORNE_BY_COMPANY.search(str(emp.get("remarks") or ""))):
+        diff = _r2(diff + borne)
+        cost = _r2(cost + borne)
     if abs(diff) > tolerance:
         return [], 0.0, f"{name}: Net Transfer differs from the row's own figures by {diff:,.2f}"
     cost = _r2(cost - diff)            # sub-rupiah rounding between the file's figures
