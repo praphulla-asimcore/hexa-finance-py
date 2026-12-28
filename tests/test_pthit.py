@@ -1342,3 +1342,17 @@ def test_usd_salaries_get_their_own_mandiri_bulk_file(monkeypatch, entities):
     monkeypatch.setenv("MANDIRI_USD_DEBIT_ACCOUNT", "1240007373641")   # the IDR account: refused
     with pytest.raises(ValueError, match="3658"):
         asyncio.run(bf.get_bank_file_generator("ID")(kase, _DB(), "tester"))
+
+
+def test_sighting_table_shows_usd_payees_in_usd():
+    """28 Dec 2026: Step 2 shows a USD payee's salary-advice USD figures
+    (and the Rp equivalent), not only Rp."""
+    emp = {"employeeId": "Z1", "name": "Bikash", "costCentre": "SUBEX", "payCurrency": "USD", "fxRate": 18430.0,
+           "grossSalary": 55_290_000.0, "netSalary": 47_537_973.4, "payNet": 2579.38, "ctcHexa": 58_114_296.0}
+    idr = {"employeeId": "I1", "name": "Ika", "costCentre": "SUBEX", "grossSalary": 1_000_000.0,
+           "netSalary": 900_000.0, "ctcHexa": 1_100_000.0}
+    ct = pc._csi_table({"parsed_data": {"entities": [{"sheetName": "S", "employees": [emp, idr]}]}}, {}, [])
+    usd, plain = ct["rows"]
+    assert (usd["usd"], usd["usdGross"], usd["usdNet"], usd["usdCtc"]) == (True, 3000.0, 2579.38, 3153.24)
+    assert "usd" not in plain
+    assert (ct["totals"]["usdNet"], ct["totals"]["usdCount"], ct["totals"]["net"]) == (2579.38, 1, 48_437_973.4)

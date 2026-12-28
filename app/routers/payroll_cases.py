@@ -544,6 +544,15 @@ def _csi_table(kase: dict, sighting_map: dict, consultant_docs: list) -> dict:
                 "status": status, "by": (sr or {}).get("sighted_by") or "",
                 "at": str((sr or {}).get("sighted_at") or "")[:16].replace("T", " "),
             }
+            # USD-paid (PTHIT): show the salary advice's own USD figures too —
+            # every amount in the case is IDR at the file's MoF rate (28 Dec 2026).
+            fx = f(emp.get("fxRate"))
+            if (emp.get("payCurrency") or "").upper() == "USD" and fx > 0:
+                row.update(usd=True, fx=fx, usdGross=round(row["gross"] / fx, 2),
+                           usdNet=round(f(emp.get("payNet")) or row["net"] / fx, 2),
+                           usdCtc=round(row["ctc"] / fx, 2))
+                totals["usdNet"] = round(totals.get("usdNet", 0.0) + row["usdNet"], 2)
+                totals["usdCount"] = totals.get("usdCount", 0) + 1
             rows.append(row)
             for k in ("gross", "net", "ctc", "billing"):
                 totals[k] += row[k]
