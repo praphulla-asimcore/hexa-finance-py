@@ -38,30 +38,43 @@ def _zoho_base() -> str:
     return f"https://www.zohoapis.{ZOHO_DOMAIN}/books/v3"
 
 
+# Zoho's plain chart-of-accounts list is not complete: for Hexa Nepal it
+# returned 186 accounts and "no more pages" while the expense class alone has
+# over 200 (Client Meals – Reimbursable was missing, 28 Dec 2026). So the list
+# is read once per account class, every page, and merged with the plain list.
+ACCOUNT_CLASSES = ("AccountType.Asset", "AccountType.Liability", "AccountType.Equity",
+                   "AccountType.Income", "AccountType.Expense")
+
+
 async def fetch_accounts(org_id: str) -> list[dict]:
+    """Every active account in the org: [{id, name, type, code}]."""
     token = await get_access_token()
-    accounts = []
-    page = 1
+    seen, accounts = set(), []
     async with httpx.AsyncClient(timeout=30) as client:
-        while True:
-            resp = await client.get(
-                f"{_zoho_base()}/chartofaccounts",
-                headers={"Authorization": f"Zoho-oauthtoken {token}"},
-                params={"organization_id": org_id, "per_page": 200, "page": page},
-            )
-            data = resp.json()
-            if data.get("code") != 0:
-                raise RuntimeError(f"Zoho accounts error [{data.get('code')}]: {data.get('message')}")
-            for a in data.get("chartofaccounts", []):
-                accounts.append({
-                    "id":   a["account_id"],
-                    "name": a["account_name"],
-                    "type": a["account_type"],
-                    "code": a.get("account_code", ""),
-                })
-            if not data.get("page_context", {}).get("has_more_page"):
-                break
-            page += 1
+        for filter_by in (None,) + ACCOUNT_CLASSES:
+            page = 1
+            while True:
+                params = {"organization_id": org_id, "per_page": 200, "page": page}
+                if filter_by:
+                    params["filter_by"] = filter_by
+                resp = await client.get(f"{_zoho_base()}/chartofaccounts",
+                                        headers={"Authorization": f"Zoho-oauthtoken {token}"}, params=params)
+                data = resp.json()
+                if data.get("code") != 0:
+                    raise RuntimeError(f"Zoho accounts error [{data.get('code')}]: {data.get('message')}")
+                for a in data.get("chartofaccounts", []):
+                    if a["account_id"] in seen or a.get("is_active") is False:
+                        continue
+                    seen.add(a["account_id"])
+                    accounts.append({
+                        "id":   a["account_id"],
+                        "name": a["account_name"],
+                        "type": a["account_type"],
+                        "code": a.get("account_code", ""),
+                    })
+                if not data.get("page_context", {}).get("has_more_page") or page >= 50:
+                    break
+                page += 1
     return accounts
 
 
