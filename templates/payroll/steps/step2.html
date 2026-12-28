@@ -46,7 +46,7 @@
     <div class="csi-sum">
       <div><span>Consultants</span><strong>{{ tot.count }}</strong></div>
       <div><span>Gross salary</span><strong>{{ fmt_rm(tot.gross) }}</strong></div>
-      <div><span>Net salary (to bank)</span><strong>{{ fmt_rm(tot.net) }}</strong></div>
+      <div><span>Net salary (to bank)</span><strong>{{ fmt_rm(tot.net) }}</strong>{% if tot.usdCount %}<small style="display:block;color:#64748b;font-size:12px;margin-top:2px">{% if tot.usdCount == tot.count %}paid as{% else %}incl.{% endif %} USD {{ "{:,.2f}".format(tot.usdNet) }} ({{ tot.usdCount }} USD payee{{ 's' if tot.usdCount != 1 }}, shown in Rp at the MoF rate)</small>{% endif %}</div>
       <div><span>Total CTC</span><strong>{{ fmt_rm(tot.ctc) }}</strong></div>
       {% if tot.billing %}<div><span>Client billing</span><strong>{{ fmt_rm(tot.billing) }}</strong></div>{% endif %}
     </div>
@@ -94,9 +94,15 @@
             <td class="csi-who"><div class="csi-name" title="{{ r.name }}">{{ r.name }}</div><div class="csi-sub">{{ r.id }}{% if r.category %} · {{ r.category }}{% endif %}</div></td>
             <td class="csi-client"><div title="{{ r.client }}">{{ r.client or '—' }}</div>{% if r.clientType %}<span class="csi-tag">{{ r.clientType }}</span>{% endif %}</td>
             {% if multi_ent %}<td>{{ r.entity or '—' }}</td>{% endif %}
+            {% if r.usd %}
+            <td class="r">USD {{ "{:,.2f}".format(r.usdGross) }}<div class="csi-sub">Rp {{ "{:,.2f}".format(r.gross) }}</div></td>
+            <td class="r csi-strong">USD {{ "{:,.2f}".format(r.usdNet) }}<div class="csi-sub" title="At the MoF rate {{ '{:,.2f}'.format(r.fx) }}">Rp {{ "{:,.2f}".format(r.net) }}</div></td>
+            <td class="r">USD {{ "{:,.2f}".format(r.usdCtc) }}<div class="csi-sub">Rp {{ "{:,.2f}".format(r.ctc) }}</div></td>
+            {% else %}
             <td class="r">{{ "{:,.2f}".format(r.gross) }}</td>
             <td class="r csi-strong">{{ "{:,.2f}".format(r.net) }}</td>
             <td class="r">{{ "{:,.2f}".format(r.ctc) }}</td>
+            {% endif %}
             <td class="c">{% if r.bank %}<span class="csi-ok">✓</span>{% else %}<span class="csi-bad" title="No bank account on file">✗</span>{% endif %}</td>
             <td>{% if r.missingDocs %}<span class="csi-bad" title="Required by the client profile">Needs {{ r.missingDocs|join(', ') }}</span>
                 {% elif r.docCount %}<span class="csi-ok">{{ r.docCount }}</span>{% else %}<span class="csi-muted">—</span>{% endif %}</td>
@@ -109,7 +115,7 @@
           <tfoot><tr>
             <td></td><td colspan="{{ 3 if multi_ent else 2 }}">Total · {{ tot.count }} consultants</td>
             <td class="r">{{ "{:,.2f}".format(tot.gross) }}</td>
-            <td class="r">{{ "{:,.2f}".format(tot.net) }}</td>
+            <td class="r">{{ "{:,.2f}".format(tot.net) }}{% if tot.usdCount %}<div class="csi-sub">USD {{ "{:,.2f}".format(tot.usdNet) }} paid in USD</div>{% endif %}</td>
             <td class="r">{{ "{:,.2f}".format(tot.ctc) }}</td>
             <td colspan="3"></td>
           </tr></tfoot>
