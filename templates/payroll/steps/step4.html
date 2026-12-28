@@ -199,7 +199,11 @@
     <button class="btn btn-secondary" disabled title="Blocked by a failed control" style="opacity:.45;cursor:not-allowed">⬇ {{ 'RCGEN2 Macro Workbook (.xlsm)' if bank_format == 'RCGEN_MY' else 'Payment Workbook (.xlsx)' }}</button>
     {% else %}
     {% if bank_txt and bank_txt.data %}
-    <a href="/cases/{{ kase.id }}/bank-file-txt" class="btn btn-primary">⬇ {{ 'Maybank PH RCMS File (.txt)' if bank_format == 'RCMS_PH' else ('CB Bank Upload File (.xls)' if bank_format == 'CBB_MM' else ('Mandiri Bulk Upload File (.xlsx)' if bank_format == 'MANDIRI_ID' else ('Bulk Upload File (.xlsx)' if bank_format == 'NP_BULK' else 'Bank Upload File (.txt)'))) }}</a>
+    <a href="/cases/{{ kase.id }}/bank-file-txt" class="btn btn-primary">⬇ {{ 'Maybank PH RCMS File (.txt)' if bank_format == 'RCMS_PH' else ('CB Bank Upload File (.xls)' if bank_format == 'CBB_MM' else ('Mandiri Bulk Upload File — IDR (.xlsx)' if bank_format == 'MANDIRI_ID' else ('Bulk Upload File (.xlsx)' if bank_format == 'NP_BULK' else 'Bank Upload File (.txt)'))) }}</a>
+    {% endif %}
+    {% set bank_txt_usd = (kase.check_data or {}).get('bankTxtUsd') %}
+    {% if bank_txt_usd and bank_txt_usd.data %}
+    <a href="/cases/{{ kase.id }}/bank-file-txt?ccy=usd" class="btn btn-primary">⬇ Mandiri Bulk Upload File — USD (.xlsx)</a>
     {% endif %}
     {% if kase.bank_file_data %}
     <a href="/cases/{{ kase.id }}/bank-file-xlsx" class="btn {{ 'btn-primary' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'btn-secondary' }}">⬇ {{ 'RCGEN2 Macro Workbook (.xlsm)' if bank_format == 'RCGEN_MY' else ('Payment List (.xlsx)' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'Payment Workbook (.xlsx)') }}</a>

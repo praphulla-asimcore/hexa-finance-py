@@ -1188,9 +1188,20 @@ MANDIRI_FIRST_RECORD_ROW = 19
 MANDIRI_MAX_RECORDS = 20000                      # template is laid out to row 20018
 # Bank_Mandiri_IDR (Zoho ACC-1000A, xxxx3641), as on finance's filled sample.
 MANDIRI_IDR_DEBIT_ACCOUNT = "1240007373641"
-# Bank_Mandiri_USD (Zoho ACC-1000B, xxxx3658): full number not on file yet,
-# so USD payees stay on the manual list until it is set.
+# Bank_Mandiri_USD (Zoho ACC-1000B, xxxx3658). Praphulla, 28 Dec 2026: USD
+# salaries get their own Kopra bulk file, debited from this account, In-House
+# to Bank Mandiri USD accounts only (Online transfers are IDR-only). Until the
+# full number is set — here or in the Vercel env var MANDIRI_USD_DEBIT_ACCOUNT
+# — USD payees stay on the manual list.
 MANDIRI_USD_DEBIT_ACCOUNT = ""
+
+
+def _usd_debit_account() -> str:
+    acct = re.sub(r"\D", "", os.environ.get("MANDIRI_USD_DEBIT_ACCOUNT", "") or MANDIRI_USD_DEBIT_ACCOUNT)
+    if acct and (len(acct) != MANDIRI_ACCOUNT_LEN or not acct.endswith("3658")):
+        raise ValueError(f"MANDIRI_USD_DEBIT_ACCOUNT must be Bank_Mandiri_USD's {MANDIRI_ACCOUNT_LEN}-digit "
+                         "number (ending 3658) — fix it in Vercel before generating the bank file")
+    return acct
 MANDIRI_ACCOUNT_LEN = 13                         # every Bank Mandiri account
 BCA_ACCOUNT_LEN = 10                             # every BCA account (Kopra rejected 9-digit ones, Dec 2026)
 # Kopra's Online (real-time) transfer limit: Dec 2026 upload passed Online
@@ -1455,7 +1466,8 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
     for p in sel["payees"]:
         p["accountNumber"], p["accountNote"] = fix_mandiri_account(p["bankName"], p["accountNumber"])
 
-    upload, manual = [], []
+    usd_debit = _usd_debit_account()
+    upload, usd_upload, manual = [], [], []
     for p in sel["payees"]:
         ccy = p.get("payCurrency") or "IDR"
         if ccy not in ("IDR", "USD"):
@@ -1473,10 +1485,12 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
             reason = "Account number is masked or not all digits — check the finance profile"
         elif sent_code and not is_mandiri and sent_code not in MANDIRI_CODES:
             reason = f"Bank code {sent_code} is not on Mandiri's list of bank codes — pay by hand"
-        elif ccy == "USD" and not MANDIRI_USD_DEBIT_ACCOUNT:
+        elif ccy == "USD" and not usd_debit:
             reason = "USD payee — pay from Bank_Mandiri_USD (USD debit account not set up for bulk upload)"
         elif ccy == "USD" and not is_mandiri:
-            reason = f"USD to a non-Mandiri account ({p['bankName']}) — pay by hand"
+            reason = f"USD to a non-Mandiri account ({p['bankName']}) — Kopra pays USD In-House only; pay by hand"
+        elif ccy == "USD" and p.get("bankCurrency") not in (None, "", "USD"):
+            reason = f"USD salary to a {p['bankCurrency']} account — pay by hand"
         elif is_mandiri and len(p["accountNumber"]) != MANDIRI_ACCOUNT_LEN:
             reason = (f"Bank Mandiri account has {len(p['accountNumber'])} digits, not {MANDIRI_ACCOUNT_LEN}"
                       " — correct it in the pay file")
@@ -1495,6 +1509,8 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
             reason = ""
         if reason:
             manual.append({**p, "reason": reason + (f" — USD {p['payAmount']:,.2f}" if ccy == "USD" else "")})
+        elif ccy == "USD":
+            usd_upload.append({**p, "method": "In-House", "bankCode": ""})
         else:
             upload.append({**p, "method": "In-House" if is_mandiri else "Online", "bankCode": code})
 
@@ -1503,6 +1519,11 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
                     "bankCode": p["bankCode"], "remark": remark_for(p)} for p in upload]
     file_name = f"PTHIT_Mandiri_Bulk_IDR_{dy}{mo}{yr}.xlsx"
     mandiri = build_mandiri_bulk_xlsx(upload_rows, pay_date, MANDIRI_IDR_DEBIT_ACCOUNT) if upload else None
+    usd_rows = [{"method": "In-House", "accountNumber": p["accountNumber"], "currency": "USD",
+                 "amount": round(p["payAmount"], 2), "name": _mandiri_name(p["payeeName"] or p["name"]),
+                 "bankCode": "", "remark": remark_for(p)} for p in usd_upload]
+    usd_file_name = f"PTHIT_Mandiri_Bulk_USD_{dy}{mo}{yr}.xlsx"
+    mandiri_usd = build_mandiri_bulk_xlsx(usd_rows, pay_date, usd_debit) if usd_upload else None
 
     xlsx = _payment_workbook([
         ("Mandiri Upload (IDR)",
@@ -1515,6 +1536,16 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
          [[n, p["payeeName"], p["employeeId"], p["costCentre"], p["bankName"], p["accountNumber"],
            round(p["payAmount"], 2), p["method"], p["bankCode"], p.get("accountNote") or ""]
           for n, p in enumerate(upload, 1)]),
+        *([("Mandiri Upload (USD)",
+            [["BANK MANDIRI MCM BULK TRANSFER (Indonesia) — USD"], ["Entity", kase.get("entity", "")],
+             ["Transfer date", pay_date], ["Debit account", f"{usd_debit} (Bank_Mandiri_USD)"],
+             ["Case", kase.get("reference", "")], ["Upload file", usd_file_name],
+             ["Total (USD)", round(sum(r["amount"] for r in usd_rows), 2)]],
+            ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount (USD)",
+             "Transfer Method", "Bank Code", "Note"],
+            [[n, p["payeeName"], p["employeeId"], p["costCentre"], p["bankName"], p["accountNumber"],
+              round(p["payAmount"], 2), "In-House", "", p.get("accountNote") or ""]
+             for n, p in enumerate(usd_upload, 1)])] if usd_upload else []),
         ("Manual Payments", [["Pay these by hand — USD payees from Bank_Mandiri_USD, IDR from Bank_Mandiri_IDR."]],
          ["No.", "Consultant", "Employee ID", "Client", "Bank", "Account No.", "Amount", "Currency",
           "Account Holder", "Reason"],
@@ -1524,27 +1555,33 @@ async def generate_and_store_bank_files_id(kase: dict, db, triggered_by: str) ->
     ])
     crosscheck = _reconcile_payment_file(
         xlsx, [{"accountNumber": p["accountNumber"], "amount": p["payAmount"]} for p in sel["payees"]],
-        [("Mandiri Upload (IDR)", 6, 7), ("Manual Payments", 6, 7)])
+        [("Mandiri Upload (IDR)", 6, 7), *([("Mandiri Upload (USD)", 6, 7)] if usd_upload else []),
+         ("Manual Payments", 6, 7)])
 
     issues = []
-    accts = [p["accountNumber"] for p in upload]
+    accts = [p["accountNumber"] for p in upload + usd_upload]
     dupes = sorted({a for a in accts if accts.count(a) > 1})
     if dupes:
         issues.append({"level": "critical", "code": "DUPLICATE_ACCOUNT",
                        "message": f"Same account on more than one Mandiri record: {', '.join(dupes)}"})
-    if mandiri is not None:
+    for label, data, rows_, debit in (("IDR", mandiri, upload_rows, MANDIRI_IDR_DEBIT_ACCOUNT),
+                                      ("USD", mandiri_usd, usd_rows, usd_debit)):
+        if data is None:
+            continue
         try:
-            issues += _validate_mandiri_bulk_xlsx(mandiri, upload_rows, pay_date, MANDIRI_IDR_DEBIT_ACCOUNT)
+            issues += _validate_mandiri_bulk_xlsx(data, rows_, pay_date, debit)
         except Exception as e:
             issues.append({"level": "critical", "code": "XLSX_UNREADABLE",
-                           "message": f"Mandiri upload file could not be re-read: {str(e)[:120]}"})
+                           "message": f"Mandiri {label} upload file could not be re-read: {str(e)[:120]}"})
     if issues:
         crosscheck = {**crosscheck, "ok": False, "issues": (crosscheck.get("issues") or []) + issues,
                       "summary": "Bank file does NOT pass validation"}
     bank_txt = ({"name": file_name, "runNumber": None, "format": "MANDIRI_ID",
                  "data": base64.b64encode(mandiri).decode()} if mandiri else None)
+    bank_txt_usd = ({"name": usd_file_name, "runNumber": None, "format": "MANDIRI_ID",
+                     "data": base64.b64encode(mandiri_usd).decode()} if mandiri_usd else None)
     return await _store_payment_file(
-        kase, db, triggered_by, bank_format="MANDIRI_ID",
+        kase, db, triggered_by, bank_format="MANDIRI_ID", bank_txt_usd=bank_txt_usd,
         xlsx_name=f"PTHIT_Payment_Workbook_{kase['reference']}_{dy}{mo}{yr}.xlsx", xlsx_bytes=xlsx,
         sel=sel, manual=manual, crosscheck=crosscheck, bank_txt=bank_txt)
 
@@ -1962,7 +1999,7 @@ def _reconcile_payment_file(xlsx_bytes: bytes, expected: list, file_sheets: list
 
 async def _store_payment_file(kase: dict, db, triggered_by: str, *, bank_format: str, xlsx_name: str,
                               xlsx_bytes: bytes, sel: dict, manual: list, crosscheck: dict,
-                              bank_txt: dict | None) -> dict:
+                              bank_txt: dict | None, bank_txt_usd: dict | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     payable = sel["payees"]
     existing_check = dict(kase.get("check_data") or {})
@@ -1977,6 +2014,7 @@ async def _store_payment_file(kase: dict, db, triggered_by: str, *, bank_format:
         "manualPayments":      manual,
         "crosscheck":          crosscheck,
         "bankTxt":             bank_txt,
+        "bankTxtUsd":          bank_txt_usd,
         "bankTxtError":        None,
     })
     breakdown = {"missingDocs": len(sel["excludedMissing"]), "noFavouriteCode": 0,

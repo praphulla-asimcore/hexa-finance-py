@@ -5465,12 +5465,13 @@ async def download_bank_xlsx(case_id: str, request: Request):
 
 
 @router.get("/cases/{case_id}/bank-file-txt")
-async def download_bank_txt(case_id: str, request: Request):
+async def download_bank_txt(case_id: str, request: Request, ccy: str = ""):
+    """The bank upload file; ?ccy=usd gives PTHIT's separate USD Kopra file."""
     get_current_user(request)
     db = get_db()
     resp = db.from_("payroll_cases").select("check_data").eq("id", case_id).single().execute()
     kase = resp.data
-    bank_txt = ((kase or {}).get("check_data") or {}).get("bankTxt")
+    bank_txt = ((kase or {}).get("check_data") or {}).get("bankTxtUsd" if ccy.lower() == "usd" else "bankTxt")
     if not bank_txt or not bank_txt.get("data"):
         raise HTTPException(404, "TXT file not available. Re-generate the bank file once the running-number counter is set up.")
     gate = _bank_gate(kase or {})
