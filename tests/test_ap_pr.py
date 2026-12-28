@@ -12,6 +12,7 @@ from app.routers import ap as ap_router
 from app.routers import ap_pr as pr_router
 from app.services import ap as bills
 from app.services import ap_pr as rules
+from app.services import ap_route as route_rules
 
 from test_ap import ACCOUNTS, VENDORS, _client, env  # noqa: F401  (env is a fixture)
 
@@ -460,3 +461,31 @@ def test_pr_pdf_shows_where_each_decision_was_made(penv):
     assert "IP address" in text
     for ip in ("203.0.113.7", "198.51.100.23", "192.0.2.44"):
         assert text.count(ip) >= 2, ip            # in the approvals table and in the audit trail
+
+
+def test_first_approver_also_gives_finance_approval_when_nobody_else_is_left(penv):
+    """28 Dec 2026: the Finance list is only the preparer and the 1st
+    Approver (Ali raises an HSSB PR, Finance list Ali and Dato Thiru, Thiru
+    1st Approver). The PR goes through: Thiru takes Finance too. The
+    preparer never approves their own request."""
+    rows = penv["db"].tables["ap_approvers"]
+    rows[:] = [r for r in rows if r["step"] != "finance"]
+    rows += [{"id": "fn7", "entity": "*", "step": "finance", "name": "U1", "email": "u1@x.com", "active": True},
+             {"id": "fn8", "entity": "*", "step": "finance", "name": "Adam Approver", "email": "adam@x.com", "active": True}]
+    r = _raise_pr(_client(), approver_id="ap1")                       # u1 raises it, Adam is the 1st Approver
+    assert r.status_code == 200, r.text
+    assert route_rules.step_pool(rows, "HCSSB", {"steps": route_rules.FULL_ROUTE,
+                                                 route_rules.APPROVER: {"name": "Adam Approver", "email": "adam@x.com"}},
+                                 route_rules.FINANCE, "u1@x.com") == [{"name": "Adam Approver", "email": "adam@x.com"}]
+    _approve_pr(penv)
+    fin = [t for t in penv["db"].tables["ap_pr_approval_tokens"] if t["approver_role"] == "finance"]
+    assert [t["approver_email"] for t in fin] == ["adam@x.com"]
+    # with someone else on the list, the 1st Approver doesn't take Finance as well
+    rows.append({"id": "fn9", "entity": "*", "step": "finance", "name": "Fiona Finance", "email": "fiona@x.com", "active": True})
+    assert route_rules.step_pool(rows, "HCSSB", {"steps": route_rules.FULL_ROUTE,
+                                                 route_rules.APPROVER: {"name": "Adam Approver", "email": "adam@x.com"}},
+                                 route_rules.FINANCE, "u1@x.com") == [{"name": "Fiona Finance", "email": "fiona@x.com"}]
+    # the preparer alone on the list: still refused
+    rows[:] = [r for r in rows if r["id"] not in ("fn8", "fn9")]
+    r = _raise_pr(_client(), approver_id="ap1")
+    assert r.status_code == 422 and "No finance approver" in r.json()["errors"][0]
