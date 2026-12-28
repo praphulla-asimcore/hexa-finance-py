@@ -15,7 +15,7 @@
       {% elif bank_format == 'NP_BULK' %}HNPL bulk salary upload file (Nepal IPS banks, paid from Cash at Bank - SCB) plus a manual-payment list for anyone whose bank isn't recognised, generated on check approval.
       {% elif bank_format == 'MANUAL' %}Payment list for manual bank payment, generated on check approval (no bulk-upload template on file for this entity).
       {% elif bank_format == 'MANUAL_ID' %}PTHIT payment list — IDR payees from Bank_Mandiri_IDR, USD payees from Bank_Mandiri_USD — generated on check approval (no Bank Mandiri bulk-upload template on file yet).
-      {% elif bank_format == 'MANDIRI_ID' %}Bank Mandiri MCM bulk-transfer file for IDR payees (debited from Bank_Mandiri_IDR), plus a manual-payment list for USD payees and anyone whose bank details didn't pass, generated on check approval.
+      {% elif bank_format == 'MANDIRI_ID' %}Bank Mandiri MCM bulk-transfer files — IDR payees debited from Bank_Mandiri_IDR, and USD payees in a separate USD file debited from Bank_Mandiri_USD (once its account number is set) — plus a manual-payment list for anyone whose bank details didn't pass, generated on check approval.
       {% else %}The official Maybank RCGEN2 macro workbook is pre-filled on check approval.{% endif %} SHA-256 hash recorded.</p>
   </div>
 
@@ -144,20 +144,22 @@
     {% elif bank_format == 'NP_BULK' %}Bank file ready — upload the HNPL bulk .xlsx to the bank, and pay the manual list by hand.
     {% elif bank_format == 'MANUAL' %}Payment list ready — pay each consultant from the entity's bank account.
     {% elif bank_format == 'MANUAL_ID' %}Payment list ready — pay the IDR sheet from Bank_Mandiri_IDR and the USD sheet from Bank_Mandiri_USD.
-    {% elif bank_format == 'MANDIRI_ID' %}Bank file ready — upload the Mandiri bulk .xlsx in Mandiri MCM (Bulk Transfer), and pay the manual list by hand.
+    {% elif bank_format == 'MANDIRI_ID' %}Bank file ready — upload the Mandiri bulk .xlsx in Mandiri MCM (Bulk Transfer){% if (kase.check_data or {}).get('bankTxtUsd') %} — the IDR and the USD file separately{% endif %} — and pay the manual list by hand.
     {% else %}Bank file ready — download the workbook, generate the TXT, then upload the TXT to Maybank CMS.{% endif %}
   </div>
   {% endif %}
   {% if manual_payments %}
   <div class="pf-flags-card" style="margin:12px 0;background:#F8FAFC;border-left:4px solid #64748b">
+    {% set usd_manual = manual_payments | selectattr('payCurrency', 'equalto', 'USD') | list %}
+    {% set local_manual = manual_payments | rejectattr('payCurrency', 'equalto', 'USD') | list %}
     <div class="pf-flags-header" style="color:#334155">{{ manual_payments|length }} consultant(s) to pay manually —
-      {{ currency_prefix }}{{ '{:,.2f}'.format(manual_payments | sum(attribute='amount')) }}</div>
+      {% if local_manual %}{{ currency_prefix }}{{ '{:,.2f}'.format(local_manual | sum(attribute='amount')) }}{% endif %}{% if local_manual and usd_manual %} + {% endif %}{% if usd_manual %}USD {{ '{:,.2f}'.format(usd_manual | sum(attribute='payAmount')) }}{% endif %}</div>
     {% for m in manual_payments %}
     <div class="pf-flag-row"><span class="pf-flag-code">MANUAL</span>
       <span><strong>{{ m.payeeName }}</strong> — {{ m.bankName or 'bank not given' }} {{ m.accountNumber }} —
-        {{ currency_prefix }}{{ '{:,.2f}'.format(m.amount) }}{% if bank_format in ['RCMS_PH', 'CBB_MM', 'NP_BULK', 'MANUAL_ID', 'MANDIRI_ID'] %} <em style="color:#64748b">({{ m.reason }})</em>{% endif %}</span></div>
+        {% if m.payCurrency == 'USD' %}USD {{ '{:,.2f}'.format(m.payAmount) }}{% else %}{{ currency_prefix }}{{ '{:,.2f}'.format(m.amount) }}{% endif %}{% if bank_format in ['RCMS_PH', 'CBB_MM', 'NP_BULK', 'MANUAL_ID', 'MANDIRI_ID'] %} <em style="color:#64748b">({{ m.reason }})</em>{% endif %}</span></div>
     {% endfor %}
-    <div style="font-size:12px;color:#475569;margin-top:8px">Listed on the workbook's {% if bank_format == 'MANUAL_ID' %}<em>IDR Payments</em> / <em>USD Payments</em> sheets (USD amounts shown here at their IDR equivalent){% elif bank_format == 'MANDIRI_ID' %}<em>Manual Payments</em> sheet, in each payee's pay currency (USD amounts shown here at their IDR equivalent){% else %}<em>Manual Payments</em> sheet{% endif %}. These are included in the Zoho payment entries once payment is approved.</div>
+    <div style="font-size:12px;color:#475569;margin-top:8px">Listed on the workbook's {% if bank_format == 'MANUAL_ID' %}<em>IDR Payments</em> / <em>USD Payments</em> sheets{% elif bank_format == 'MANDIRI_ID' %}<em>Manual Payments</em> sheet, in each payee's pay currency{% else %}<em>Manual Payments</em> sheet{% endif %}. These are included in the Zoho payment entries once payment is approved.</div>
   </div>
   {% endif %}
   {% if bank_format == 'RCGEN_MY' %}
