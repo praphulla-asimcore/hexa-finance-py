@@ -305,7 +305,27 @@ def _id_amount(text: str) -> float:
         return 0.0
 
 
-def parse_id_deduction_kinds(type_cell: str, remarks: str, total: float) -> tuple[dict, str]:
+# Kinds a note cell may name (finance, 28 Dec 2026: the reason is often only in
+# an unheaded note column, e.g. BI "Under deducted PPh21 in Jan & Feb26,
+# deducted in Dec26 payroll"). The catch-all "other" is never read from a note.
+_NOTE_SKIP_KINDS = {"other"}
+
+
+def _kind_from_notes(notes) -> str | None:
+    """The one kind the row's note cells name (a cell that starts with a kind,
+    longest kind first); None if none, or if the notes name different kinds."""
+    from app.services.id_accounting import ID_NONTAX_DEDUCTION_TYPES
+    names = sorted((k for k in ID_NONTAX_DEDUCTION_TYPES if k not in _NOTE_SKIP_KINDS), key=len, reverse=True)
+    found = set()
+    for note in notes or ():
+        n = " ".join(re.sub(r"[^a-z0-9]+", " ", str(note or "").lower()).split())
+        hit = next((k for k in names if n == k or n.startswith(k + " ")), None)
+        if hit:
+            found.add(ID_NONTAX_DEDUCTION_TYPES[hit])
+    return found.pop() if len(found) == 1 else None
+
+
+def parse_id_deduction_kinds(type_cell: str, remarks: str, total: float, notes=()) -> tuple[dict, str]:
     """The kind of a Non-Taxable Deduction → ({account kind: amount}, problem).
     Read from the 'Non-Taxable Deduction Type' column ('Travel', or
     'Travel: 400,000; Laptop rental: 250,000'), else from 'Kind: amount' in
@@ -329,6 +349,10 @@ def parse_id_deduction_kinds(type_cell: str, remarks: str, total: float) -> tupl
         split[key] = round(split.get(key, 0.0) + a, 2)
     if split and abs(sum(split.values()) - total) <= 0.005:
         return split, ""
+    if not pairs:   # nothing in Type or Remarks: a note cell naming one kind covers it all
+        key = _kind_from_notes(notes)
+        if key:
+            return {key: round(total, 2)}, ""
     kinds = ", ".join(sorted({k.title() for k in ID_NONTAX_DEDUCTION_TYPES}))
     if unknown and not split:
         why = f"kind {', '.join(repr(u) for u in unknown)} is not on finance's list"
@@ -389,11 +413,16 @@ def _parse_employee_id(row, cols: dict, fx: float = 1.0, pay_currency: str = "ID
     id_number = txt("idNumber")
     npwp = txt("npwp")
     bank = parse_id_bank_transfer(txt("bankTransfer"))
+    mapped = set()
+    for v in cols.values():
+        mapped.update(v if isinstance(v, list) else [v])
+    notes = [c for i, c in enumerate(row) if i not in mapped and isinstance(c, str) and c.strip()]
     kinds, kind_problem = parse_id_deduction_kinds(txt("nonTaxableDeductionType"), txt("remarks"),
-                                                   idr["nonTaxableDeduction"])
+                                                   idr["nonTaxableDeduction"], notes)
     if fx != 1.0 and kinds:   # amounts written in the cell are the sheet's currency
         kinds = {k: round(v * fx, 2) for k, v in kinds.items()}
-        kinds[max(kinds, key=kinds.get)] += round(idr["nonTaxableDeduction"] - sum(kinds.values()), 2)
+        top = max(kinds, key=kinds.get)
+        kinds[top] = round(kinds[top] + idr["nonTaxableDeduction"] - sum(kinds.values()), 2)
     return {
         "employeeId":    id_number or (npwp if any(ch.isdigit() for ch in npwp) else "") or name,
         "name":          name,
