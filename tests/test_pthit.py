@@ -1356,3 +1356,17 @@ def test_sighting_table_shows_usd_payees_in_usd():
     assert (usd["usd"], usd["usdGross"], usd["usdNet"], usd["usdCtc"]) == (True, 3000.0, 2579.38, 3153.24)
     assert "usd" not in plain
     assert (ct["totals"]["usdNet"], ct["totals"]["usdCount"], ct["totals"]["net"]) == (2579.38, 1, 48_437_973.4)
+
+
+def test_deduction_kind_read_from_a_note_cell():
+    """28 Dec 2026: with nothing in Type or Remarks, a note cell in the row
+    that names one kind (e.g. BI 'Under deducted PPh21 in Jan & Feb26...')
+    gives the kind. 'Other' is never read from a note; two kinds → held."""
+    from app.services.parser import parse_id_deduction_kinds as kinds
+    note = "Under deducted PPh21 in Jan & Feb26, deducted in Dec26 payroll"
+    assert kinds("", "Monthly Tax will be borne by employee", 362_843, ["Ok", "Insurance", note]) == ({"pph21": 362_843}, "")
+    assert kinds("", "", 100, ["Laptop rental for Dec"]) == ({"laptop": 100}, "")
+    assert kinds("", "", 100, ["Other costs"])[0] == {}                     # the catch-all is not read from notes
+    assert kinds("", "", 100, ["Ok", "Rounding"])[0] == {}
+    assert kinds("", "", 100, [note, "Travel to site"])[0] == {}             # two kinds: not guessed
+    assert kinds("Travel", "", 100, [note]) == ({"travel": 100}, "")       # the Type column wins
