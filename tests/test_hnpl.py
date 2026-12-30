@@ -489,3 +489,30 @@ def test_final_approver_email_without_a_reviewer(monkeypatch):
     email.email_check_approval("praphulla@hexamatics.com", "Praphulla Subedi", "Final Approver",
                                {**kase, "check_reviewer_name": "Ikhram Merican"}, "https://a", "https://r")
     assert "Ikhram Merican</b> has reviewed and approved" in sent["html"]
+
+
+@pytest.mark.parametrize("header", ["Advance Pay Deduction", "Advance deduction", "Salary Advance Recovery",
+                                    "ADVANCE  PAY  DEDUCTION", "Advance"])
+def test_advance_read_under_other_wordings_credits_employee_advance(header):
+    # A file whose advance column isn't spelled "Advance Pay deduction" left the
+    # journal short by exactly the advance (CANNOT_ACCRUE).
+    head = [header if h == "Advance Pay deduction" else h for h in FINAL_HEAD]
+    row = [None] * len(head)
+    for name, v in [("Employee", "Hari Example"), ("EIN", 1001), ("Branch", "Hexamatics"),
+                    ("Basic Salary", 86000), ("SSF Contribution", 14000), ("Gross Income", 100000),
+                    (header, 5000), ("SSF Deduction", 23100), ("TDS", 3000),
+                    ("Total Deduction", 31100), ("Net Salary", 68900)]:
+        row[head.index(name)] = v
+    emp = parse_excel_buffer(_xlsx([("Sheet1", [head, row, [None] * len(head)])]), "NP")[0]["employees"][0]
+    assert emp["advanceDeduction"] == 5000
+    lines, problem = npa.np_journal_lines(emp, internal=True)
+    assert problem is None
+    assert ("advance", "credit", 5000) in [(k, dc, a) for k, dc, a, _l in lines]
+
+
+def test_bare_advance_before_gross_is_not_taken_as_a_deduction():
+    from app.services.parser import _np_advance_columns
+    cols = {"Basic Salary": 0, "Advance": 1, "Gross Income": 2, "Net Salary": 3}
+    assert _np_advance_columns(cols) == []
+    cols = {"Basic Salary": 0, "Gross Income": 1, "Advance": 2, "Net Salary": 3}
+    assert _np_advance_columns(cols) == ["Advance"]

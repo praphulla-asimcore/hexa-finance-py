@@ -521,6 +521,46 @@ def _np_sides(row, col_map, name) -> tuple[float, float]:
     return earn, dedn
 
 
+# HNPL advance recovered from pay → CR Employee Advance. The template says
+# "Advance Pay deduction", but files carry other wordings and cases ("Advance
+# Pay Deduction", "Advance Deduction", "Salary Advance", …); an unread advance
+# left the journal short by exactly the advance (CANNOT_ACCRUE, 2026-12-30).
+_NP_ADVANCE_NAMES = ("advance pay deduction", "advance deduction", "advance salary deduction",
+                     "salary advance deduction", "advance recovery", "advance recovered")
+# Bare names could equally be an advance PAID (an earning), so they count only
+# on the deductions side of the sheet: to the right of Gross Income.
+_NP_ADVANCE_BARE = ("salary advance", "advance salary", "employee advance", "staff advance",
+                    "advance pay", "advance")
+
+
+def _np_norm(name) -> str:
+    return re.sub(r"[^a-z]+", " ", str(name).lower()).strip()
+
+
+def _np_advance_columns(col_map) -> list:
+    """The header that holds the advance deduction: a known deduction wording,
+    else any header naming an advance with a deduction or recovery, else a bare
+    advance name placed after Gross Income."""
+    by_norm = {}
+    for name in col_map:
+        if "#" not in str(name):
+            by_norm.setdefault(_np_norm(name), name)
+    for wanted in _NP_ADVANCE_NAMES:
+        if wanted in by_norm:
+            return [by_norm[wanted]]
+    loose = [name for norm, name in by_norm.items()
+             if "advance" in norm and ("deduct" in norm or "recover" in norm)]
+    if loose:
+        return loose[:1]
+    gross_idx = col_map.get(by_norm.get("gross income", ""), None)
+    if gross_idx is not None:
+        for wanted in _NP_ADVANCE_BARE:
+            name = by_norm.get(wanted)
+            if name is not None and col_map[name] > gross_idx:
+                return [name]
+    return []
+
+
 def _parse_employee_np(row, col_map) -> dict | None:
     """Parse one CSI employee row against Nepal's payroll register format
     (mapped from Nepal_CSI_Sample.xlsx, 2026-08-03 — SBC/Time Energy/GW
@@ -587,7 +627,7 @@ def _parse_employee_np(row, col_map) -> dict | None:
         "travelAllowance":    _get(row, col_map, "Travel Allowance"),
         "educationAllowance": _get(row, col_map, "Education Allowance"),
         "taxAdjustment":      _get(row, col_map, "Tax adjustment deduction"),
-        "advanceDeduction":   _get(row, col_map, "Advance Pay deduction"),
+        "advanceDeduction":   _get(row, col_map, *_np_advance_columns(col_map)),
         "unpaidLeave":        _get(row, col_map, "Unpaid Leave"),
         "absences":           _get(row, col_map, "Absences"),
         "salaryDeduction":    _get(row, col_map, "Salary Deduction"),
