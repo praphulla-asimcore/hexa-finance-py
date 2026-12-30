@@ -160,9 +160,53 @@
   </div>
 
   {% else %}
+  {% if kase.status == 'uploaded' and kase.type == 'PAYROLL' and staff_rows %}
+  <div class="pf-detail-card" id="staff-confirm">
+    <div class="pf-detail-card-title" style="display:flex;align-items:center;gap:10px">
+      Confirm staff to be paid this month
+      <span style="font-weight:400;font-size:12px;color:#64748b">{{ staff_progress.marked }}/{{ staff_progress.total }} marked · {{ staff_progress.paid }} paid · {{ staff_progress.missing }} not paid</span>
+      {% if staff_progress.marked < staff_progress.total %}
+      <button class="btn btn-secondary btn-sm" style="margin-left:auto"
+          hx-post="/cases/{{ kase.id }}/staff-confirm-all" hx-target="#case-detail-inner" hx-swap="innerHTML"
+          hx-confirm="Mark everyone not yet marked as Paid?">✓ Confirm all remaining</button>
+      {% endif %}
+    </div>
+    <p style="font-size:12px;color:#64748b;margin:4px 0 10px">“Not paid this month” leaves the person out of the bank file only; they stay in the accrual. Remarks are shown to the reviewer and approver.</p>
+    <div style="overflow-x:auto">
+    <table class="pf-table" style="width:100%;font-size:13px">
+      <thead><tr><th>Emp ID</th><th>Name</th><th style="text-align:right">Net</th><th>Status</th><th style="min-width:220px">Remarks</th><th></th></tr></thead>
+      <tbody>
+      {% for r in staff_rows %}
+      <tr style="{{ 'background:#fef2f2' if r.status == 'missing' else ('background:#f0fdf4' if r.status == 'paid' else '') }}">
+        <td>{{ r.employeeId }}</td>
+        <td>{{ r.name }}</td>
+        <td style="text-align:right">{{ fmt_rm(r.net) }}</td>
+        <td>{% if r.status == 'paid' %}<span style="color:#15803d;font-weight:600">✓ Paid</span>{% elif r.status == 'missing' %}<span style="color:#b91c1c;font-weight:600">✗ Not paid</span>{% else %}<span style="color:#94a3b8">—</span>{% endif %}
+          {% if r.by %}<div style="font-size:11px;color:#94a3b8">{{ r.by }}</div>{% endif %}</td>
+        <td colspan="2">
+          <form style="display:flex;gap:6px;align-items:center" hx-post="/cases/{{ kase.id }}/staff-confirm"
+                hx-target="#case-detail-inner" hx-swap="innerHTML">
+            <input type="hidden" name="employee_id" value="{{ r.employeeId }}">
+            <input type="text" name="remarks" value="{{ r.remarks }}" maxlength="500" placeholder="Remarks (required if not paid)"
+                   style="flex:1;min-width:180px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:12px">
+            <button class="btn btn-primary btn-sm" name="status" value="paid" type="submit">✓ Paid</button>
+            <button class="btn btn-secondary btn-sm" name="status" value="missing" type="submit" style="color:#b91c1c">✗ Not paid</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </div>
+  {% endif %}
   {% if kase.status == 'uploaded' %}
   <div class="pf-action-zone">
     <p class="pf-action-desc">Generate the check file to validate consultant counts, payroll totals, and statutory breakdown.</p>
+    {% if kase.type == 'PAYROLL' and staff_rows and not staff_progress.complete %}
+    <button class="btn btn-primary" disabled style="opacity:.45;cursor:not-allowed" title="Mark every person Paid or Not paid first">Generate Check File</button>
+    <p style="font-size:12px;color:#b45309;margin-top:6px">Mark every person Paid or Not paid this month first ({{ staff_progress.total - staff_progress.marked }} left).</p>
+    {% else %}
     <button class="btn btn-primary"
         hx-post="/cases/{{ kase.id }}/gen-check"
         hx-target="#case-detail-inner"
@@ -171,6 +215,7 @@
       <span class="spinner htmx-indicator"></span>
       Generate Check File
     </button>
+    {% endif %}
   </div>
   {% endif %}
 

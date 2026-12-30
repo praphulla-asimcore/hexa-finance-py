@@ -3282,6 +3282,8 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
         entities = (kase.get("parsed_data") or {}).get("entities", [])
         total = _sightable_total(entities)
         sighting_progress = _sighting_progress(db, str(kase.get("id")), total)
+    staff_rows = _staff_rows(kase) if kase.get("type") == "PAYROLL" else []
+    staff_progress = _staff_progress(staff_rows)
     csi_table = (_csi_table(kase, sighting_map, consultant_docs)
                  if kase.get("status") == "documents_pending_review" else {"rows": [], "totals": {}})
     declaration_signed = any(l.get("event_type") == "FE_DECLARATION_SIGNED" for l in (logs or []))
@@ -3332,6 +3334,8 @@ def _case_detail_ctx(kase: dict, logs: list, selected_step: int | None = None, d
             excluded_consultants = _excluded_consultants(db, str(kase.get("id")), kase)
     case_currency = (kase.get("check_data") or {}).get("currency") or get_entity_currency(kase.get("entity", ""))
     return {
+        "staff_rows": staff_rows,
+        "staff_progress": staff_progress,
         "id_held": _id_held_rows(kase, logs),
         "accrual_stalled": _accrual_stalled(logs),
         "id_kinds": sorted({k.title() for k in ID_NONTAX_DEDUCTION_TYPES}),
@@ -3775,6 +3779,110 @@ async def step_panel(case_id: str, step_num: int, request: Request):
     return templates.TemplateResponse(request, tmpl, ctx)
 
 
+# ─── Step 2 (internal payroll): confirm each person is paid this month ───────
+# Praphulla, 2026-12-30: like the CSI sighting, but no documents. Each person
+# is confirmed (paid) or marked missing (not paid this month), with a remark
+# the reviewer and approver see. Missing leaves them out of the BANK FILE
+# only; they stay in the check totals and the accrual. Stored on the case in
+# parsed_data.staffConfirmations = {employeeId: {status, remarks, name, by, at}}.
+
+def _staff_rows(kase: dict) -> list:
+    conf = (kase.get("parsed_data") or {}).get("staffConfirmations") or {}
+    rows, seen = [], set()
+    for ent in (kase.get("parsed_data") or {}).get("entities", []):
+        for emp in ent.get("employees", []):
+            eid = str(emp.get("employeeId") or "").strip()
+            if not eid or eid in seen:
+                continue
+            seen.add(eid)
+            c = conf.get(eid) or {}
+            rows.append({"employeeId": eid, "name": emp.get("name") or eid, "entity": ent.get("sheetName", ""),
+                         "net": _round2(emp.get("netSalary") or 0), "status": c.get("status", ""),
+                         "remarks": c.get("remarks", ""), "by": c.get("by", ""), "at": c.get("at", "")})
+    return rows
+
+
+def _staff_progress(rows: list) -> dict:
+    paid = sum(1 for r in rows if r["status"] == "paid")
+    missing = sum(1 for r in rows if r["status"] == "missing")
+    return {"paid": paid, "missing": missing, "marked": paid + missing, "total": len(rows),
+            "complete": bool(rows) and paid + missing == len(rows)}
+
+
+def _staff_summary(kase: dict) -> dict:
+    """For check_data: the counts, everyone not paid, and every remark."""
+    rows = _staff_rows(kase)
+    return {**_staff_progress(rows),
+            "rows": [{k: r[k] for k in ("employeeId", "name", "status", "remarks", "by")}
+                     for r in rows if r["status"] == "missing" or r["remarks"]]}
+
+
+def _staff_not_paid(kase: dict) -> set:
+    conf = (kase.get("parsed_data") or {}).get("staffConfirmations") or {}
+    return {eid for eid, c in conf.items() if (c or {}).get("status") == "missing"}
+
+
+def _bank_kase(kase: dict) -> dict:
+    """The case as the bank file sees it: internal staff marked missing are
+    left out (they are still accrued)."""
+    if kase.get("type") != "PAYROLL":
+        return kase
+    out_ids = _staff_not_paid(kase)
+    if not out_ids:
+        return kase
+    pd = kase.get("parsed_data") or {}
+    ents = [{**ent, "employees": [e for e in ent.get("employees", [])
+                                  if str(e.get("employeeId") or "").strip() not in out_ids]}
+            for ent in pd.get("entities", [])]
+    return {**kase, "parsed_data": {**pd, "entities": [e for e in ents if e["employees"]]}}
+
+
+async def _set_staff_status(case_id: str, request: Request, updates: dict) -> HTMLResponse:
+    """updates = {employeeId: (status, remarks)}."""
+    user = get_current_user(request)
+    db = get_db()
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data
+    if not kase:
+        return HTMLResponse('<div class="error-msg">Case not found.</div>')
+    if kase.get("type") != "PAYROLL" or kase.get("status") != "uploaded":
+        return await _refresh_detail(case_id, db, request, user, _get_active_step(kase.get("status", "")))
+    known = {r["employeeId"]: r for r in _staff_rows(kase)}
+    by = user.get("name") or user.get("email") or "unknown"
+    pd = dict(kase.get("parsed_data") or {})
+    conf = dict(pd.get("staffConfirmations") or {})
+    now = _now()
+    for eid, (status, remarks) in updates.items():
+        if eid not in known or status not in ("paid", "missing"):
+            continue
+        conf[eid] = {"status": status, "remarks": (remarks or "").strip()[:500],
+                     "name": known[eid]["name"], "by": by, "at": now}
+        await _audit_log(db, case_id, "STAFF_CONFIRMED_PAID" if status == "paid" else "STAFF_NOT_PAID",
+                         by, user.get("id"), _get_ip(request),
+                         {"employeeId": eid, "name": known[eid]["name"], "remarks": conf[eid]["remarks"]})
+    pd["staffConfirmations"] = conf
+    db.from_("payroll_cases").update({"parsed_data": pd}).eq("id", case_id).execute()
+    return await _refresh_detail(case_id, db, request, user, 2)
+
+
+@router.post("/cases/{case_id}/staff-confirm")
+async def staff_confirm(case_id: str, request: Request, employee_id: str = Form(...),
+                        status: str = Form(...), remarks: str = Form("")):
+    if status == "missing" and not remarks.strip():
+        return HTMLResponse('<div class="error-msg">Give a reason in Remarks when marking someone '
+                            'as not paid this month.</div>')
+    return await _set_staff_status(case_id, request, {employee_id.strip(): (status, remarks)})
+
+
+@router.post("/cases/{case_id}/staff-confirm-all")
+async def staff_confirm_all(case_id: str, request: Request):
+    """Confirm (paid) everyone not marked yet; marked people are left as they are."""
+    db = get_db()
+    kase = db.from_("payroll_cases").select("*").eq("id", case_id).single().execute().data or {}
+    rows = _staff_rows(kase)
+    return await _set_staff_status(case_id, request,
+                                   {r["employeeId"]: ("paid", r["remarks"]) for r in rows if not r["status"]})
+
+
 # ─── Step 2: Generate check ───────────────────────────────────────────────────
 
 @router.post("/cases/{case_id}/gen-check")
@@ -3790,6 +3898,9 @@ async def gen_check(case_id: str, request: Request):
 
     case_type = kase.get("type", "CSI")
     entities  = (kase.get("parsed_data") or {}).get("entities", [])
+    if case_type == "PAYROLL" and not _staff_progress(_staff_rows(kase))["complete"]:
+        return HTMLResponse('<div class="error-msg">Confirm every person first: mark each one '
+                            '<b>Paid</b> or <b>Not paid this month</b> (with a remark).</div>')
 
     # consultant_master/overrides/HexaFlow directory power the id-conflict /
     # consultant-match flags for CSI — NOT Airtable, which is deprecated (the
@@ -3816,6 +3927,8 @@ async def gen_check(case_id: str, request: Request):
         else _build_check_data(entities, airtable_list, case_id=case_id, db=db,
                                currency=get_entity_currency(kase.get("entity", "")), country=get_entity_country(kase.get("entity", "")))
     )
+    if case_type == "PAYROLL":
+        check_data["staffConfirmations"] = _staff_summary(kase)
     now = _now()
     db.from_("payroll_cases").update({
         "status": "check_generated", "check_data": check_data, "check_generated_at": now,
@@ -5470,10 +5583,10 @@ async def email_approve(token: str, action: str = "approve"):
     bank_msg = "Log in to generate the bank upload file (Step 4)."
     try:
         if kase.get("type") == "PAYROLL" and get_entity_country(kase.get("entity", "")) != "NP":
-            result = await generate_and_store_bank_files_payroll(fresh_kase, db, tok["approver_name"])
+            result = await generate_and_store_bank_files_payroll(_bank_kase(fresh_kase), db, tok["approver_name"])
             bank_msg = f"Payroll bank files auto-generated ({result['matched']}/{result['total']} employees with bank accounts). Log in to download and proceed to Step 5."
         else:
-            result = await get_bank_file_generator(get_entity_country(kase.get("entity", "")))(fresh_kase, db, tok["approver_name"])
+            result = await get_bank_file_generator(get_entity_country(kase.get("entity", "")))(_bank_kase(fresh_kase), db, tok["approver_name"])
             bank_msg = f"Bank upload files have been auto-generated ({result['matched']}/{result['total']} consultants matched from Airtable). Log in to download and proceed to Step 5."
         await _audit_log(db, kase["id"], "BANK_FILE_AUTO_GENERATED", tok["approver_name"], None, None, {
             "xlsxName": result["xlsxName"], "matched": result["matched"], "total": result["total"],
@@ -5609,9 +5722,9 @@ async def gen_bank_file(case_id: str, request: Request):
     try:
         triggered_by = user.get("name") or user.get("email", "")
         if kase.get("type") == "PAYROLL" and get_entity_country(kase.get("entity", "")) != "NP":
-            await generate_and_store_bank_files_payroll(kase, db, triggered_by)
+            await generate_and_store_bank_files_payroll(_bank_kase(kase), db, triggered_by)
         else:
-            await get_bank_file_generator(get_entity_country(kase.get("entity", "")))(kase, db, triggered_by)
+            await get_bank_file_generator(get_entity_country(kase.get("entity", "")))(_bank_kase(kase), db, triggered_by)
     except Exception as e:
         return HTMLResponse(f'<div class="error-msg">Bank file error: {str(e)}</div>')
 

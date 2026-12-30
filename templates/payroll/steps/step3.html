@@ -27,6 +27,30 @@
     <p class="pf-panel-sub">Send for approval to trigger accrual posting. Reviewer → final approver chain.</p>
   </div>
 
+  {# ── Internal payroll: staff confirmation (who is paid this month, remarks) ── #}
+  {% set sc = check.staffConfirmations if check else None %}
+  {% if sc %}
+  <div class="pf-detail-card" style="margin-bottom:16px">
+    <div class="pf-detail-card-title">Staff confirmation — {{ sc.paid }} paid · {{ sc.missing }} not paid this month</div>
+    {% if sc.rows %}
+    <table class="pf-table" style="width:100%;font-size:12px">
+      <thead><tr><th>Emp ID</th><th>Name</th><th>Status</th><th>Remarks</th><th>By</th></tr></thead>
+      <tbody>
+      {% for r in sc.rows %}
+      <tr style="{{ 'background:#fef2f2' if r.status == 'missing' else '' }}">
+        <td>{{ r.employeeId }}</td><td>{{ r.name }}</td>
+        <td>{{ '✗ Not paid (left out of the bank file)' if r.status == 'missing' else '✓ Paid' }}</td>
+        <td>{{ r.remarks or '—' }}</td><td>{{ r.by }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div style="font-size:12px;color:#64748b">Everyone confirmed to be paid; no remarks.</div>
+    {% endif %}
+  </div>
+  {% endif %}
+
   {# ── Exceptions carry-over from Step 2 ── #}
   {% if (check.flagCount or 0) > 0 %}
   <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:14px 16px;margin-bottom:16px">

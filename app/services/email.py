@@ -63,6 +63,11 @@ def send_invite(to: str, name: str, invite_url: str, role: str = "") -> None:
     """))
 
 
+def _esc(v) -> str:
+    import html
+    return html.escape(str(v if v is not None else ""))
+
+
 def email_check_approval(to: str, name: str, role: str, kase: dict, approve_url: str, reject_url: str) -> None:
     check = kase.get("check_data") or {}
     # Shadows the module-level MYR-only _fmt_rm for this function (and its
@@ -87,6 +92,29 @@ def email_check_approval(to: str, name: str, role: str, kase: dict, approve_url:
     } - {""}
     approved_emps = [e for e in all_employees if str(e.get("employeeId","")).strip() not in held_ids]
     held_emps     = [e for e in all_employees if str(e.get("employeeId","")).strip() in held_ids]
+    # Internal payroll: staff marked "not paid this month" (left out of the
+    # bank file, still accrued) and every remark, for the reviewer/approver.
+    staff = check.get("staffConfirmations") or {}
+    not_paid_ids = {str(r.get("employeeId")) for r in staff.get("rows") or [] if r.get("status") == "missing"}
+    not_paid_emps = [e for e in approved_emps if str(e.get("employeeId","")).strip() in not_paid_ids]
+    approved_emps = [e for e in approved_emps if str(e.get("employeeId","")).strip() not in not_paid_ids]
+    remark_rows = "".join(
+        f'<tr><td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-size:12px">{_esc(r.get("name"))}</td>'
+        f'<td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-size:12px;color:{"#b91c1c" if r.get("status") == "missing" else "#15803d"}">'
+        f'{"Not paid this month" if r.get("status") == "missing" else "Paid"}</td>'
+        f'<td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-size:12px">{_esc(r.get("remarks") or "—")}</td>'
+        f'<td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#64748b">{_esc(r.get("by"))}</td></tr>'
+        for r in staff.get("rows") or [])
+    staff_section = "" if not staff else (
+        f'<p style="font-size:12px;font-weight:700;color:#6366f1;text-transform:uppercase;margin:16px 0 6px">'
+        f'Staff confirmation — {staff.get("paid", 0)} paid · {staff.get("missing", 0)} not paid this month</p>'
+        + (f'<table style="width:100%;border-collapse:collapse;margin-bottom:16px"><thead><tr>'
+           f'<th style="text-align:left;font-size:11px;color:#64748b;padding:4px 8px">Name</th>'
+           f'<th style="text-align:left;font-size:11px;color:#64748b;padding:4px 8px">Status</th>'
+           f'<th style="text-align:left;font-size:11px;color:#64748b;padding:4px 8px">Remarks</th>'
+           f'<th style="text-align:left;font-size:11px;color:#64748b;padding:4px 8px">By</th></tr></thead>'
+           f'<tbody>{remark_rows}</tbody></table>' if remark_rows else
+           '<p style="font-size:12px;color:#64748b;margin:0 0 16px">Everyone confirmed to be paid; no remarks.</p>'))
 
     def _emp_table_rows(emps, bg_even="#fff", bg_odd="#f8fafc"):
         return "".join(f"""
@@ -184,12 +212,22 @@ def email_check_approval(to: str, name: str, role: str, kase: dict, approve_url:
 
         {flag_section}
 
+        {staff_section}
+
         <p style="font-size:12px;font-weight:700;color:#22c55e;text-transform:uppercase;margin:16px 0 6px">✓ Approved for Payment ({len(approved_emps)})</p>
         <div style="overflow-x:auto;margin-bottom:{"24px" if not held_emps else "16px"}">
           <table style="width:100%;border-collapse:collapse;font-size:12px">
             {_TABLE_HEAD}<tbody>{_emp_table_rows(approved_emps)}</tbody>{_table_foot(approved_emps)}
           </table>
         </div>
+        {"" if not not_paid_emps else f"""
+        <p style="font-size:12px;font-weight:700;color:#ef4444;text-transform:uppercase;margin:16px 0 6px">⏸ Not Paid This Month — left out of the bank file, still accrued ({len(not_paid_emps)})</p>
+        <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:4px;margin-bottom:16px;overflow-x:auto">
+          <table style="width:100%;border-collapse:collapse;font-size:12px">
+            {_TABLE_HEAD}<tbody>{_emp_table_rows(not_paid_emps, "#fff8f8", "#fff2f2")}</tbody>{_table_foot(not_paid_emps)}
+          </table>
+        </div>
+        """}
         {"" if not held_emps else f"""
         <p style="font-size:12px;font-weight:700;color:#ef4444;text-transform:uppercase;margin:16px 0 6px">⏸ Hold for Payment — Documents Incomplete ({len(held_emps)})</p>
         <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:4px;margin-bottom:24px;overflow-x:auto">
