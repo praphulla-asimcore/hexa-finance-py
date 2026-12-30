@@ -170,7 +170,7 @@ def email_check_approval(to: str, name: str, role: str, kase: dict, approve_url:
           {_row('Net Salary', _fmt_rm(check.get('netSalaryTotal')))}
           {_row('Total CTC (Hexa)', f'<strong style="font-size:15px;color:#111">{_fmt_rm(check.get("ctcTotal"))}</strong>')}
           {_row('Total Revenue (Billing)', _fmt_rm(check.get('totalRevenue') or check.get('totalBilling'))) if (check.get('totalRevenue') or check.get('totalBilling')) else ''}
-          {_row('Total Mgmt Fee', _fmt_rm(check.get('totalMgmtFee'))) if check.get('totalMgmtFee') else ''}
+          {_row('Total Mgmt Fee' + (' (Billing − CTC Client)' if check.get('mgmtFeeDerivedCount') else ''), _fmt_rm(check.get('totalMgmtFee'))) if check.get('totalMgmtFee') else ''}
           {_row('Total CTC (Client)', _fmt_rm(check.get('totalCtcClient'))) if check.get('totalCtcClient') is not None else ''}
           {_row('Total GP (Billing − CTC Client)', f'<strong style="color:#22c55e">{_fmt_rm(check.get("totalGP"))}</strong>') if check.get('totalGP') is not None else ''}
           {_row('GP Margin (Mgmt Fee / Billing)', f'<strong style="color:#22c55e">{check.get("gpMarginPct")}%</strong>') if check.get('gpMarginPct') is not None else ''}
@@ -277,7 +277,7 @@ def email_payment_approval(kase: dict, approve_url: str, reject_url: str, direct
           {_row('Total CTC (accrued)', f'<strong style="font-size:15px;color:#111">{_fmt_rm(check.get("ctcTotal"))}</strong>')}
           {_row('Total CTC (Client)', _fmt_rm(check.get('totalCtcClient'))) if check.get('totalCtcClient') is not None else ''}
           {_row('Total Billing', _fmt_rm(check.get('totalRevenue') or check.get('totalBilling'))) if (check.get('totalRevenue') or check.get('totalBilling')) else ''}
-          {_row('Total Mgmt Fee', _fmt_rm(check.get('totalMgmtFee'))) if check.get('totalMgmtFee') else ''}
+          {_row('Total Mgmt Fee' + (' (Billing − CTC Client)' if check.get('mgmtFeeDerivedCount') else ''), _fmt_rm(check.get('totalMgmtFee'))) if check.get('totalMgmtFee') else ''}
           {_row('Total GP (Billing − CTC Client)', f'<strong style="color:#22c55e">{_fmt_rm(check.get("totalGP"))}</strong>') if check.get('totalGP') is not None else ''}
           {_row('GP Margin (Mgmt Fee / Billing)', f'<strong style="color:#22c55e">{check.get("gpMarginPct")}%</strong>') if check.get('gpMarginPct') is not None else ''}
           {_row('Mark Up (Mgmt Fee / CTC Client)', f'<strong style="color:#22c55e">{check.get("markupPct")}%</strong>') if check.get('markupPct') is not None else ''}

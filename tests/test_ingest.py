@@ -626,3 +626,43 @@ def test_hci_run_as_hexaflow_sends_it(client, state):
     dr = sum(l["amount"] for l in lines if l["debit_or_credit"] == "debit")
     cr = sum(l["amount"] for l in lines if l["debit_or_credit"] == "credit")
     assert round(dr, 2) == round(cr, 2)
+
+
+def test_margin_uses_billing_less_ctc_client_when_no_fee_is_sent():
+    # HexaFlow sends billing and CTC Client but no mgmt fee → the margin read 0.0%.
+    from app.routers import payroll_cases as pc
+    emps = [{"employeeId": "A", "name": "A", "grossSalary": 10000.0, "netSalary": 8000.0,
+             "totalBilling": 12000.00, "ctcClient": 10000.00, "mgmtFee": 0},
+            {"employeeId": "B", "name": "B", "grossSalary": 5000.0, "netSalary": 4000.0,
+             "totalBilling": 6000.00, "ctcClient": 5000.00, "mgmtFee": 0}]
+    cd = pc._build_check_data([{"sheetName": "HCSSB", "employees": emps}])
+    assert cd["totalMgmtFee"] == cd["totalGP"] == 3000.0
+    assert cd["gpMarginPct"] == round(3000 / 18000 * 100, 2)
+    assert cd["markupPct"] == 20.0
+    assert cd["mgmtFeeDerivedCount"] == 2
+    # a fee that IS given is used as is
+    emps[0]["mgmtFee"] = 1500.0
+    cd = pc._build_check_data([{"sheetName": "HCSSB", "employees": emps}])
+    assert cd["totalMgmtFee"] == 2500.0 and cd["mgmtFeeDerivedCount"] == 1
+
+
+def test_resend_refreshes_only_the_margin_figures():
+    from app.routers import payroll_cases as pc
+
+    class _DB:
+        def __init__(self): self.updates = []
+        def from_(self, _t): return self
+        def update(self, p): self.updates.append(p); return self
+        def eq(self, *_a): return self
+        def execute(self): return None
+    emps = [{"employeeId": "A", "name": "A", "totalBilling": 12000.0, "ctcClient": 10000.0, "mgmtFee": 0}]
+    kase = {"id": "c1", "type": "CSI", "entity": "HCSSB",
+            "parsed_data": {"entities": [{"sheetName": "HCSSB", "employees": emps}]},
+            "check_data": {"gpMarginPct": 0.0, "markupPct": 0.0, "totalMgmtFee": None, "flagCount": 0,
+                           "flags": [], "netSalaryTotal": 8000.0}}
+    db = _DB()
+    out = pc._refresh_margin_figures(db, kase)
+    cd = out["check_data"]
+    assert (cd["gpMarginPct"], cd["markupPct"], cd["totalMgmtFee"]) == (16.67, 20.0, 2000.0)
+    assert cd["netSalaryTotal"] == 8000.0 and cd["flagCount"] == 0     # nothing else touched
+    assert db.updates == [{"check_data": cd}]
