@@ -21,7 +21,13 @@ What HexaFlow sends (Lohan, 2026-12-18):
   * Running totals (CPF_OW_SUBJECT, SG_TOTAL_WAGES, MM_TAXABLE_INCOME, …) are
     never sent.
 HexaFlow's line names (``CPF_EE``, ``PIT_ER``, …) are accepted as well.
-PH has no HexaFlow run yet; its codes are APEX's guess until one arrives.
+  * PH (HCI, first run 2026-12-30): ``SSS``, ``PHILHEALTH``, ``PAGIBIG``,
+    ``WITHHOLDING_TAX`` (= WHT), and three employer-cost lines that are not
+    statutory: ``THIRTEENTH_MONTH`` (13th month accrual → ``awsAccrual``,
+    Dr 13th Month Salary), ``LEAVE_ACCRUAL`` (→ ``leaveAccrual``, Dr APC/CC –
+    Leave Encashment), both Cr Accrued Consultant Salary; and ``HMO``
+    (→ ``hmoEmployee`` / ``hmoEmployer``, Dr Insurance Expense – Consultant
+    – APC/CC / Cr HMO Payable). Accounts chosen by Praphulla, 2026-12-30.
 
 Fail loud, never guess: a code APEX doesn't know for the country or an amount
 that isn't a number refuses the whole run (422), and so does a consultant
@@ -64,7 +70,11 @@ CODES: dict = {
         "SSS_EC": ("socsoEmployer", "socsoEmployer"), "EC": ("socsoEmployer", "socsoEmployer"),
         **_split("PHILHEALTH", "health"), **_split("PHIC", "health"),
         **_split("HDMF", "epf"), **_split("PAGIBIG", "epf"),
-        **_one("WHT", "mtd"),
+        **_one("WHT", "mtd"), **_one("WITHHOLDING_TAX", "mtd"),
+        # Not statutory — employer-cost accruals (see the module docstring).
+        **_one("THIRTEENTH_MONTH", "awsAccrual"), **_one("THIRTEENTH_MONTH_ACCRUAL", "awsAccrual"),
+        **_one("LEAVE_ACCRUAL", "leaveAccrual"),
+        **_split("HMO", "hmo"),
     },
 }
 

@@ -587,3 +587,42 @@ def test_malaysian_statutory_list_is_not_read(client, state):
     assert client.post("/api/apex/ingest", json=p, headers=_hdr()).status_code == 201
     alice = state.last_parsed["entities"][0]["employees"][0]
     assert (alice["epfEmployer"], alice["socsoEmployer"]) == (130.0, 17.0)
+
+
+def test_hci_run_as_hexaflow_sends_it(client, state):
+    # HCI's first HexaFlow run (2026-12-30): seven lines, all must be read.
+    p = make_hspl_payload([
+        {"code": "SSS", "employee": "1000.00", "employer": "2030.00"},
+        {"code": "PHILHEALTH", "employee": "1250.00", "employer": "1250.00"},
+        {"code": "PAGIBIG", "employee": "200.00", "employer": "200.00"},
+        {"code": "WITHHOLDING_TAX", "employee": "4500.00", "employer": "0.00"},
+        {"code": "THIRTEENTH_MONTH", "employee": "0.00", "employer": "4166.67"},
+        {"code": "LEAVE_ACCRUAL", "employee": "0.00", "employer": "1923.08"},
+        {"code": "HMO", "employee": "0.00", "employer": "1500.00"},
+    ], run_ref="HEXA-CSI:2026-12:EOM:HCI:test")
+    p["entity"] = "HCI"
+    r = client.post("/api/apex/ingest", json=p, headers=_hdr())
+    assert r.status_code == 201, r.json()
+    emp = state.last_parsed["entities"][0]["employees"][0]
+    assert (emp["socsoEmployee"], emp["socsoEmployer"], emp["mtd"]) == (1000.0, 2030.0, 4500.0)
+    assert (emp["awsAccrual"], emp["leaveAccrual"], emp["hmoEmployer"]) == (4166.67, 1923.08, 1500.0)
+
+    from app.config import ORGS
+    from app.routers import payroll_cases as pc
+    comps = dict(pc._csi_components(emp))
+    assert (comps["aws"], comps["leave"], comps["hmo"]) == (4166.67, 1923.08, 1500.0)
+    accts = pc._CSI_ACCOUNTS[ORGS["HCI"]["id"]]
+    lines, unmapped = pc._accrual_lines(pc._csi_components(emp), accts["cc"], accts["payable"],
+                                        accts["statutory"], {})
+    assert not unmapped
+    got = {}
+    for l in lines:
+        got[(l["account_id"], l["debit_or_credit"])] = round(got.get((l["account_id"], l["debit_or_credit"]), 0) + l["amount"], 2)
+    assert got[("2981447000002634720", "debit")] == 4166.67          # 13th Month Salary
+    assert got[("2981447000004015734", "debit")] == 1923.08          # CC - Leave Encashment
+    assert got[("2981447000004015774", "debit")] == 1500.0           # Insurance Expense - Consultant - CC
+    assert got[("2981447000001748185", "credit")] == 1500.0          # HMO Payable
+    assert got[("2981447000001597039", "credit")] == 4500.0          # PIT Payable
+    dr = sum(l["amount"] for l in lines if l["debit_or_credit"] == "debit")
+    cr = sum(l["amount"] for l in lines if l["debit_or_credit"] == "credit")
+    assert round(dr, 2) == round(cr, 2)
