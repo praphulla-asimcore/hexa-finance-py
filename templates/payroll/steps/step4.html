@@ -207,8 +207,9 @@
     {% if bank_txt_usd and bank_txt_usd.data %}
     <a href="/cases/{{ kase.id }}/bank-file-txt?ccy=usd" class="btn btn-primary">⬇ Mandiri Bulk Upload File — USD (.xlsx)</a>
     {% endif %}
+    {% set my_parts = (kase.check_data or {}).get('bankParts') or [] %}
     {% if kase.bank_file_data %}
-    <a href="/cases/{{ kase.id }}/bank-file-xlsx" class="btn {{ 'btn-primary' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'btn-secondary' }}">⬇ {{ 'RCGEN2 Macro Workbook (.xlsm)' if bank_format == 'RCGEN_MY' else ('Payment List (.xlsx)' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'Payment Workbook (.xlsx)') }}</a>
+    <a href="/cases/{{ kase.id }}/bank-file-xlsx" class="btn {{ 'btn-primary' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'btn-secondary' }}">⬇ {{ ('All payees — reference only (.xlsm)' if my_parts|length > 1 else 'RCGEN2 Macro Workbook (.xlsm)') if bank_format == 'RCGEN_MY' else ('Payment List (.xlsx)' if bank_format in ['MANUAL', 'MANUAL_ID'] else 'Payment Workbook (.xlsx)') }}</a>
     {% endif %}
     {% endif %}
     {% if can_regen %}
@@ -219,6 +220,21 @@
     </button>
     {% endif %}
   </div>
+  {% set bank_parts = (kase.check_data or {}).get('bankParts') or [] %}
+  {% if bank_parts and not bank_gate.blocked %}
+  <div class="pf-flags-card" style="margin-top:12px;background:#F8FAFC;border-left:4px solid #2563eb">
+    <div class="pf-flags-header" style="color:#1e3a8a">Maybank Staff Payroll — {{ bank_parts|length }} bulk file{{ 's' if bank_parts|length != 1 }} to upload (max RM 250,000 each)</div>
+    {% for p in bank_parts %}
+    <div class="pf-flag-row" style="align-items:center;gap:10px">
+      <span class="pf-flag-code">FILE {{ p.part }}</span>
+      <span style="flex:1">{{ p.count }} payee{{ 's' if p.count != 1 }} — <strong>RM {{ '{:,.2f}'.format(p.total) }}</strong></span>
+      {% if p.txt and p.txt.data %}<a class="btn btn-primary btn-sm" href="/cases/{{ kase.id }}/bank-file-part/{{ p.part }}">⬇ .txt (run #{{ p.txt.runNumber }})</a>{% endif %}
+      <a class="btn btn-secondary btn-sm" href="/cases/{{ kase.id }}/bank-file-part/{{ p.part }}?kind=xlsm">⬇ Workbook (.xlsm)</a>
+    </div>
+    {% endfor %}
+    <div style="font-size:12px;color:#475569;margin-top:8px">Upload each file separately in Maybank CMS under <strong>Staff Payroll</strong> — the same day is fine. Total RM {{ '{:,.2f}'.format(bank_parts | sum(attribute='total')) }}.{% if bank_parts|length > 1 %} The “All payees” workbook above is for reference only — don't upload it, it's over the limit as one batch.{% endif %}</div>
+  </div>
+  {% endif %}
   {% if kase.status in ['bank_uploaded','payment_approval_sent'] %}
   <div style="font-size:11px;color:#92400e;margin-top:6px">
     Regenerating now will reset this case back to Step 4 and require Steps 5-6 to be redone against the corrected file;

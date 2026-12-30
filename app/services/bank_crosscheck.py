@@ -36,9 +36,11 @@ def _cell(row: tuple, col_1based: int):
 def read_xlsm_payment_rows(xlsx_bytes: bytes) -> list[dict]:
     """Parse the actual payment rows back out of the generated workbook."""
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
-    ws = wb["Domestic Payments"]
     rows = []
-    for r in ws.iter_rows(min_row=5, values_only=True):
+    # Payroll is on 'Staff Payroll' since 29 Dec 2026 (older files: Domestic Payments).
+    sheet_rows = [r for name in ("Domestic Payments", "Staff Payroll") if name in wb.sheetnames
+                  for r in wb[name].iter_rows(min_row=5, values_only=True)]
+    for r in sheet_rows:
         amt_raw = _cell(r, _COL_AMT)
         acct_raw = _cell(r, _COL_ACCT)
         name1 = str(_cell(r, _COL_NAME1) or "").strip()

@@ -24,6 +24,17 @@ RCGEN_CLIENT_BATCH   = "MYMHEXA1D"               # Home!E6  — header field 3
 RCGEN_DEBIT_ACCOUNT  = "514123216966"            # Home!E7  — body field 15
 RCGEN_PROC_INDICATOR = "B"                       # DomPay!B3 — header field 5
 RCGEN_PRODUCT        = "Domestic Payments (MY)"  # DomPay!G2 — body field 3
+# Praphulla, 29 Dec 2026 (after the Malaysian bank cyberattacks, Maybank's
+# rules changed): salaries are uploaded under STAFF PAYROLL, not Domestic
+# Payments, and one bulk file may carry at most RM 250,000 — a bigger payroll
+# goes in several files (same day is fine). No per-line split. The RCGEN2
+# macro's Staff Payroll file is the Domestic Payments one with the product
+# "Staff Payroll" (StaffPay!G2), file name RCgen_Payment_SP_*, and no Email
+# 2-20 in the advice record (File_Single_StaffPayroll). AP vendor payments
+# stay on Domestic Payments.
+RCGEN_SP_SHEET       = "Staff Payroll"
+RCGEN_SP_PRODUCT     = "Staff Payroll"            # StaffPay!G2 — body field 3
+MY_BULK_FILE_CAP     = 250_000.00                 # RM per bulk file
 
 # TripleDES key/IV embedded in the RCGEN2 macro (Generate_encryptedMessage). The
 # header's encryption token is Base64(3DES-CBC-ZeroPad(filename_run_totalhash)).
@@ -351,10 +362,13 @@ def _dp_row_cells(b, value_date, mmyy, notify_emails, advice_fn=None) -> dict:
     return vals
 
 
-def _write_rcms_dp_row(ws, r, b, value_date, mmyy, notify_emails, advice_fn=None):
-    """Write a single beneficiary onto row ``r`` of a 'Domestic Payments' sheet."""
+def _write_rcms_dp_row(ws, r, b, value_date, mmyy, notify_emails, advice_fn=None, max_col=46):
+    """Write a single beneficiary onto row ``r`` of a 'Domestic Payments' (or
+    'Staff Payroll', max_col=27: no Email 2-20) sheet."""
     vals = _dp_row_cells(b, value_date, mmyy, notify_emails, advice_fn)
     for col, v in vals.items():
+        if col > max_col:
+            continue
         cell = ws.cell(row=r, column=col, value=v)
         if col in _RCMS_TEXT_COLS:
             cell.number_format = "@"
@@ -362,7 +376,8 @@ def _write_rcms_dp_row(ws, r, b, value_date, mmyy, notify_emails, advice_fn=None
             cell.number_format = "0.00"
 
 
-def _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails, advice_fn=None) -> bytes:
+def _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails, advice_fn=None,
+                        sheet: str = "Domestic Payments") -> bytes:
     """Load the official RCGEN2 macro workbook, clear the sample rows from the
     'Domestic Payments' sheet, and write our beneficiaries into it — preserving
     the VBA macro and every lookup sheet. The maker opens the returned .xlsm and
@@ -371,16 +386,20 @@ def _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails, advice_f
     Only beneficiaries with a bank account are written (the macro would reject a
     blank Credit Account Number), matching the rows that belong in the payment."""
     wb = openpyxl.load_workbook(RCGEN_TEMPLATE_PATH, keep_vba=True)
-    ws = wb["Domestic Payments"]
     # Rows 1-4 are the template's header block / column titles — leave intact.
-    # Drop any pre-existing sample data (row 5 onward) before writing ours.
-    if ws.max_row >= 5:
-        ws.delete_rows(5, ws.max_row - 4)
+    # Drop any pre-existing sample data (row 5 onward) from both payment
+    # sheets, so only the intended one can be generated from.
+    for name in ("Domestic Payments", RCGEN_SP_SHEET):
+        other = wb[name]
+        if other.max_row >= 5:
+            other.delete_rows(5, other.max_row - 4)
+    ws = wb[sheet]
+    max_col = 27 if sheet == RCGEN_SP_SHEET else 46
     r = 5
     for b in beneficiaries:
         if not b["accountNumber"]:
             continue
-        _write_rcms_dp_row(ws, r, b, value_date, mmyy, notify_emails, advice_fn)
+        _write_rcms_dp_row(ws, r, b, value_date, mmyy, notify_emails, advice_fn, max_col)
         r += 1
     buf = io.BytesIO()
     wb.save(buf)
@@ -444,12 +463,12 @@ def _dp_header_record(token: str) -> str:
     return _join_open_last(fields)      # 29 fields
 
 
-def _dp_body_record(c: dict, amount: float) -> str:
+def _dp_body_record(c: dict, amount: float, product: str = RCGEN_PRODUCT) -> str:
     amt2 = f"{float(amount):.2f}"
     b = [""] * 167
     b[0]   = "01"
     b[1]   = _lc(str(c.get(1, "")).upper(), 2)   # 2 Payment Mode
-    b[2]   = _lc(RCGEN_PRODUCT, 50)              # 3 Product
+    b[2]   = _lc(product, 50)                    # 3 Product
     b[4]   = str(c.get(2, ""))                   # 5 Value Date
     b[7]   = _lc(c.get(3, ""), 30)               # 8 Customer Reference Number
     b[9]   = _lc(c.get(17, ""), 55)              # 10 Debit Description
@@ -484,7 +503,7 @@ def _dp_body_record(c: dict, amount: float) -> str:
     return _join_sep_terminated(b)               # 336 fields, trailing '|'
 
 
-def _dp_advice_record(c: dict, amount: float) -> str:
+def _dp_advice_record(c: dict, amount: float, extra_emails: bool = True) -> str:
     amt2 = f"{float(amount):.2f}"
     a = [""] * 40
     a[0] = "02"
@@ -494,7 +513,7 @@ def _dp_advice_record(c: dict, amount: float) -> str:
     a[6] = _lc(c.get(16, ""), 400)               # 7 Advice Detail
     a[13] = amt2                                 # 14 Payment Advice Amount
     for i, col in enumerate(range(28, 47)):      # 21–39 Email 2–20 (cols 28–46)
-        a[20 + i] = _lc(c.get(col, ""), 80)
+        a[20 + i] = _lc(c.get(col, ""), 80) if extra_emails else ""   # Staff Payroll: always blank
     return _join_open_last(a)                     # 40 fields
 
 
@@ -505,14 +524,15 @@ def _dp_trailer_record(count: int, trans_amount: float, total_hash: int) -> str:
 
 
 def build_dp_txt(beneficiaries, value_date, mmyy, run_number, notify_emails,
-                 advice_fn=None, now=None) -> tuple:
+                 advice_fn=None, now=None, staff_payroll: bool = False) -> tuple:
     """Build the Maybank RCGEN Domestic-Payments .txt directly (no Excel macro).
     Returns (filename, text). Only beneficiaries with a credit account and a
     positive amount are included — matching the rows the .xlsm path writes and
     the macro's own amount>0 filter. ``run_number`` is the RCGEN running number
     (must be managed by the caller, like the macro's runningnumber sheet)."""
     now = now or datetime.now()
-    filename = "RCgen_Payment_DP_" + now.strftime("%d%m%Y%H%M%S") + ".txt"
+    filename = ("RCgen_Payment_SP_" if staff_payroll else "RCgen_Payment_DP_") + now.strftime("%d%m%Y%H%M%S") + ".txt"
+    product = RCGEN_SP_PRODUCT if staff_payroll else RCGEN_PRODUCT
 
     bodies, count, total_hash, trans_amount = [], 0, 0, 0.0
     for b in beneficiaries:
@@ -525,9 +545,9 @@ def build_dp_txt(beneficiaries, value_date, mmyy, run_number, notify_emails,
         c = _dp_row_cells(b, value_date, mmyy, notify_emails, advice_fn)
         total_hash += _row_hash(amount, b["accountNumber"], count)
         trans_amount += amount
-        rec = _dp_body_record(c, amount)
+        rec = _dp_body_record(c, amount, product)
         if str(c.get(15, "")) != "":
-            rec += _dp_advice_record(c, amount)
+            rec += _dp_advice_record(c, amount, extra_emails=not staff_payroll)
         bodies.append(rec)
 
     if count == 0:
@@ -939,6 +959,70 @@ DOC_GATE_CODES = {
 }
 
 
+def split_by_file_cap(beneficiaries: list, cap: float = MY_BULK_FILE_CAP) -> list:
+    """Payable beneficiaries (account + amount > 0), in order, into files of at
+    most ``cap`` each (a payee is never split across files). A payee above the
+    cap on their own gets a file to themselves — flagged by the caller."""
+    parts, cur, tot = [], [], 0.0
+    for b in beneficiaries:
+        amt = round(float(b.get("amount") or 0), 2)
+        if not b.get("accountNumber") or amt <= 0:
+            continue
+        if cur and round(tot + amt, 2) > cap:
+            parts.append(cur)
+            cur, tot = [], 0.0
+        cur.append(b)
+        tot = round(tot + amt, 2)
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def build_my_staff_payroll_parts(db, beneficiaries, value_date, mmyy, notify_emails, reference,
+                                 advice_fn=None, with_txt: bool = True) -> tuple[list, list]:
+    """Malaysia (29 Dec 2026): Staff Payroll bulk files of at most RM 250,000
+    each → ([{part, count, total, xlsmName, xlsm, txt}], issues). Every file is
+    the RCGEN2 workbook with that file's payees on 'Staff Payroll', plus the
+    direct RCgen_Payment_SP .txt (best-effort, needs the running number)."""
+    parts, issues = [], []
+    groups = split_by_file_cap(beneficiaries)
+    for i, grp in enumerate(groups, 1):
+        total = round(sum(float(b["amount"] or 0) for b in grp), 2)
+        if total > MY_BULK_FILE_CAP:
+            issues.append({"level": "critical", "code": "OVER_FILE_CAP",
+                           "message": f"{grp[0]['name']} alone is RM {total:,.2f} — over Maybank's RM "
+                                      f"{MY_BULK_FILE_CAP:,.0f} per bulk file; pay by hand"})
+        xlsm = _fill_rcms_template(grp, value_date, mmyy, notify_emails, advice_fn, sheet=RCGEN_SP_SHEET)
+        suffix = f"_{i}of{len(groups)}" if len(groups) > 1 else ""
+        part = {"part": i, "count": len(grp), "total": total,
+                "xlsmName": f"RCMS_Payment_SP_{reference}_{value_date}{suffix}.xlsm",
+                "xlsm": base64.b64encode(xlsm).decode(), "txt": None, "txtError": None}
+        if with_txt:
+            try:
+                run_number = next_rcgen_run_number(db)
+                name, body = build_dp_txt(grp, value_date, mmyy, run_number, notify_emails,
+                                          advice_fn=advice_fn, staff_payroll=True)
+                part["txt"] = {"name": name, "runNumber": run_number,
+                               "data": base64.b64encode(body.encode("utf-8")).decode()}
+            except Exception as e:
+                part["txtError"] = str(e)[:200]
+        parts.append(part)
+    payable = round(sum(float(b["amount"] or 0) for b in beneficiaries
+                        if b.get("accountNumber") and float(b.get("amount") or 0) > 0), 2)
+    if round(sum(p["total"] for p in parts), 2) != payable:
+        issues.append({"level": "critical", "code": "PARTS_DONT_ADD_UP",
+                       "message": f"Bulk files total RM {sum(p['total'] for p in parts):,.2f}, "
+                                  f"payable RM {payable:,.2f}"})
+    return parts, issues
+
+
+def _with_part_issues(crosscheck: dict, issues: list) -> dict:
+    if not issues:
+        return crosscheck
+    return {**crosscheck, "ok": False, "issues": (crosscheck.get("issues") or []) + issues,
+            "summary": "Bank file does NOT pass validation"}
+
+
 async def generate_and_store_bank_files(kase: dict, db, triggered_by: str) -> dict:
     entities = (kase.get("parsed_data") or {}).get("entities", [])
     check = kase.get("check_data") or {}
@@ -1085,12 +1169,14 @@ async def generate_and_store_bank_files(kase: dict, db, triggered_by: str) -> di
     if excluded_doc_gate and not beneficiaries:
         raise ValueError("No consultants cleared document gates — bank file cannot be generated")
 
-    # ── Fill the official RCGEN2 macro workbook ('Domestic Payments' sheet).
-    #    The maker opens this .xlsm and clicks its Generate button to emit the
-    #    valid RCgen .txt — we no longer hand-build that .txt ourselves. ──
-    xlsx_bytes = _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails)
+    # ── The official RCGEN2 workbook, every payee on 'Staff Payroll' (the
+    #    record the cross-check reads), plus the bulk files of at most RM
+    #    250,000 each (29 Dec 2026) that are actually uploaded. ──
+    xlsx_bytes = _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails, sheet=RCGEN_SP_SHEET)
     xlsx_hash = _sha256(xlsx_bytes)
-    xlsx_name = f"RCMS_Payment_DP_{kase['reference']}_{value_date}.xlsm"
+    xlsx_name = f"RCMS_Payment_SP_{kase['reference']}_{value_date}_ALL.xlsm"
+    bank_parts, part_issues = build_my_staff_payroll_parts(
+        db, beneficiaries, value_date, mmyy, notify_emails, kase["reference"])
 
     missing = [{"name": b["name"], "employeeId": b["employeeId"]} for b in beneficiaries if not b["matched"]]
     existing_check = dict(kase.get("check_data") or {})
@@ -1132,17 +1218,11 @@ async def generate_and_store_bank_files(kase: dict, db, triggered_by: str) -> di
                   + [{"name": c["csiName"], "employeeId": c["csiEmployeeId"]} for c in id_conflicts]),
     )
 
-    # Also build the bank .txt directly (no Excel macro). Best-effort: if the
-    # running-number counter isn't provisioned yet, skip silently — the .xlsm
-    # path is unaffected and remains the primary download.
-    try:
-        run_number = next_rcgen_run_number(db)
-        txt_name, txt_body = build_dp_txt(beneficiaries, value_date, mmyy, run_number, notify_emails)
-        existing_check["bankTxt"] = {"name": txt_name, "runNumber": run_number,
-                                     "data": base64.b64encode(txt_body.encode("utf-8")).decode()}
-    except Exception as e:
-        existing_check["bankTxt"] = None
-        existing_check["bankTxtError"] = str(e)[:200]
+    existing_check["crosscheck"] = _with_part_issues(existing_check["crosscheck"], part_issues)
+    # The upload files: one Staff Payroll .txt (+ its workbook) per ≤ RM 250k part.
+    existing_check["bankParts"] = bank_parts
+    existing_check["bankTxt"] = None
+    existing_check["bankTxtError"] = next((p["txtError"] for p in bank_parts if p.get("txtError")), None)
 
     db.from_("payroll_cases").update({
         "status":                 "bank_file_generated",
@@ -2353,14 +2433,15 @@ async def generate_and_store_bank_files_payroll(kase: dict, db, triggered_by: st
             })
             seq_ref += 1
 
-    # ── Fill the official RCGEN2 macro workbook ('Domestic Payments' sheet).
-    #    Payroll advice format is {FullName_Underscored}_{MMYY}. ──
-    xlsx_bytes = _fill_rcms_template(
-        beneficiaries, value_date, mmyy, notify_emails,
-        advice_fn=lambda b: f"{b['advicePrefix']}_{mmyy}",
-    )
+    # ── The official RCGEN2 workbook on 'Staff Payroll' (29 Dec 2026), plus the
+    #    ≤ RM 250,000 bulk files. Payroll advice format is {FullName_Underscored}_{MMYY}. ──
+    advice = lambda b: f"{b['advicePrefix']}_{mmyy}"
+    xlsx_bytes = _fill_rcms_template(beneficiaries, value_date, mmyy, notify_emails,
+                                     advice_fn=advice, sheet=RCGEN_SP_SHEET)
     xlsx_hash = _sha256(xlsx_bytes)
-    xlsx_name = f"RCMS_Payment_DP_{kase['reference']}_{value_date}.xlsm"
+    xlsx_name = f"RCMS_Payment_SP_{kase['reference']}_{value_date}_ALL.xlsm"
+    bank_parts, part_issues = build_my_staff_payroll_parts(
+        db, beneficiaries, value_date, mmyy, notify_emails, kase["reference"], advice_fn=advice)
 
     missing = [{"name": b["name"], "employeeId": b["employeeId"]} for b in beneficiaries if not b["matched"]]
     existing_check = dict(kase.get("check_data") or {})
@@ -2379,7 +2460,11 @@ async def generate_and_store_bank_files_payroll(kase: dict, db, triggered_by: st
     # the CSI's own ``bankAccount`` column, so it doubles as the account source.
     account_source = [{"name": emp.get("name", ""), "accountNo": emp.get("bankAccount", "")}
                       for ent in entities for emp in ent.get("employees", [])]
-    existing_check["crosscheck"] = _run_crosscheck(xlsx_bytes, entities, account_source, missing)
+    existing_check["crosscheck"] = _with_part_issues(
+        _run_crosscheck(xlsx_bytes, entities, account_source, missing), part_issues)
+    existing_check["bankParts"] = bank_parts
+    existing_check["bankTxt"] = None
+    existing_check["bankTxtError"] = next((p["txtError"] for p in bank_parts if p.get("txtError")), None)
 
     db.from_("payroll_cases").update({
         "status":                   "bank_file_generated",

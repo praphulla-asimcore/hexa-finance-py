@@ -404,3 +404,28 @@ def test_hmcl_consultant_can_be_added_with_myanmar_bank():
                                          "bank_name": "Kanbawza Bank Ltd", "bank_account_number": "9993 0199 9123"})
     assert row["entity"] == "HMCL" and row["bank_name"] == "Kanbawza Bank Ltd"
     assert row["bank_account_number"] == "99930199" "9123" and row["bank_code"] == ""
+
+
+def test_my_payroll_goes_on_staff_payroll_in_files_of_at_most_250k(monkeypatch):
+    counter = iter(range(2000, 2100))
+    monkeypatch.setattr(bf, "next_rcgen_run_number", lambda db, *a, **k: next(counter))
+    emps = [{"employeeId": f"M{i}", "name": f"Staff {i}", "netSalary": 95_000.0 + i,
+             "bankName": "Maybank" if i % 2 else "CIMB Bank", "bankAccount": f"5141232{i:05d}",
+             "costCentre": "HSSB"} for i in range(5)]
+    db = _BankDB()
+    asyncio.run(bf.generate_and_store_bank_files_payroll(_bank_case("HSSB", emps), db, "tester"))
+    upd = db.updates[-1]
+    cd = upd["check_data"]
+    assert upd["bank_file_name"].startswith("RCMS_Payment_SP_")
+    parts = cd["bankParts"]
+    assert [p["count"] for p in parts] == [2, 2, 1]
+    assert all(p["total"] <= 250_000 for p in parts)
+    assert round(sum(p["total"] for p in parts), 2) == round(sum(e["netSalary"] for e in emps), 2)
+    assert [p["txt"]["runNumber"] for p in parts] == [2000, 2001, 2002]
+    for p in parts:
+        txt = base64.b64decode(p["txt"]["data"]).decode()
+        assert p["txt"]["name"].startswith("RCgen_Payment_SP_")
+        bodies = [l.split("|") for l in txt.split("\r\n") if l.startswith("01|")]
+        assert len(bodies) == p["count"] and {b[2] for b in bodies} == {"Staff Payroll"}
+        assert txt.split("\r\n")[-2].split("|")[2] == f"{p['total']:.2f}"     # trailer total
+    assert cd["crosscheck"]["ok"], cd["crosscheck"]

@@ -195,3 +195,54 @@ def test_21_accrual_date_posts_at_end_of_period_month_for_next_month_cycles():
     assert jd("202605-EOM")  == "2026-05-31"
     # January period must stay in January (no wrap to the prior year).
     assert jd("202601-7th")  == "2026-01-31"
+
+
+# ── Malaysia, 29 Dec 2026: Staff Payroll, at most RM 250,000 per bulk file ───
+def test_my_payroll_split_into_files_of_at_most_250k_without_splitting_a_payee():
+    bens = [_benef(f"E{i}", f"Person {i}", amt, f"16448118{i:04d}", "F") for i, amt in
+            enumerate([120_000, 100_000, 60_000, 250_000, 0, 1_000])]
+    bens[4]["accountNumber"] = ""                     # unpaid → never in a file
+    parts = bf.split_by_file_cap(bens)
+    assert [round(sum(b["amount"] for b in p)) for p in parts] == [220_000, 60_000, 250_000, 1_000]
+    assert all(sum(b["amount"] for b in p) <= bf.MY_BULK_FILE_CAP for p in parts)
+
+
+def test_my_staff_payroll_txt_uses_the_staff_payroll_product():
+    b = [_benef("HS164", "Azran Bin Azizan", 7268.20, "164481184558", "F2")]
+    fn, txt = bf.build_dp_txt(b, "04062026", "0626", 1000, ["a@b.com", "c@d.com"], staff_payroll=True)
+    assert fn.startswith("RCgen_Payment_SP_")
+    body = next(l for l in txt.split("\r\n") if l.startswith("01|")).split("|")
+    advice = next(l for l in txt.split("\r\n") if l.startswith("02|")).split("|")
+    assert body[2] == "Staff Payroll" and body[11] == "7268.20"
+    assert advice[20:39] == [""] * 19                 # Staff Payroll: no Email 2-20
+    _fn, dp = bf.build_dp_txt(b, "04062026", "0626", 1000, ["a@b.com"])
+    assert next(l for l in dp.split("\r\n") if l.startswith("01|")).split("|")[2] == "Domestic Payments (MY)"
+
+
+def test_my_parts_are_staff_payroll_workbooks_that_add_up():
+    import base64, io, openpyxl
+    from app.services.bank_crosscheck import read_xlsm_payment_rows
+
+    class _NoCounter:
+        def rpc(self, *a, **k): raise RuntimeError("no counter")
+        def from_(self, *a, **k): raise RuntimeError("no counter")
+    bens = [_benef(f"E{i}", f"Person {i}", 90_000.55, f"16448118{i:04d}", "F") for i in range(5)]
+    parts, issues = bf.build_my_staff_payroll_parts(_NoCounter(), bens, "04062026", "0626", [], "CSI-X")
+    assert not issues and [p["count"] for p in parts] == [2, 2, 1]
+    assert round(sum(p["total"] for p in parts), 2) == round(5 * 90_000.55, 2)
+    assert parts[0]["xlsmName"] == "RCMS_Payment_SP_CSI-X_04062026_1of3.xlsm"
+    wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(parts[0]["xlsm"])))
+    assert wb["Staff Payroll"]["G2"].value == "Staff Payroll"
+    assert wb["Staff Payroll"].cell(5, 5).value == 90_000.55
+    assert wb["Domestic Payments"].max_row <= 4 or wb["Domestic Payments"].cell(5, 5).value is None
+    rows = read_xlsm_payment_rows(base64.b64decode(parts[1]["xlsm"]))
+    assert [r["amount"] for r in rows] == [90_000.55, 90_000.55]
+
+
+def test_my_payee_alone_over_250k_is_flagged():
+    class _NoCounter:
+        def rpc(self, *a, **k): raise RuntimeError("no counter")
+        def from_(self, *a, **k): raise RuntimeError("no counter")
+    parts, issues = bf.build_my_staff_payroll_parts(
+        _NoCounter(), [_benef("E1", "Big Pay", 260_000, "164481180001", "F")], "04062026", "0626", [], "X")
+    assert [i["code"] for i in issues] == ["OVER_FILE_CAP"]
