@@ -537,21 +537,29 @@ def _np_norm(name) -> str:
     return re.sub(r"[^a-z]+", " ", str(name).lower()).strip()
 
 
+def _np_named(col_map, *wanted) -> list:
+    """The header for the first of ``wanted`` present, case and spacing ignored."""
+    by_norm = {}
+    for name in col_map:
+        if "#" not in str(name):
+            by_norm.setdefault(_np_norm(name), name)
+    return [by_norm[w] for w in wanted if w in by_norm][:1]
+
+
 def _np_advance_columns(col_map) -> list:
-    """The header that holds the advance deduction: a known deduction wording,
-    else any header naming an advance with a deduction or recovery, else a bare
+    """Every header that holds an advance deduction: the known deduction
+    wordings and any header naming an advance with a deduction or recovery
+    (all of them — a file may have several). Only when there is none, a bare
     advance name placed after Gross Income."""
     by_norm = {}
     for name in col_map:
         if "#" not in str(name):
             by_norm.setdefault(_np_norm(name), name)
-    for wanted in _NP_ADVANCE_NAMES:
-        if wanted in by_norm:
-            return [by_norm[wanted]]
-    loose = [name for norm, name in by_norm.items()
-             if "advance" in norm and ("deduct" in norm or "recover" in norm)]
-    if loose:
-        return loose[:1]
+    found = [name for norm, name in by_norm.items()
+             if norm in _NP_ADVANCE_NAMES
+             or ("advance" in norm and ("deduct" in norm or "recover" in norm))]
+    if found:
+        return found
     gross_idx = col_map.get(by_norm.get("gross income", ""), None)
     if gross_idx is not None:
         for wanted in _NP_ADVANCE_BARE:
@@ -626,8 +634,10 @@ def _parse_employee_np(row, col_map) -> dict | None:
         # unpaid leave / absences / salary deduction reduce the salary cost.
         "travelAllowance":    _get(row, col_map, "Travel Allowance"),
         "educationAllowance": _get(row, col_map, "Education Allowance"),
-        "taxAdjustment":      _get(row, col_map, "Tax adjustment deduction"),
-        "advanceDeduction":   _get(row, col_map, *_np_advance_columns(col_map)),
+        "taxAdjustment":      _get(row, col_map, *_np_named(col_map, "tax adjustment deduction")),
+        # Every advance-deduction column, added up: the Dec 2026 file has both
+        # "Advance Pay deduction" and "Salary Advance Deduction".
+        "advanceDeduction":   sum(_get(row, col_map, c) for c in _np_advance_columns(col_map)),
         "unpaidLeave":        _get(row, col_map, "Unpaid Leave"),
         "absences":           _get(row, col_map, "Absences"),
         "salaryDeduction":    _get(row, col_map, "Salary Deduction"),
@@ -636,7 +646,7 @@ def _parse_employee_np(row, col_map) -> dict | None:
         # Prior-fiscal-year tax settled through this month's pay (final
         # template): a refund is paid out inside Gross Income, arrears are
         # deducted alongside this month's SST/TDS.
-        "tdsRefund":          _get(row, col_map, "TDS Refund Prior Fiscal Year"),
+        "tdsRefund":          _get(row, col_map, *_np_named(col_map, "tds refund prior fiscal year", "tds refund")),
         "sstArrears":         _get(row, col_map, "SST Arrears Prior Fiscal Year"),
         "tdsArrears":         _get(row, col_map, "TDS Arrears Prior Fiscal Year"),
         # Cost to HNPL = Gross Income: HNPL's Gross Income already includes

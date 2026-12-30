@@ -516,3 +516,22 @@ def test_bare_advance_before_gross_is_not_taken_as_a_deduction():
     assert _np_advance_columns(cols) == []
     cols = {"Basic Salary": 0, "Gross Income": 1, "Advance": 2, "Net Salary": 3}
     assert _np_advance_columns(cols) == ["Advance"]
+
+
+def test_two_advance_columns_are_added_up():
+    # The December 2026 file has "Advance Pay deduction" AND "Salary Advance Deduction".
+    head = [h for h in FINAL_HEAD if h != "Advance Pay deduction"]
+    head = head[:head.index("Gross Income") + 1] + ["Advance Pay deduction", "Salary Advance Deduction",
+                                                    "Tax Adjustment Deduction"] + head[head.index("Gross Income") + 1:]
+    row = [None] * len(head)
+    for name, v in [("Employee", "Hari Example"), ("EIN", 1001), ("Branch", "Hexamatics"),
+                    ("Basic Salary", 86000), ("SSF Contribution", 14000), ("Gross Income", 100000),
+                    ("Advance Pay deduction", 2000), ("Salary Advance Deduction", 3000),
+                    ("Tax Adjustment Deduction", 400),
+                    ("SSF Deduction", 23100), ("TDS", 3000), ("Total Deduction", 31500), ("Net Salary", 68500)]:
+        row[head.index(name)] = v
+    emp = parse_excel_buffer(_xlsx([("Sheet1", [head, row, [None] * len(head)])]), "NP")[0]["employees"][0]
+    assert (emp["advanceDeduction"], emp["taxAdjustment"]) == (5000, 400)
+    lines, problem = npa.np_journal_lines(emp, internal=True)
+    assert problem is None
+    assert ("advance", "credit", 5000) in [(k, dc, a) for k, dc, a, _l in lines]
