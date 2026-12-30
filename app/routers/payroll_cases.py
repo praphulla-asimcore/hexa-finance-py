@@ -770,6 +770,7 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
     flags = []
     consultants = gross = ctc = net = 0
     total_billing = total_mgmt_fee = total_ctc_client = 0.0
+    fees_derived = 0
     stat_fields = _STAT_FIELDS.get(country, {})
     stat = {k: 0.0 for k in stat_fields}
     cats = {"Local": 0, "Foreign": 0, "Contractor": 0}
@@ -807,8 +808,17 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
             gross += g; ctc += c; net += n
             for stat_key, src_field in stat_fields.items():
                 stat[stat_key] += float(emp.get(src_field, 0) or 0)
-            total_billing  += float(emp.get("totalBilling", 0) or 0)
-            total_mgmt_fee += float(emp.get("mgmtFee", 0) or 0)
+            billing = float(emp.get("totalBilling", 0) or 0)
+            fee = float(emp.get("mgmtFee", 0) or 0)
+            # HexaFlow's feed sends billing and CTC Client but no management
+            # fee, which showed a 0.0% margin on a positive GP. With no
+            # fee given, the fee is Billing − CTC Client: the same figure APEX
+            # shows as GP (Praphulla, 2026-12-30).
+            if fee <= 0 and billing > 0 and 0 < ctc_client < billing:
+                fee = billing - ctc_client
+                fees_derived += 1
+            total_billing  += billing
+            total_mgmt_fee += fee
             total_ctc_client += ctc_client
 
             # ── Duplicate employee ID ─────────────────────────────────────────
@@ -1022,6 +1032,7 @@ def _build_check_data(entities: list[dict], airtable_list: list | None = None,
         "totalRevenue":      _round2(total_billing) if total_billing > 0 else None,
         "totalBilling":      _round2(total_billing) if total_billing > 0 else None,
         "totalMgmtFee":      _round2(total_mgmt_fee) if total_mgmt_fee > 0 else None,
+        "mgmtFeeDerivedCount": fees_derived,
         "totalCtcClient":    _round2(total_ctc_client) if total_ctc_client > 0 else None,
         "totalGP":           gp,
         "gpMarginPct":       gp_margin,
@@ -5096,6 +5107,31 @@ async def send_check_approval(case_id: str, request: Request):
     return await _refresh_detail(case_id, db, request, user, 3)
 
 
+_MARGIN_KEYS = ("totalMgmtFee", "mgmtFeeDerivedCount", "gpMarginPct", "markupPct")
+
+
+def _refresh_margin_figures(db, kase: dict) -> dict:
+    """Recompute the management fee, margin and markup of a CSI case from its
+    stored rows before an email is resent, so a case checked before the
+    Billing − CTC Client fallback (2026-12-30) no longer shows 0.0%. Only
+    these figures change; nothing else in the check, the token or the status."""
+    if kase.get("type", "CSI") == "PAYROLL":
+        return kase
+    try:
+        fresh = _build_check_data((kase.get("parsed_data") or {}).get("entities", []),
+                                  currency=get_entity_currency(kase.get("entity", "")),
+                                  country=get_entity_country(kase.get("entity", "")))
+        check = dict(kase.get("check_data") or {})
+        if all(check.get(k) == fresh.get(k) for k in _MARGIN_KEYS):
+            return kase
+        check.update({k: fresh.get(k) for k in _MARGIN_KEYS})
+        db.from_("payroll_cases").update({"check_data": check}).eq("id", kase["id"]).execute()
+        return {**kase, "check_data": check}
+    except Exception:
+        logger.exception("Margin refresh failed for case %s", kase.get("id"))
+        return kase
+
+
 # ─── Step 3a1: Resend the approval email (retry after a Resend failure) ───────
 
 @router.post("/cases/{case_id}/resend-check-email")
@@ -5124,6 +5160,7 @@ async def resend_check_email(case_id: str, request: Request):
         await _audit_log(db, case_id, "CHECK_APPROVAL_EMAIL_FAILED", user.get("name") or user.get("email"), user.get("id"), _get_ip(request), {"error": "No pending approval token to resend"})
         return await _refresh_detail(case_id, db, request, user, 3)
 
+    kase = _refresh_margin_figures(db, kase)
     base_url = f"{APP_URL}/api/payroll-cases/approve/{tok['token']}"
     is_final = tok["approver_role"] == "final"
     try:
