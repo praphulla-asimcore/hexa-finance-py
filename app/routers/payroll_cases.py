@@ -1116,7 +1116,8 @@ def _period_mmm_yy(period_str: str) -> str:
 
 # Components whose accrual credit goes to a Statutory Liabilities account
 # rather than the salary payable. Keys match the "statutory" map below.
-_STATUTORY_COMPONENTS = ("epf", "health", "socso_eis", "hrdf", "shg", "mtd")
+_STATUTORY_COMPONENTS = ("epf", "health", "socso_eis", "hrdf", "shg", "mtd",
+                         "hmo")   # HMO is not statutory, but credits its own payable (HMO Payable)
 
 # statutory_submissions.statutory_type → component key
 _STATUTORY_TYPE_COMPONENT = {
@@ -1268,6 +1269,10 @@ _CSI_ACCOUNTS: dict = {
             "health":    "2981447000004015674",  # 2.6.1.10.2  APC - BPJS Kesehatan, PhilHealth
             "socso_eis": "2981447000004015678",  # 2.6.1.10.3  APC - BPJS TK, SSC, SSS, SOCSO, EIS
             "mtd":       "2981447000004015694",  # 2.6.1.10.7  APC - TDS, PCB/MTD, PIT
+            # HexaFlow THIRTEENTH_MONTH / LEAVE_ACCRUAL / HMO (Praphulla, 2026-12-30)
+            "aws":       "2981447000002634720",  # 13th Month Salary (no APC/CC split)
+            "leave":     "2981447000004015658",  # 2.6.1.8     APC - Leave Encashment
+            "hmo":       "2981447000004015698",  # 2.6.1.11    Insurance Expense - Consultant - APC
         },
         "cc": {
             "basic":     "2981447000004015706",  # 2.6.2.1     CC - Consultant Salaries and Benefits
@@ -1277,12 +1282,16 @@ _CSI_ACCOUNTS: dict = {
             "health":    "2981447000004015750",  # 2.6.2.10.2  CC - BPJS Kesehatan, PhilHealth
             "socso_eis": "2981447000004015754",  # 2.6.2.10.3  CC - BPJS TK, SSC, SSS, SOCSO, EIS
             "mtd":       "2981447000004015770",  # 2.6.2.10.7  CC - TDS, PCB/MTD, PIT
+            "aws":       "2981447000002634720",  # 13th Month Salary (no APC/CC split)
+            "leave":     "2981447000004015734",  # 2.6.2.8     CC - Leave Encashment
+            "hmo":       "2981447000004015774",  # 2.6.2.11    Insurance Expense - Consultant - CC
         },
         "statutory": {
             "epf":       "2981447000001597033",  # HDMF Payable (Pag-IBIG)
             "health":    "2981447000001597021",  # PHIC Payable (PhilHealth)
             "socso_eis": "2981447000001597027",  # SSS Payable
             "mtd":       "2981447000001597039",  # PIT Payable (withholding tax on compensation)
+            "hmo":       "2981447000001748185",  # HMO Payable (Other payables)
         },
         "payable": "2981447000002302007",  # Accrued Consultant Salary
         "bank":    "2981447000001539001",  # Cash at Bank - MayBank (PHP; RCMS debit a/c 00885004416)
@@ -1368,6 +1377,11 @@ def _csi_components(emp: dict) -> list:
         # 13th Month Salary / CR the salary payable (Accrued Consultant Salary
         # in HSPL). Booked from January 2027 (_HSPL_APEX_COA_FROM).
         ("aws",       _round2(emp.get("awsAccrual", 0))),
+        # PH (HCI) 13th month also arrives as awsAccrual (HexaFlow
+        # THIRTEENTH_MONTH). Leave accrual: DR Leave Encashment / CR the salary
+        # payable. HMO: DR Insurance Expense – Consultant / CR HMO Payable.
+        ("leave",     _round2(emp.get("leaveAccrual", 0))),
+        ("hmo",       _round2((emp.get("hmoEmployee") or 0) + (emp.get("hmoEmployer") or 0))),
     ]
 
 

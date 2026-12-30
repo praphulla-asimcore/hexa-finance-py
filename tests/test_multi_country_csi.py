@@ -152,7 +152,7 @@ def test_apc_profile_client_gets_no_revenue_accrual(monkeypatch):
 
 
 # ── Account maps for the three new orgs ───────────────────────────────────────
-ALL_COMPONENTS = ("basic", "bonus", "ca_dedn", "epf", "health", "socso_eis", "hrdf", "shg", "mtd", "aws")
+ALL_COMPONENTS = ("basic", "bonus", "ca_dedn", "epf", "health", "socso_eis", "hrdf", "shg", "mtd", "aws", "leave", "hmo")
 
 
 @pytest.mark.parametrize("entity", NEW)
