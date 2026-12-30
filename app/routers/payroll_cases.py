@@ -5497,6 +5497,32 @@ async def download_bank_txt(case_id: str, request: Request, ccy: str = ""):
     )
 
 
+@router.get("/cases/{case_id}/bank-file-part/{part}")
+async def download_bank_part(case_id: str, part: int, request: Request, kind: str = "txt"):
+    """Malaysia: one Staff Payroll bulk file (≤ RM 250,000) — its RCgen .txt or
+    its RCGEN2 workbook (?kind=xlsm)."""
+    get_current_user(request)
+    db = get_db()
+    kase = db.from_("payroll_cases").select("check_data").eq("id", case_id).single().execute().data or {}
+    parts = (kase.get("check_data") or {}).get("bankParts") or []
+    p = next((x for x in parts if x.get("part") == part), None)
+    if not p:
+        raise HTTPException(404, "That bulk file is not available. Regenerate the bank file.")
+    gate = _bank_gate(kase)
+    if gate["blocked"]:
+        raise HTTPException(403, "Bank file is blocked by a failed control: "
+                                 + "; ".join(gate["reasons"]) + ". Resolve it or obtain an audited override.")
+    if kind == "xlsm":
+        return Response(content=base64.b64decode(p["xlsm"]),
+                        media_type="application/vnd.ms-excel.sheet.macroEnabled.12",
+                        headers={"Content-Disposition": f'attachment; filename="{p["xlsmName"]}"'})
+    txt = p.get("txt") or {}
+    if not txt.get("data"):
+        raise HTTPException(404, "The .txt for this file was not generated — use its workbook (.xlsm) instead.")
+    return Response(content=base64.b64decode(txt["data"]), media_type="text/plain",
+                    headers={"Content-Disposition": f'attachment; filename="{txt["name"]}"'})
+
+
 _BANK_FILE_REGEN_STATUSES = (
     "check_approved", "bank_file_generated", "bank_uploaded", "payment_approval_sent",
 )
